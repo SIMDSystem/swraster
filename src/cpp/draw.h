@@ -45,6 +45,7 @@ struct RasterTriangleSetup {
     float sr0_w = 0.0f, sr1_w = 0.0f, sr2_w = 0.0f;
     float sq0_w = 0.0f, sq1_w = 0.0f, sq2_w = 0.0f;
     bool perspective_correct_normals = false;
+    bool opaque = false;  // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 };
 
 RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,

@@ -95,14 +95,17 @@ void transform_vertices(const RenderVertexList& source_vertices,
     size_t n = source_vertices.size();
     transformed_vertices.resize(n);
 
-    // Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix.
+    // Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix
+    // and preserves length. Source mesh normals are already unit, so the result
+    // is unit too -- no per-vertex renormalize needed (the per-pixel shade
+    // renormalizes after interpolation regardless).
     Matrix3f normal_matrix = transform.block<3, 3>(0, 0);
 
     for (size_t i = 0; i < n; i++) {
         const Vertex3D& src = source_vertices[i];
         Vertex3D&       dst = transformed_vertices[i];
         dst.position = transform * src.position;
-        dst.normal   = (normal_matrix * src.normal).normalized();
+        dst.normal   = normal_matrix * src.normal;
         dst.u = src.u;
         dst.v = src.v;
         dst.r = src.r;

@@ -143,7 +143,10 @@ tex_mul_add_f32x4 :: proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	}
 }
 
-sample_texture_bilinear :: proc(level: ^Packed_Texture_Level, u, v: f32) -> u32 {
+// One bilinear tap as an *unrounded* RGB vector (lanes 0-2). Shared by the point
+// and anisotropic samplers so the aniso path can accumulate taps in-register
+// instead of round-tripping each tap through an integer pack.
+sample_texture_bilinear_rgb :: proc(level: ^Packed_Texture_Level, u, v: f32) -> simd.f32x4 {
 	fx := u * f32(level.w) - 0.5
 	fy := v * f32(level.h) - 0.5
 	x0 := i32(fast_floor(fx))
@@ -173,24 +176,28 @@ sample_texture_bilinear :: proc(level: ^Packed_Texture_Level, u, v: f32) -> u32 
 	acc = tex_mul_add_f32x4(unpack_rgb_f32(c10), s10, acc)
 	acc = tex_mul_add_f32x4(unpack_rgb_f32(c01), s01, acc)
 	acc = tex_mul_add_f32x4(unpack_rgb_f32(c11), s11, acc)
-	acc += simd.f32x4{0.5, 0.5, 0.5, 0}
+	return acc
+}
 
-	r := u32(simd.extract(acc, 0))
-	g := u32(simd.extract(acc, 1))
-	b := u32(simd.extract(acc, 2))
+// Round an unrounded RGB vector (lanes 0-2) to a packed 0x00RRGGBB pixel.
+pack_texture_rgb :: proc(acc: simd.f32x4) -> u32 {
+	rounded := acc + simd.f32x4{0.5, 0.5, 0.5, 0}
+	r := u32(simd.extract(rounded, 0))
+	g := u32(simd.extract(rounded, 1))
+	b := u32(simd.extract(rounded, 2))
 	return (r << 16) | (g << 8) | b
+}
+
+sample_texture_bilinear :: proc(level: ^Packed_Texture_Level, u, v: f32) -> u32 {
+	return pack_texture_rgb(sample_texture_bilinear_rgb(level, u, v))
 }
 
 sample_texture_anisotropic :: proc(level: ^Packed_Texture_Level, u, v, axis_u, axis_v: f32, taps: i32) -> u32 {
 	if taps <= 1 do return sample_texture_bilinear(level, u, v)
-	r, g, b: u32 = 0, 0, 0
+	acc := simd.f32x4(0)
 	for i in 0 ..< taps {
 		t := (f32(i) + 0.5) / f32(taps) - 0.5
-		c := sample_texture_bilinear(level, u + axis_u * t, v + axis_v * t)
-		r += (c >> 16) & 0xff
-		g += (c >> 8) & 0xff
-		b += c & 0xff
+		acc += sample_texture_bilinear_rgb(level, u + axis_u * t, v + axis_v * t)
 	}
-	tu := u32(taps)
-	return ((r / tu) << 16) | ((g / tu) << 8) | (b / tu)
+	return pack_texture_rgb(acc * simd.f32x4(1.0 / f32(taps)))
 }

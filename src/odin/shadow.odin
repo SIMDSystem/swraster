@@ -88,19 +88,16 @@ sample_shadow_compare_bilinear_2x2 :: proc(shadow_depth: []Shadow_Depth, shadow_
 		grid[gy][2] = simd.extract(cmp, 2)
 	}
 
-	sum: f32 = 0.0
-	#unroll for oy in 0 ..< 2 {
-		#unroll for ox in 0 ..< 2 {
-			c00 := grid[oy + 0][ox + 0]
-			c10 := grid[oy + 0][ox + 1]
-			c01 := grid[oy + 1][ox + 0]
-			c11 := grid[oy + 1][ox + 1]
-			cx0 := fma1(c10 - c00, wx, c00)
-			cx1 := fma1(c11 - c01, wx, c01)
-			sum += fma1(cx1 - cx0, wy, cx0)
-		}
-	}
-	return sum * 0.25
+	// The four 2x2 bilinear taps over the 3x3 grid collapse to one separable
+	// weighted sum: column weights {1-wx, 1, wx}, row weights {1-wy, 1, wy}
+	// (each grid cell's total contribution across the four taps). Fewer ops than
+	// the tap loop and trivially vectorizable; identical result (grid is 0/1).
+	cw0 := 1.0 - wx; cw2 := wx
+	rw0 := 1.0 - wy; rw2 := wy
+	rc0 := grid[0][0] * cw0 + grid[0][1] + grid[0][2] * cw2
+	rc1 := grid[1][0] * cw0 + grid[1][1] + grid[1][2] * cw2
+	rc2 := grid[2][0] * cw0 + grid[2][1] + grid[2][2] * cw2
+	return (rc0 * rw0 + rc1 + rc2 * rw2) * 0.25
 }
 
 sample_shadow_pcf :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, shadow: Vec4) -> f32 {

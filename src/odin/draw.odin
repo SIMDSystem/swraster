@@ -26,6 +26,16 @@ fma1 :: #force_inline proc(a, b, c: f32) -> f32 {
 	}
 }
 
+// Reciprocal sqrt for per-pixel normalization. Centralized so every site shares
+// one lowering: Odin exposes no portable ARM-NEON rsqrt-estimate intrinsic, so
+// this stays 1/sqrt and relies on the native codegen (Odin -o:speed IR lowered
+// by clang-23 -mcpu=apple-m4) to emit frsqrte + a Newton step; wasm has no rsqrt
+// op and takes the exact divide. Mirrors the C++ fast_rsqrt split intent without
+// a slower hand-rolled bit-trick.
+fast_rsqrt :: #force_inline proc(x: f32) -> f32 {
+	return 1.0 / math.sqrt(x)
+}
+
 // a0*w0 + a1*w1 + a2*w2 as mul + 2 fused ops.
 @(private="file")
 interp3 :: #force_inline proc(a0: f32, w0: simd.f32x4, a1: f32, w1: simd.f32x4, a2: f32, w2: simd.f32x4) -> simd.f32x4 {
@@ -93,6 +103,7 @@ Raster_Triangle_Setup :: struct {
 	sr0_w, sr1_w, sr2_w:         f32,
 	sq0_w, sq1_w, sq2_w:         f32,
 	perspective_correct_normals: bool,
+	opaque:                      bool, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 }
 
 build_raster_triangle_setup :: proc(v0, v1, v2: ^Vertex_Varyings, screen_width, screen_height: i32) -> Raster_Triangle_Setup {
@@ -137,6 +148,7 @@ build_raster_triangle_setup :: proc(v0, v1, v2: ^Vertex_Varyings, screen_width, 
 	invw_rel_span := (invw_max - invw_min) / max(invw_max, 0.000001)
 	screen_extent := max(f32(setup.x_max - setup.x_min), f32(setup.y_max - setup.y_min))
 	setup.perspective_correct_normals = (invw_rel_span * screen_extent) > NORMAL_PERSPECTIVE_THRESHOLD
+	setup.opaque = v0.a >= 0.995 && v1.a >= 0.995 && v2.a >= 0.995
 	setup.valid = true
 	return setup
 }
@@ -359,7 +371,7 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 		nx, ny, nz := f.nx, f.ny, f.nz
 		n_len2 := fma1(nz, nz, fma1(ny, ny, nx * nx))
 		if n_len2 > 0.000001 {
-			inv_n_len := 1.0 / math.sqrt(n_len2)
+			inv_n_len := fast_rsqrt(n_len2)
 			nx *= inv_n_len; ny *= inv_n_len; nz *= inv_n_len
 		}
 		ex, ey, ez := f.ex, f.ey, f.ez
@@ -369,7 +381,7 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 			lx = ctx.light_pos.x - ex; ly = ctx.light_pos.y - ey; lz = ctx.light_pos.z - ez
 			l_len2 := fma1(lz, lz, fma1(ly, ly, lx * lx))
 			if l_len2 > 0.000001 {
-				inv_l_len := 1.0 / math.sqrt(l_len2)
+				inv_l_len := fast_rsqrt(l_len2)
 				lx *= inv_l_len; ly *= inv_l_len; lz *= inv_l_len
 				cone_cos := -fma1(lz, ctx.spot_dir.z, fma1(ly, ctx.spot_dir.y, lx * ctx.spot_dir.x))
 				light_scale = min(1.0, max(0.0, (cone_cos - ctx.spot_outer_cos) / (ctx.spot_inner_cos - ctx.spot_outer_cos)))
@@ -390,13 +402,13 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 				if ndotl > 0.0 {
 					v_len2 := fma1(ez, ez, fma1(ey, ey, ex * ex))
 					if v_len2 > 0.000001 {
-						inv_v_len := -1.0 / math.sqrt(v_len2)
+						inv_v_len := -fast_rsqrt(v_len2)
 						ex *= inv_v_len; ey *= inv_v_len; ez *= inv_v_len
 					}
 					hx := lx + ex; hy := ly + ey; hz := lz + ez
 					h_len2 := fma1(hz, hz, fma1(hy, hy, hx * hx))
 					if h_len2 > 0.000001 {
-						inv_h_len := 1.0 / math.sqrt(h_len2)
+						inv_h_len := fast_rsqrt(h_len2)
 						hhx := hx * inv_h_len; hhy := hy * inv_h_len; hhz := hz * inv_h_len
 						sd := max(0.0, fma1(nz, hhz, fma1(ny, hhy, nx * hhx)))
 						sd2 := sd * sd; sd4 := sd2 * sd2; sd8 := sd4 * sd4; sd16 := sd8 * sd8; sd32 := sd16 * sd16
@@ -428,7 +440,7 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 			nnx, nny, nnz := f.nx, f.ny, f.nz
 			nl2 := fma1(nnz, nnz, fma1(nny, nny, nnx * nnx))
 			if nl2 > 1e-12 {
-				invn := 1.0 / math.sqrt(nl2)
+				invn := fast_rsqrt(nl2)
 				nnx *= invn; nny *= invn; nnz *= invn
 			}
 			nb_base := int((y * ctx.screen_width + x) * 3)
@@ -493,6 +505,7 @@ draw_triangle_barycentric_strip :: proc(
 	sr0_w, sr1_w, sr2_w := setup.sr0_w, setup.sr1_w, setup.sr2_w
 	sq0_w, sq1_w, sq2_w := setup.sq0_w, setup.sq1_w, setup.sq2_w
 	perspective_correct_normals := setup.perspective_correct_normals
+	opaque := setup.opaque
 
 	has_texture := texture != nil && len(texture.levels) > 0 && len(texture.levels[0].rgb) > 0
 	tex_level: ^Packed_Texture_Level
@@ -615,11 +628,12 @@ draw_triangle_barycentric_strip :: proc(
 				if simd.reduce_or(mixed) == 0 {
 					qaw0 := simd.abs(w0v); qaw1 := simd.abs(w1v); qaw2 := simd.abs(w2v)
 					qwsum := qaw0 + qaw1 + qaw2
-					zv := interp3(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) / qwsum
+					// One reciprocal of the edge-sum, reused for z and the barycentrics.
+					inv_qwsum := vone / qwsum
+					zv := interp3(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum
 					xu := int(x)
 					dbuf := simd.from_slice(simd.f32x4, row_depth[xu:xu + 4])
 					if simd.reduce_or(simd.lanes_ge(zv, dbuf)) == 0 {
-						inv_qwsum := vone / qwsum
 						b0v := qaw0 * inv_qwsum; b1v := qaw1 * inv_qwsum; b2v := qaw2 * inv_qwsum
 						inv_wv := interp3(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v)
 						persp := vone / inv_wv
@@ -628,7 +642,7 @@ draw_triangle_barycentric_strip :: proc(
 						rv := interp3(v0.r, b0v, v1.r, b1v, v2.r, b2v)
 						gv := interp3(v0.g, b0v, v1.g, b1v, v2.g, b2v)
 						bvv := interp3(v0.b, b0v, v1.b, b1v, v2.b, b2v)
-						avv := interp3(v0.a, b0v, v1.a, b1v, v2.a, b2v)
+						avv := opaque ? vone : interp3(v0.a, b0v, v1.a, b1v, v2.a, b2v)
 						nxv, nyv, nzv: simd.f32x4
 						if perspective_correct_normals {
 							nxv = interp3(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v) * persp
@@ -665,9 +679,10 @@ draw_triangle_barycentric_strip :: proc(
 			if !((w0 < 0 || w1 < 0 || w2 < 0) && (w0 > 0 || w1 > 0 || w2 > 0)) {
 				aw0, aw1, aw2 := abs(w0), abs(w1), abs(w2)
 				w_sum := aw0 + aw1 + aw2
-				z := interp3s(v0.z, aw0, v1.z, aw1, v2.z, aw2) / w_sum
+				// One reciprocal of the edge-sum, reused for z and the barycentrics.
+				inv_w_sum := 1.0 / w_sum
+				z := interp3s(v0.z, aw0, v1.z, aw1, v2.z, aw2) * inv_w_sum
 				if z < row_depth[x] {
-					inv_w_sum := 1.0 / w_sum
 					b0 := aw0 * inv_w_sum; b1 := aw1 * inv_w_sum; b2 := aw2 * inv_w_sum
 					inv_w := interp3s(v0.inv_w, b0, v1.inv_w, b1, v2.inv_w, b2)
 
@@ -709,7 +724,7 @@ draw_triangle_barycentric_strip :: proc(
 							r = interp3s(v0.r, b0, v1.r, b1, v2.r, b2),
 							g = interp3s(v0.g, b0, v1.g, b1, v2.g, b2),
 							b = interp3s(v0.b, b0, v1.b, b1, v2.b, b2),
-							a = interp3s(v0.a, b0, v1.a, b1, v2.a, b2),
+							a = opaque ? 1.0 : interp3s(v0.a, b0, v1.a, b1, v2.a, b2),
 							nx = perspective_correct_normals ? interp3s(nx0_w, b0, nx1_w, b1, nx2_w, b2) * persp : interp3s(v0.nx, b0, v1.nx, b1, v2.nx, b2),
 							ny = perspective_correct_normals ? interp3s(ny0_w, b0, ny1_w, b1, ny2_w, b2) * persp : interp3s(v0.ny, b0, v1.ny, b1, v2.ny, b2),
 							nz = perspective_correct_normals ? interp3s(nz0_w, b0, nz1_w, b1, nz2_w, b2) * persp : interp3s(v0.nz, b0, v1.nz, b1, v2.nz, b2),

@@ -11,7 +11,26 @@
 #include "shadow.h"
 #include "render_buffers.h"
 
+#if defined(__ARM_NEON) && !defined(__EMSCRIPTEN__)
+#include <arm_neon.h>
+#endif
+
 using namespace Eigen;
+
+// Reciprocal sqrt for per-pixel normalization. On NEON: hardware estimate plus
+// one Newton-Raphson step (~23-bit, visually exact) and no divide. Elsewhere
+// (incl. wasm, which has no rsqrt op): exact 1/sqrtf. Mirrors the min4/max4
+// platform-split idiom; per-port results agree to within a couple of ULP.
+static inline float fast_rsqrt(float x) {
+#if defined(__ARM_NEON) && !defined(__EMSCRIPTEN__)
+    float32x2_t v = vdup_n_f32(x);
+    float32x2_t e = vrsqrte_f32(v);
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(v, e), e));
+    return vget_lane_f32(e, 0);
+#else
+    return 1.0f / sqrtf(x);
+#endif
+}
 
 RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,
                                                 const VertexVaryings& v1,
@@ -60,6 +79,7 @@ RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,
     float invw_rel_span = (invw_max - invw_min) / fmaxf(invw_max, 0.000001f);
     float screen_extent = fmaxf((float)(setup.x_max - setup.x_min), (float)(setup.y_max - setup.y_min));
     setup.perspective_correct_normals = (invw_rel_span * screen_extent) > NORMAL_PERSPECTIVE_THRESHOLD;
+    setup.opaque = (v0.a >= 0.995f && v1.a >= 0.995f && v2.a >= 0.995f);
     setup.valid = true;
     return setup;
 }
@@ -297,6 +317,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     float sr0_w = setup->sr0_w, sr1_w = setup->sr1_w, sr2_w = setup->sr2_w;
     float sq0_w = setup->sq0_w, sq1_w = setup->sq1_w, sq2_w = setup->sq2_w;
     bool  perspective_correct_normals = setup->perspective_correct_normals;
+    bool  opaque = setup->opaque;
 
     bool has_texture = (texture && !texture->levels.empty() && !texture->levels[0].rgb.empty());
     const PackedTextureLevel* tex_level = nullptr;
@@ -427,7 +448,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                 float nx = fnx, ny = fny, nz = fnz;
                 float n_len2 = nx * nx + ny * ny + nz * nz;
                 if (n_len2 > 0.000001f) {
-                    float inv_n_len = 1.0f / sqrtf(n_len2);
+                    float inv_n_len = fast_rsqrt(n_len2);
                     nx *= inv_n_len; ny *= inv_n_len; nz *= inv_n_len;
                 }
 
@@ -440,7 +461,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                     lz = light_pos.z() - ez;
                     float l_len2 = lx * lx + ly * ly + lz * lz;
                     if (l_len2 > 0.000001f) {
-                        float inv_l_len = 1.0f / sqrtf(l_len2);
+                        float inv_l_len = fast_rsqrt(l_len2);
                         lx *= inv_l_len; ly *= inv_l_len; lz *= inv_l_len;
                         float cone_cos = -(lx * spot_dir.x() + ly * spot_dir.y() + lz * spot_dir.z());
                         light_scale = fminf(1.0f, fmaxf(0.0f, (cone_cos - spot_outer_cos) / (spot_inner_cos - spot_outer_cos)));
@@ -456,7 +477,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                 if (ndotl > 0.0f && light_scale > 0.0f) {
                     float v_len2 = ex * ex + ey * ey + ez * ez;
                     if (v_len2 > 0.000001f) {
-                        float inv_v_len = -1.0f / sqrtf(v_len2); // negate: eye at origin
+                        float inv_v_len = -fast_rsqrt(v_len2); // negate: eye at origin
                         ex *= inv_v_len; ey *= inv_v_len; ez *= inv_v_len;
                     }
 
@@ -465,7 +486,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                     float hz = lz + ez;
                     float h_len2 = hx * hx + hy * hy + hz * hz;
                     if (h_len2 > 0.000001f) {
-                        float inv_h_len = 1.0f / sqrtf(h_len2);
+                        float inv_h_len = fast_rsqrt(h_len2);
                         hx *= inv_h_len; hy *= inv_h_len; hz *= inv_h_len;
                         // x^48 = x^32 * x^16 by squaring: 6 muls, no powf libcall.
                         float sd   = fmaxf(0.0f, nx * hx + ny * hy + nz * hz);
@@ -506,7 +527,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                 float nnx = fnx, nny = fny, nnz = fnz;
                 float nl2 = nnx * nnx + nny * nny + nnz * nnz;
                 if (nl2 > 1e-12f) {
-                    float invn = 1.0f / sqrtf(nl2);
+                    float invn = fast_rsqrt(nl2);
                     nnx *= invn; nny *= invn; nnz *= invn;
                 }
                 float* nb = normal_buffer + ((size_t)y * screen_width + x) * 3;
@@ -545,10 +566,11 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                     auto qaw1 = hs::Abs(w1v);
                     auto qaw2 = hs::Abs(w2v);
                     auto qwsum = hs::Add(qaw0, hs::Add(qaw1, qaw2));
-                    auto zv = hs::Div(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), qwsum);
+                    // One reciprocal of the edge-sum, reused for z and the barycentrics.
+                    auto inv_qwsum = hs::Div(vone4, qwsum);
+                    auto zv = hs::Mul(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), inv_qwsum);
                     auto dbuf = hs::LoadU(df, row_depth + x);
                     if (hs::AllFalse(df, hs::Ge(zv, dbuf))) {
-                        auto inv_qwsum = hs::Div(vone4, qwsum);
                         auto b0v = hs::Mul(qaw0, inv_qwsum);
                         auto b1v = hs::Mul(qaw1, inv_qwsum);
                         auto b2v = hs::Mul(qaw2, inv_qwsum);
@@ -565,7 +587,8 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                         hs::StoreU(interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v), df, pr);
                         hs::StoreU(interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v), df, pg);
                         hs::StoreU(interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v), df, pb);
-                        hs::StoreU(interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v), df, pa);
+                        if (opaque) { pa[0] = pa[1] = pa[2] = pa[3] = 1.0f; }
+                        else hs::StoreU(interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v), df, pa);
                         if (perspective_correct_normals) {
                             hs::StoreU(hs::Mul(interp3v(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v), persp), df, pnx);
                             hs::StoreU(hs::Mul(interp3v(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v), persp), df, pny);
@@ -603,14 +626,14 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
 
             float aw0 = fabsf(w0), aw1 = fabsf(w1), aw2 = fabsf(w2);
             float w_sum = aw0 + aw1 + aw2;
-            float z = (v0.z * aw0 + v1.z * aw1 + v2.z * aw2) / w_sum;
+            float inv_w_sum = 1.0f / w_sum;
+            float z = (v0.z * aw0 + v1.z * aw1 + v2.z * aw2) * inv_w_sum;
 
             if (__builtin_expect(z >= row_depth[x], 0)) {
                 w0 += A0; w1 += A1; w2 += A2;
                 continue;
             }
 
-            float inv_w_sum = 1.0f / w_sum;
             float b0 = aw0 * inv_w_sum, b1 = aw1 * inv_w_sum, b2 = aw2 * inv_w_sum;
 
             float inv_w = v0.inv_w * b0 + v1.inv_w * b1 + v2.inv_w * b2;
@@ -663,7 +686,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                       v0.r * b0 + v1.r * b1 + v2.r * b2,
                       v0.g * b0 + v1.g * b1 + v2.g * b2,
                       v0.b * b0 + v1.b * b1 + v2.b * b2,
-                      v0.a * b0 + v1.a * b1 + v2.a * b2,
+                      opaque ? 1.0f : (v0.a * b0 + v1.a * b1 + v2.a * b2),
                       perspective_correct_normals ? (nx0_w * b0 + nx1_w * b1 + nx2_w * b2) * persp : v0.nx * b0 + v1.nx * b1 + v2.nx * b2,
                       perspective_correct_normals ? (ny0_w * b0 + ny1_w * b1 + ny2_w * b2) * persp : v0.ny * b0 + v1.ny * b1 + v2.ny * b2,
                       perspective_correct_normals ? (nz0_w * b0 + nz1_w * b1 + nz2_w * b2) * persp : v0.nz * b0 + v1.nz * b1 + v2.nz * b2,

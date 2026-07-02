@@ -26,7 +26,11 @@ struct PackedTexture {
 // power-of-two, mips box-filtered. Allocated once, borrowed by const pointer.
 std::unique_ptr<PackedTexture> make_packed_texture(Surface* src);
 
-static inline uint32_t sample_texture_bilinear(const PackedTextureLevel& level, float u, float v) {
+// One bilinear tap as an *unrounded* RGB vector (lanes 0-2). Shared by the point
+// and anisotropic samplers so the aniso path can accumulate taps in-register
+// instead of round-tripping each tap through an integer pack.
+static inline hwy_static::VFromD<hwy_static::FixedTag<float, 4>>
+sample_texture_bilinear_rgb(const PackedTextureLevel& level, float u, float v) {
     float fx = u * level.w - 0.5f;
     float fy = v * level.h - 0.5f;
     int   x0 = (int)floorf(fx);
@@ -65,6 +69,12 @@ static inline uint32_t sample_texture_bilinear(const PackedTextureLevel& level, 
     acc = hwy_static::MulAdd(hwy_static::Load(d, t10), hwy_static::Set(d, w10), acc);
     acc = hwy_static::MulAdd(hwy_static::Load(d, t01), hwy_static::Set(d, w01), acc);
     acc = hwy_static::MulAdd(hwy_static::Load(d, t11), hwy_static::Set(d, w11), acc);
+    return acc;
+}
+
+// Round an unrounded RGB vector (lanes 0-2) to a packed 0x00RRGGBB pixel.
+static inline uint32_t pack_texture_rgb(hwy_static::VFromD<hwy_static::FixedTag<float, 4>> acc) {
+    const hwy_static::FixedTag<float, 4> d;
     acc = hwy_static::Add(acc, hwy_static::Set(d, 0.5f));
     alignas(16) float out[4];
     hwy_static::Store(acc, d, out);
@@ -74,16 +84,18 @@ static inline uint32_t sample_texture_bilinear(const PackedTextureLevel& level, 
     return (r << 16) | (g << 8) | b;
 }
 
+static inline uint32_t sample_texture_bilinear(const PackedTextureLevel& level, float u, float v) {
+    return pack_texture_rgb(sample_texture_bilinear_rgb(level, u, v));
+}
+
 static inline uint32_t sample_texture_anisotropic(const PackedTextureLevel& level, float u, float v,
                                                   float axis_u, float axis_v, int taps) {
     if (taps <= 1) return sample_texture_bilinear(level, u, v);
-    uint32_t r = 0, g = 0, b = 0;
+    const hwy_static::FixedTag<float, 4> d;
+    auto acc = hwy_static::Zero(d);
     for (int i = 0; i < taps; i++) {
         float t = ((float)i + 0.5f) / (float)taps - 0.5f;
-        uint32_t c = sample_texture_bilinear(level, u + axis_u * t, v + axis_v * t);
-        r += (c >> 16) & 0xff;
-        g += (c >> 8) & 0xff;
-        b +=  c        & 0xff;
+        acc = hwy_static::Add(acc, sample_texture_bilinear_rgb(level, u + axis_u * t, v + axis_v * t));
     }
-    return ((r / taps) << 16) | ((g / taps) << 8) | (b / taps);
+    return pack_texture_rgb(hwy_static::Mul(acc, hwy_static::Set(d, 1.0f / (float)taps)));
 }

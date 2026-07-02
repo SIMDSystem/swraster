@@ -122,13 +122,17 @@ build_spot_shadow_tex_matrix :: proc(light_view_eye: ^Mat4, fov_degrees, near_pl
 transform_vertices :: proc(source_vertices: ^Render_Vertex_List, transformed_vertices: ^Render_Vertex_List, transform: ^Mat4) {
 	n := len(source_vertices)
 	resize_render_vertices(transformed_vertices, n)
+	// Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix
+	// and preserves length. Source mesh normals are already unit, so the result
+	// is unit too -- no per-vertex renormalize needed (the per-pixel shade
+	// renormalizes after interpolation regardless).
 	normal_matrix := mat4_block33(transform)
 
 	for i in 0 ..< n {
 		src := source_vertices[i]
 		dst := &transformed_vertices[i]
 		dst.position = mat4_mul_vec4(transform, src.position)
-		dst.normal = vec3_normalized(mat3_mul_vec3(normal_matrix, src.normal))
+		dst.normal = mat3_mul_vec3(normal_matrix, src.normal)
 		dst.u = src.u; dst.v = src.v
 		dst.r = src.r; dst.g = src.g; dst.b = src.b
 	}

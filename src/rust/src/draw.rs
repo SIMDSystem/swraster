@@ -343,6 +343,27 @@ pub(crate) fn fma1(a: f32, b: f32, c: f32) -> f32 {
     }
 }
 
+/// Reciprocal sqrt for per-pixel normalization. On aarch64 NEON: hardware
+/// estimate plus one Newton-Raphson step (~23-bit, visually exact) and no
+/// divide. Elsewhere (incl. wasm, which has no rsqrt op): exact 1/sqrt.
+/// Mirrors the C++ platform-split; per-port results agree to within a couple ULP.
+#[inline(always)]
+pub(crate) fn fast_rsqrt(x: f32) -> f32 {
+    #[cfg(all(target_arch = "aarch64", not(target_arch = "wasm32")))]
+    {
+        // SAFETY: vrsqrtes_f32/vrsqrtss_f32 require the `neon` target feature,
+        // which is baseline (always enabled) on aarch64.
+        unsafe {
+            let e = vrsqrtes_f32(x);
+            e * vrsqrtss_f32(x * e, e)
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(target_arch = "wasm32"))))]
+    {
+        1.0 / x.sqrt()
+    }
+}
+
 #[inline(always)]
 fn interp3s(a0: f32, w0: f32, a1: f32, w1: f32, a2: f32, w2: f32) -> f32 {
     fma1(a2, w2, fma1(a1, w1, a0 * w0))
@@ -512,6 +533,7 @@ pub struct RasterTriangleSetup {
     pub sq1_w: f32,
     pub sq2_w: f32,
     pub perspective_correct_normals: bool,
+    pub opaque: bool, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 }
 
 pub fn build_raster_triangle_setup(
@@ -603,6 +625,7 @@ pub fn build_raster_triangle_setup(
     let invw_rel_span = (invw_max - invw_min) / invw_max.max(0.000001);
     let screen_extent = ((s.x_max - s.x_min) as f32).max((s.y_max - s.y_min) as f32);
     s.perspective_correct_normals = (invw_rel_span * screen_extent) > config::NORMAL_PERSPECTIVE_THRESHOLD;
+    s.opaque = v0.a >= 0.995 && v1.a >= 0.995 && v2.a >= 0.995;
     s.valid = true;
     s
 }
@@ -1022,7 +1045,7 @@ unsafe fn shade_lit_fragment(
             let mut nz = f.nz;
             let n_len2 = len2_3(nx, ny, nz);
             if n_len2 > 0.000001 {
-                let inv_n_len = 1.0 / n_len2.sqrt();
+                let inv_n_len = fast_rsqrt(n_len2);
                 nx *= inv_n_len;
                 ny *= inv_n_len;
                 nz *= inv_n_len;
@@ -1042,7 +1065,7 @@ unsafe fn shade_lit_fragment(
                 lz = ctx.light_pos.z - ez;
                 let l_len2 = len2_3(lx, ly, lz);
                 if l_len2 > 0.000001 {
-                    let inv_l_len = 1.0 / l_len2.sqrt();
+                    let inv_l_len = fast_rsqrt(l_len2);
                     lx *= inv_l_len;
                     ly *= inv_l_len;
                     lz *= inv_l_len;
@@ -1074,7 +1097,7 @@ unsafe fn shade_lit_fragment(
                     if ndotl > 0.0 {
                         let v_len2 = len2_3(ex, ey, ez);
                         if v_len2 > 0.000001 {
-                            let inv_v_len = -1.0 / v_len2.sqrt();
+                            let inv_v_len = -fast_rsqrt(v_len2); // negate: eye at origin
                             ex *= inv_v_len;
                             ey *= inv_v_len;
                             ez *= inv_v_len;
@@ -1084,7 +1107,7 @@ unsafe fn shade_lit_fragment(
                         let hz = lz + ez;
                         let h_len2 = len2_3(hx, hy, hz);
                         if h_len2 > 0.000001 {
-                            let inv_h_len = 1.0 / h_len2.sqrt();
+                            let inv_h_len = fast_rsqrt(h_len2);
                             let hhx = hx * inv_h_len;
                             let hhy = hy * inv_h_len;
                             let hhz = hz * inv_h_len;
@@ -1136,7 +1159,7 @@ unsafe fn shade_lit_fragment(
                 let mut nnz = f.nz;
                 let nl2 = nnx * nnx + nny * nny + nnz * nnz;
                 if nl2 > 1e-12 {
-                    let invn = 1.0 / nl2.sqrt();
+                    let invn = fast_rsqrt(nl2);
                     nnx *= invn;
                     nny *= invn;
                     nnz *= invn;
@@ -1245,6 +1268,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
         let (sr0_w, sr1_w, sr2_w) = (setup.sr0_w, setup.sr1_w, setup.sr2_w);
         let (sq0_w, sq1_w, sq2_w) = (setup.sq0_w, setup.sq1_w, setup.sq2_w);
         let perspective_correct_normals = setup.perspective_correct_normals;
+        let opaque = setup.opaque;
 
         let mut tex_level: Option<&PackedTextureLevel> = None;
         let mut aniso_axis_u = 0.0f32;
@@ -1382,12 +1406,13 @@ pub unsafe fn draw_triangle_barycentric_strip(
                             let qaw1 = w1v.abs();
                             let qaw2 = w2v.abs();
                             let qwsum = qaw0 + qaw1 + qaw2;
-                            let zv = interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) / qwsum;
+                            // One reciprocal of the edge-sum, reused for z and the barycentrics.
+                            let inv_qwsum = F32x4::splat(1.0) / qwsum;
+                            let zv = interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum;
                             let xu = x as usize;
                             let dbuf = F32x4::load(row_depth.add(xu));
 
                             if !F32x4::any_depth_reject(zv, dbuf) {
-                                let inv_qwsum = F32x4::splat(1.0) / qwsum;
                                 let b0v = qaw0 * inv_qwsum;
                                 let b1v = qaw1 * inv_qwsum;
                                 let b2v = qaw2 * inv_qwsum;
@@ -1399,7 +1424,11 @@ pub unsafe fn draw_triangle_barycentric_strip(
                                 let rv = interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v);
                                 let gv = interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v);
                                 let bv = interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v);
-                                let av = interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v);
+                                let av = if opaque {
+                                    F32x4::splat(1.0)
+                                } else {
+                                    interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v)
+                                };
 
                                 let (nxv, nyv, nzv) = if perspective_correct_normals {
                                     (
@@ -1490,11 +1519,11 @@ pub unsafe fn draw_triangle_barycentric_strip(
                     let aw1 = w1.abs();
                     let aw2 = w2.abs();
                     let w_sum = aw0 + aw1 + aw2;
-                    let z = interp3s(v0.z, aw0, v1.z, aw1, v2.z, aw2) / w_sum;
+                    let inv_w_sum = 1.0 / w_sum;
+                    let z = interp3s(v0.z, aw0, v1.z, aw1, v2.z, aw2) * inv_w_sum;
                     if z >= *row_depth.add(x as usize) {
                         break 'scalar;
                     }
-                    let inv_w_sum = 1.0 / w_sum;
                     let b0b = aw0 * inv_w_sum;
                     let b1b = aw1 * inv_w_sum;
                     let b2b = aw2 * inv_w_sum;
@@ -1562,7 +1591,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
                             r: rgba[0],
                             g: rgba[1],
                             b: rgba[2],
-                            a: rgba[3],
+                            a: if opaque { 1.0 } else { rgba[3] },
                             nx: if perspective_correct_normals { nxsq[0] * persp } else { nxsq[0] },
                             ny: if perspective_correct_normals { nxsq[1] * persp } else { nxsq[1] },
                             nz: if perspective_correct_normals { nxsq[2] * persp } else { nxsq[2] },
@@ -1582,7 +1611,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
                         r: v0.r * b0b + v1.r * b1b + v2.r * b2b,
                         g: v0.g * b0b + v1.g * b1b + v2.g * b2b,
                         b: v0.b * b0b + v1.b * b1b + v2.b * b2b,
-                        a: v0.a * b0b + v1.a * b1b + v2.a * b2b,
+                        a: if opaque { 1.0 } else { v0.a * b0b + v1.a * b1b + v2.a * b2b },
                         nx: if perspective_correct_normals { (nx0_w * b0b + nx1_w * b1b + nx2_w * b2b) / inv_w } else { v0.nx * b0b + v1.nx * b1b + v2.nx * b2b },
                         ny: if perspective_correct_normals { (ny0_w * b0b + ny1_w * b1b + ny2_w * b2b) / inv_w } else { v0.ny * b0b + v1.ny * b1b + v2.ny * b2b },
                         nz: if perspective_correct_normals { (nz0_w * b0b + nz1_w * b1b + nz2_w * b2b) / inv_w } else { v0.nz * b0b + v1.nz * b1b + v2.nz * b2b },

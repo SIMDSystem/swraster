@@ -143,7 +143,10 @@ fn buildPackedTexture(allocator: std.mem.Allocator, s: *Surface) !*PackedTexture
     return tex;
 }
 
-pub inline fn sampleTextureBilinear(level: *const PackedTextureLevel, u: f32, v: f32) u32 {
+// One bilinear tap as an *unrounded* RGB vector. Shared by the point and
+// anisotropic samplers so the aniso path can accumulate taps in-register
+// instead of round-tripping each tap through an integer pack.
+pub inline fn sampleTextureBilinearRgb(level: *const PackedTextureLevel, u: f32, v: f32) @Vector(3, f32) {
     // .optimized enables FMA contraction (Zig defaults to strict).
     @setFloatMode(.optimized);
     const fx = u * @as(f32, @floatFromInt(level.w)) - 0.5;
@@ -172,12 +175,20 @@ pub inline fn sampleTextureBilinear(level: *const PackedTextureLevel, u: f32, v:
     acc = la.mulAdd(@Vector(3, f32), unpackRgbF32(c10), s10, acc);
     acc = la.mulAdd(@Vector(3, f32), unpackRgbF32(c01), s01, acc);
     acc = la.mulAdd(@Vector(3, f32), unpackRgbF32(c11), s11, acc);
-    acc += @as(@Vector(3, f32), @splat(0.5));
+    return acc;
+}
 
-    const r: u32 = @intFromFloat(acc[0]);
-    const g: u32 = @intFromFloat(acc[1]);
-    const b: u32 = @intFromFloat(acc[2]);
+// Round an unrounded RGB vector to a packed 0x00RRGGBB pixel.
+pub inline fn packTextureRgb(acc: @Vector(3, f32)) u32 {
+    const rounded = acc + @as(@Vector(3, f32), @splat(0.5));
+    const r: u32 = @intFromFloat(rounded[0]);
+    const g: u32 = @intFromFloat(rounded[1]);
+    const b: u32 = @intFromFloat(rounded[2]);
     return (r << 16) | (g << 8) | b;
+}
+
+pub inline fn sampleTextureBilinear(level: *const PackedTextureLevel, u: f32, v: f32) u32 {
+    return packTextureRgb(sampleTextureBilinearRgb(level, u, v));
 }
 
 inline fn unpackRgbF32(c: u32) @Vector(3, f32) {
@@ -191,17 +202,12 @@ inline fn unpackRgbF32(c: u32) @Vector(3, f32) {
 pub inline fn sampleTextureAnisotropic(level: *const PackedTextureLevel, u: f32, v: f32, axis_u: f32, axis_v: f32, taps: i32) u32 {
     @setFloatMode(.optimized);
     if (taps <= 1) return sampleTextureBilinear(level, u, v);
-    var r: u32 = 0;
-    var g: u32 = 0;
-    var b: u32 = 0;
+    var acc: @Vector(3, f32) = @splat(0.0);
     var i: i32 = 0;
     while (i < taps) : (i += 1) {
         const t = (@as(f32, @floatFromInt(i)) + 0.5) / @as(f32, @floatFromInt(taps)) - 0.5;
-        const c = sampleTextureBilinear(level, u + axis_u * t, v + axis_v * t);
-        r += (c >> 16) & 0xff;
-        g += (c >> 8) & 0xff;
-        b += c & 0xff;
+        acc += sampleTextureBilinearRgb(level, u + axis_u * t, v + axis_v * t);
     }
-    const tu: u32 = @intCast(taps);
-    return ((r / tu) << 16) | ((g / tu) << 8) | (b / tu);
+    const inv_taps: @Vector(3, f32) = @splat(1.0 / @as(f32, @floatFromInt(taps)));
+    return packTextureRgb(acc * inv_taps);
 }

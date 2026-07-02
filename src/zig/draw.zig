@@ -97,6 +97,7 @@ pub const RasterTriangleSetup = struct {
     sq1_w: f32 = 0,
     sq2_w: f32 = 0,
     perspective_correct_normals: bool = false,
+    is_opaque: bool = false, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 };
 
 pub fn buildRasterTriangleSetup(v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, screen_width: i32, screen_height: i32) RasterTriangleSetup {
@@ -168,6 +169,7 @@ pub fn buildRasterTriangleSetup(v0: *const VertexVaryings, v1: *const VertexVary
     const invw_rel_span = (invw_max - invw_min) / @max(invw_max, 0.000001);
     const screen_extent = @max(@as(f32, @floatFromInt(setup.x_max - setup.x_min)), @as(f32, @floatFromInt(setup.y_max - setup.y_min)));
     setup.perspective_correct_normals = (invw_rel_span * screen_extent) > config.NORMAL_PERSPECTIVE_THRESHOLD;
+    setup.is_opaque = (v0.a >= 0.995 and v1.a >= 0.995 and v2.a >= 0.995);
     setup.valid = true;
     return setup;
 }
@@ -431,6 +433,9 @@ const LitCtx = struct {
 
 // Shared Lit back-end for one pixel; called per-pixel (scalar) and per-lane (quad).
 inline fn shadeLitFragment(ctx: *const LitCtx, row_pixels: [*]Pixel32, row_depth: [*]f32, x: i32, y: i32, z: f32, inv_w: f32, f: LitFrag) void {
+    // .optimized: FMA contraction plus, on the native lane (LLVM), the per-pixel
+    // 1.0/@sqrt normalizations below lower to hardware rsqrt estimate + one
+    // Newton-Raphson step -- the C++ fast_rsqrt path, emitted by the backend.
     @setFloatMode(.optimized);
     const u = f.u - @floor(f.u);
     const v = f.v - @floor(f.v);
@@ -655,6 +660,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     const sq1_w = setup.sq1_w;
     const sq2_w = setup.sq2_w;
     const perspective_correct_normals = setup.perspective_correct_normals;
+    const is_opaque = setup.is_opaque;
 
     const has_texture = texture != null and texture.?.levels.len != 0 and texture.?.levels[0].rgb.len != 0;
     var tex_level: ?*const PackedTextureLevel = null;
@@ -797,11 +803,12 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                     const qaw1 = @abs(w1v);
                     const qaw2 = @abs(w2v);
                     const qwsum = qaw0 + qaw1 + qaw2;
-                    const zv = (@as(@Vector(4, f32), @splat(v0.z)) * qaw0 + @as(@Vector(4, f32), @splat(v1.z)) * qaw1 + @as(@Vector(4, f32), @splat(v2.z)) * qaw2) / qwsum;
+                    // One reciprocal of the edge-sum, reused for z and the barycentrics.
+                    const inv_qwsum = vone / qwsum;
+                    const zv = (@as(@Vector(4, f32), @splat(v0.z)) * qaw0 + @as(@Vector(4, f32), @splat(v1.z)) * qaw1 + @as(@Vector(4, f32), @splat(v2.z)) * qaw2) * inv_qwsum;
                     const xu: usize = @intCast(x);
                     const dbuf: @Vector(4, f32) = .{ row_depth[xu], row_depth[xu + 1], row_depth[xu + 2], row_depth[xu + 3] };
                     if (@reduce(.Add, @select(f32, zv >= dbuf, vone, vzero)) == 0.0) {
-                        const inv_qwsum = vone / qwsum;
                         const b0v = qaw0 * inv_qwsum;
                         const b1v = qaw1 * inv_qwsum;
                         const b2v = qaw2 * inv_qwsum;
@@ -813,7 +820,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                         const rv = @as(@Vector(4, f32), @splat(v0.r)) * b0v + @as(@Vector(4, f32), @splat(v1.r)) * b1v + @as(@Vector(4, f32), @splat(v2.r)) * b2v;
                         const gv = @as(@Vector(4, f32), @splat(v0.g)) * b0v + @as(@Vector(4, f32), @splat(v1.g)) * b1v + @as(@Vector(4, f32), @splat(v2.g)) * b2v;
                         const bvv = @as(@Vector(4, f32), @splat(v0.b)) * b0v + @as(@Vector(4, f32), @splat(v1.b)) * b1v + @as(@Vector(4, f32), @splat(v2.b)) * b2v;
-                        const avv = @as(@Vector(4, f32), @splat(v0.a)) * b0v + @as(@Vector(4, f32), @splat(v1.a)) * b1v + @as(@Vector(4, f32), @splat(v2.a)) * b2v;
+                        const avv = if (is_opaque) @as(@Vector(4, f32), @splat(1.0)) else @as(@Vector(4, f32), @splat(v0.a)) * b0v + @as(@Vector(4, f32), @splat(v1.a)) * b1v + @as(@Vector(4, f32), @splat(v2.a)) * b2v;
 
                         var nxv: @Vector(4, f32) = undefined;
                         var nyv: @Vector(4, f32) = undefined;
@@ -873,10 +880,10 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                 const aw1 = @abs(w1);
                 const aw2 = @abs(w2);
                 const w_sum = aw0 + aw1 + aw2;
-                const z = (v0.z * aw0 + v1.z * aw1 + v2.z * aw2) / w_sum;
+                const inv_w_sum = 1.0 / w_sum;
+                const z = (v0.z * aw0 + v1.z * aw1 + v2.z * aw2) * inv_w_sum;
                 if (z >= row_depth[@intCast(x)]) break :scalar;
 
-                const inv_w_sum = 1.0 / w_sum;
                 const b0 = aw0 * inv_w_sum;
                 const b1 = aw1 * inv_w_sum;
                 const b2 = aw2 * inv_w_sum;
@@ -930,7 +937,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                     .r = v0.r * b0 + v1.r * b1 + v2.r * b2,
                     .g = v0.g * b0 + v1.g * b1 + v2.g * b2,
                     .b = v0.b * b0 + v1.b * b1 + v2.b * b2,
-                    .a = v0.a * b0 + v1.a * b1 + v2.a * b2,
+                    .a = if (is_opaque) 1.0 else v0.a * b0 + v1.a * b1 + v2.a * b2,
                     .nx = if (perspective_correct_normals) (nx0_w * b0 + nx1_w * b1 + nx2_w * b2) / inv_w else v0.nx * b0 + v1.nx * b1 + v2.nx * b2,
                     .ny = if (perspective_correct_normals) (ny0_w * b0 + ny1_w * b1 + ny2_w * b2) / inv_w else v0.ny * b0 + v1.ny * b1 + v2.ny * b2,
                     .nz = if (perspective_correct_normals) (nz0_w * b0 + nz1_w * b1 + nz2_w * b2) / inv_w else v0.nz * b0 + v1.nz * b1 + v2.nz * b2,

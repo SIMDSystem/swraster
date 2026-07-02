@@ -105,19 +105,18 @@ pub fn sampleShadowCompareBilinear2x2(shadow_depth: ?[*]const ShadowDepth, shado
         grid[gy][2] = cmp[2];
     }
 
-    var sum: f32 = 0.0;
-    inline for (0..2) |oy| {
-        inline for (0..2) |ox| {
-            const c00 = grid[oy + 0][ox + 0];
-            const c10 = grid[oy + 0][ox + 1];
-            const c01 = grid[oy + 1][ox + 0];
-            const c11 = grid[oy + 1][ox + 1];
-            const cx0 = c00 + (c10 - c00) * wx;
-            const cx1 = c01 + (c11 - c01) * wx;
-            sum += cx0 + (cx1 - cx0) * wy;
-        }
-    }
-    return sum * 0.25;
+    // The four 2x2 bilinear taps over the 3x3 grid collapse to one separable
+    // weighted sum: column weights {1-wx, 1, wx}, row weights {1-wy, 1, wy}
+    // (each grid cell's total contribution across the four taps). Fewer ops than
+    // the tap loop and trivially vectorizable; identical result (grid is 0/1).
+    const cw0 = 1.0 - wx;
+    const cw2 = wx;
+    const rw0 = 1.0 - wy;
+    const rw2 = wy;
+    const rc0 = grid[0][0] * cw0 + grid[0][1] + grid[0][2] * cw2;
+    const rc1 = grid[1][0] * cw0 + grid[1][1] + grid[1][2] * cw2;
+    const rc2 = grid[2][0] * cw0 + grid[2][1] + grid[2][2] * cw2;
+    return (rc0 * rw0 + rc1 + rc2 * rw2) * 0.25;
 }
 
 pub fn sampleShadowPcf(shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, shadow: Vec4) f32 {

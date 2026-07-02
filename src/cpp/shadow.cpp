@@ -99,19 +99,16 @@ float sample_shadow_compare_bilinear_2x2(const ShadowDepth* shadow_depth, int sh
         }
     }
 
-    float sum = 0.0f;
-    for (int oy = 0; oy < 2; oy++) {
-        for (int ox = 0; ox < 2; ox++) {
-            float c00 = grid[oy][ox];
-            float c10 = grid[oy][ox + 1];
-            float c01 = grid[oy + 1][ox];
-            float c11 = grid[oy + 1][ox + 1];
-            float cx0 = c00 + (c10 - c00) * wx;
-            float cx1 = c01 + (c11 - c01) * wx;
-            sum += cx0 + (cx1 - cx0) * wy;
-        }
-    }
-    return sum * 0.25f;
+    // The four 2x2 bilinear taps over the 3x3 grid collapse to one separable
+    // weighted sum: column weights {1-wx, 1, wx}, row weights {1-wy, 1, wy}
+    // (each grid cell's total contribution across the four taps). Fewer ops than
+    // the tap loop and trivially vectorizable; identical result (grid is 0/1).
+    float cw0 = 1.0f - wx, cw2 = wx;
+    float rw0 = 1.0f - wy, rw2 = wy;
+    float rc0 = grid[0][0] * cw0 + grid[0][1] + grid[0][2] * cw2;
+    float rc1 = grid[1][0] * cw0 + grid[1][1] + grid[1][2] * cw2;
+    float rc2 = grid[2][0] * cw0 + grid[2][1] + grid[2][2] * cw2;
+    return (rc0 * rw0 + rc1 + rc2 * rw2) * 0.25f;
 }
 
 float sample_shadow_pcf(const ShadowDepth* shadow_depth, int shadow_size, const Vector4f& shadow) {
