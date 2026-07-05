@@ -324,6 +324,9 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 				if event.key == 'q' || event.key == 'Q' {
 					sync.atomic_store_explicit(&quad_path_enabled, !sync.atomic_load_explicit(&quad_path_enabled, .Relaxed), .Relaxed)
 				}
+				if event.key == 'v' || event.key == 'V' {
+					sync.atomic_store_explicit(&vec_shade_enabled, !sync.atomic_load_explicit(&vec_shade_enabled, .Relaxed), .Relaxed)
+				}
 				if event.key == 'b' || event.key == 'B' {
 					sync.atomic_store_explicit(&raster_hard_barrier, !sync.atomic_load_explicit(&raster_hard_barrier, .Relaxed), .Relaxed)
 				}

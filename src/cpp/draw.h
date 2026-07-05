@@ -15,6 +15,9 @@ struct LuminaireConeBuffer;
 // Q-key A/B toggle: force the scalar path instead of the 4-wide quad path.
 extern std::atomic<bool> g_quad_path_enabled;
 
+// V-key A/B toggle (spike): vectorized quad-path shade vs scalar-per-lane.
+extern std::atomic<bool> g_vec_shade_enabled;
+
 enum class TriangleShader {
     Lit,
     DebugUnlitRed,
@@ -113,7 +116,7 @@ void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
                                      float* normal_buffer, float* linear_z,
                                      int screen_width, int screen_height,
-                                     VertexVaryings v0, VertexVaryings v1, VertexVaryings v2,
+                                     const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
                                      PixelFormat* format, const PackedTexture* texture,
                                      const Eigen::Vector3f& light_dir,
                                      const Eigen::Vector3f& light_pos,

@@ -28,7 +28,7 @@ pub fn sortByKey(
     if (n < 2) return;
 
     keys.clearRetainingCapacity();
-    keys.ensureTotalCapacity(std.heap.c_allocator, n) catch unreachable;
+    keys.ensureTotalCapacity(std.heap.c_allocator, n) catch @panic("OOM");
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         keys.appendAssumeCapacity(.{ .key = keyOf(&items[i]), .idx = i });
@@ -41,7 +41,7 @@ pub fn sortByKey(
     }
 
     gather.clearRetainingCapacity();
-    gather.ensureTotalCapacity(std.heap.c_allocator, n) catch unreachable;
+    gather.ensureTotalCapacity(std.heap.c_allocator, n) catch @panic("OOM");
     for (keys.items) |ki| {
         gather.appendAssumeCapacity(items[ki.idx]);
     }

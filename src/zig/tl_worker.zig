@@ -139,15 +139,15 @@ fn addTriangle(tl_shared: *const TLSharedData, output: *buffers.TLThreadOutput, 
             var cc = rg.first_col;
             while (cc <= rg.last_col) : (cc += 1) {
                 var s = rg.first_strip;
-                while (s <= rg.last_strip) : (s += 1) bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, tri) catch unreachable;
+                while (s <= rg.last_strip) : (s += 1) bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, tri) catch @panic("OOM");
             }
             return;
         }
     }
     if (transparent) {
-        output.trans.append(std.heap.c_allocator, tri) catch unreachable;
+        output.trans.append(std.heap.c_allocator, tri) catch @panic("OOM");
     } else {
-        output.opaque_list.append(std.heap.c_allocator, tri) catch unreachable;
+        output.opaque_list.append(std.heap.c_allocator, tri) catch @panic("OOM");
     }
 }
 
@@ -188,12 +188,12 @@ fn emitShadowTriangle(tl_shared: *const TLSharedData, output: *buffers.TLThreadO
             var cc = rg.first_col;
             while (cc <= rg.last_col) : (cc += 1) {
                 var s = rg.first_strip;
-                while (s <= rg.last_strip) : (s += 1) output.shadow_bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, shadow_tri) catch unreachable;
+                while (s <= rg.last_strip) : (s += 1) output.shadow_bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, shadow_tri) catch @panic("OOM");
             }
             return;
         }
     }
-    output.shadow.append(std.heap.c_allocator, shadow_tri) catch unreachable;
+    output.shadow.append(std.heap.c_allocator, shadow_tri) catch @panic("OOM");
 }
 
 pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererContext, current_frame: i32) void {
@@ -304,7 +304,7 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
         clip.transformVertices(src_vertices, eye_space_vertices, &mv);
 
         if (camera_visible and !needs_near_clip) {
-            clip_space_vertices.resize(std.heap.c_allocator, eye_space_vertices.items.len) catch unreachable;
+            clip_space_vertices.resize(std.heap.c_allocator, eye_space_vertices.items.len) catch @panic("OOM");
             for (clip_space_vertices.items, eye_space_vertices.items) |*cv, ev| {
                 cv.* = ev;
                 cv.position = tl_shared.projection.mulVec4(ev.position);
@@ -508,7 +508,7 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
         fn f(dst: *RenderTriangleList, src: []const RenderTriangle, keep_sorted: bool, scratch: *RenderTriangleList, comptime less: fn (void, RenderTriangle, RenderTriangle) bool) void {
             if (src.len == 0) return;
             const old_size = dst.items.len;
-            dst.appendSlice(std.heap.c_allocator, src) catch unreachable;
+            dst.appendSlice(std.heap.c_allocator, src) catch @panic("OOM");
             if (keep_sorted and old_size > 0) {
                 // Both halves already sorted: O(n) merge of the two runs, not a
                 // re-sort of the concatenation.

@@ -392,6 +392,10 @@ void run_render_loop(RendererContext& ctx) {
                         bool was = g_quad_path_enabled.load(std::memory_order_relaxed);
                         g_quad_path_enabled.store(!was, std::memory_order_relaxed);
                     }
+                    if (event.key == 'v' || event.key == 'V') {
+                        bool was = g_vec_shade_enabled.load(std::memory_order_relaxed);
+                        g_vec_shade_enabled.store(!was, std::memory_order_relaxed);
+                    }
                     if (event.key == 'b' || event.key == 'B') {
                         bool was = raster_hard_barrier.load(std::memory_order_relaxed);
                         raster_hard_barrier.store(!was, std::memory_order_relaxed);

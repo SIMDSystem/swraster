@@ -50,7 +50,7 @@ raster_draw_color_tri :: proc(frame: ^Raster_Frame, tri: ^Render_Triangle, depth
 	rs := frame.rs
 	draw_triangle_barycentric_strip(
 		rs.pixels, rs.pitch, rs.depth_buffer, rs.normal_buffer, rs.linear_z,
-		rs.screen_width, rs.screen_height, tri.v0, tri.v1, tri.v2, rs.format, tri.texture,
+		rs.screen_width, rs.screen_height, &tri.v0, &tri.v1, &tri.v2, rs.format, tri.texture,
 		rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos,
 		rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write,
 		tri.debug_unlit_red ? .Debug_Unlit_Red : .Lit, &tri.rgb_setup,

@@ -257,12 +257,18 @@ void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
 // Q-key A/B toggle: force the scalar path instead of the 4-wide quad path.
 std::atomic<bool> g_quad_path_enabled{true};
 
+// V-key A/B toggle (spike): vectorize the quad-path shade (Phong across 4 lanes)
+// instead of scalarizing per lane. Texture/shadow stay scalar gathers. Default
+// off so behavior matches the shipped scalar-per-lane shade; on is for measuring
+// the shade-vectorization ceiling. Not yet mirrored to the other ports.
+std::atomic<bool> g_vec_shade_enabled{false};
+
 // Main strip-clipped barycentric rasterizer; flat single function to keep the
 // inner loop predictable to the optimizer.
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
                                      float* normal_buffer, float* linear_z,
                                      int screen_width, int screen_height,
-                                     VertexVaryings v0, VertexVaryings v1, VertexVaryings v2,
+                                     const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
                                      PixelFormat* format, const PackedTexture* texture,
                                      const Vector3f& light_dir, const Vector3f& light_pos, const Vector3f& spot_dir,
                                      bool use_spotlight, float spot_inner_cos, float spot_outer_cos,
@@ -548,6 +554,151 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     };
     const bool quad_on = (shader == TriangleShader::Lit) &&
                          g_quad_path_enabled.load(std::memory_order_relaxed);
+    const bool vec_shade_on = quad_on && g_vec_shade_enabled.load(std::memory_order_relaxed);
+
+    // V-on quad shade: 4-lane Phong with a per-lane write mask (coverage AND
+    // depth-pass). Interior quads arrive with an all-true mask; silhouette and
+    // depth-partial quads shade only their live lanes, replacing the per-pixel
+    // scalar edge walk. Texture and shadow are per-lane scalar gathers (no SIMD
+    // gather on NEON/wasm) skipped for dead lanes; the lighting math runs across
+    // all 4 lanes. Mirrors shade_lit.
+    auto vec_shade_quad = [&](Pixel32* qrow_pixels, float* qrow_depth, int x, int y,
+                              auto b0v, auto b1v, auto b2v,
+                              auto persp, auto zv, auto dbuf, auto qmask) {
+        auto rsqrt_v = [&](auto xx) {
+            auto e = hs::ApproximateReciprocalSqrt(xx);
+            auto e2 = hs::Mul(e, e);
+            return hs::Mul(e, hs::Sub(hs::Set(df, 1.5f),
+                                      hs::Mul(hs::Set(df, 0.5f), hs::Mul(xx, e2))));
+        };
+        uint8_t mbits[1];
+        hs::StoreMaskBits(df, qmask, mbits);
+
+        auto uvec = hs::Mul(interp3v(u0_w, b0v, u1_w, b1v, u2_w, b2v), persp);
+        auto vvec = hs::Mul(interp3v(v0_w, b0v, v1_w, b1v, v2_w, b2v), persp);
+        auto rvec = interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v);
+        auto gvec = interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v);
+        auto bvec = interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v);
+        auto nxv = perspective_correct_normals ? hs::Mul(interp3v(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v), persp) : interp3v(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v);
+        auto nyv = perspective_correct_normals ? hs::Mul(interp3v(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v), persp) : interp3v(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v);
+        auto nzv = perspective_correct_normals ? hs::Mul(interp3v(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v), persp) : interp3v(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v);
+        auto exv = hs::Mul(interp3v(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v), persp);
+        auto eyv = hs::Mul(interp3v(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v), persp);
+        auto ezv = hs::Mul(interp3v(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v), persp);
+
+        // Texture: scalar gather on live lanes, u/v wrapped to [0,1). Dead lanes
+        // may hold extrapolated/NaN u,v; they are skipped and masked out below.
+        float uu[4], vv[4];
+        hs::StoreU(hs::Sub(uvec, hs::Floor(uvec)), df, uu);
+        hs::StoreU(hs::Sub(vvec, hs::Floor(vvec)), df, vv);
+        float tr[4], tg[4], tb[4];
+        if (has_texture) {
+            for (int k = 0; k < 4; k++) {
+                if (!((mbits[0] >> k) & 1)) { tr[k] = tg[k] = tb[k] = 0.0f; continue; }
+                uint32_t tc = sample_texture_anisotropic(*tex_level, uu[k], vv[k], aniso_axis_u, aniso_axis_v, aniso_taps);
+                tr[k] = (float)((tc >> 16) & 0xff); tg[k] = (float)((tc >> 8) & 0xff); tb[k] = (float)(tc & 0xff);
+            }
+        } else { for (int k = 0; k < 4; k++) { tr[k] = 255.0f; tg[k] = 255.0f; tb[k] = 255.0f; } }
+        auto final_r = hs::Mul(hs::LoadU(df, tr), rvec);
+        auto final_g = hs::Mul(hs::LoadU(df, tg), gvec);
+        auto final_b = hs::Mul(hs::LoadU(df, tb), bvec);
+
+        // Normalized normal (lighting + G-buffer).
+        auto n_len2 = hs::MulAdd(nzv, nzv, hs::MulAdd(nyv, nyv, hs::Mul(nxv, nxv)));
+        auto n_ok   = hs::Gt(n_len2, hs::Set(df, 0.000001f));
+        auto inv_n  = rsqrt_v(hs::Max(n_len2, hs::Set(df, 1e-20f)));
+        auto Nx = hs::IfThenElse(n_ok, hs::Mul(nxv, inv_n), nxv);
+        auto Ny = hs::IfThenElse(n_ok, hs::Mul(nyv, inv_n), nyv);
+        auto Nz = hs::IfThenElse(n_ok, hs::Mul(nzv, inv_n), nzv);
+
+        if (ENABLE_PHONG_SHADING) {
+            float lvis[4];
+            if (shadow_depth && shadow_size > 0) {
+                float sss[4], sts[4], srs[4], sqs[4];
+                hs::StoreU(hs::Mul(interp3v(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v), persp), df, sss);
+                hs::StoreU(hs::Mul(interp3v(st0_w, b0v, st1_w, b1v, st2_w, b2v), persp), df, sts);
+                hs::StoreU(hs::Mul(interp3v(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v), persp), df, srs);
+                hs::StoreU(hs::Mul(interp3v(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v), persp), df, sqs);
+                for (int k = 0; k < 4; k++) {
+                    if (!((mbits[0] >> k) & 1)) { lvis[k] = 1.0f; continue; }
+                    float isq = 1.0f / sqs[k];
+                    lvis[k] = sample_shadow_compare_bilinear_2x2(shadow_depth, shadow_size, sss[k] * isq, sts[k] * isq, srs[k] * isq);
+                }
+            } else { for (int k = 0; k < 4; k++) lvis[k] = 1.0f; }
+            auto light_vis = hs::LoadU(df, lvis);
+
+            auto Lx = vzero4, Ly = vzero4, Lz = vzero4, light_scale = vone4;
+            if (use_spotlight) {
+                auto lxv = hs::Sub(hs::Set(df, light_pos.x()), exv);
+                auto lyv = hs::Sub(hs::Set(df, light_pos.y()), eyv);
+                auto lzv = hs::Sub(hs::Set(df, light_pos.z()), ezv);
+                auto l_len2 = hs::MulAdd(lzv, lzv, hs::MulAdd(lyv, lyv, hs::Mul(lxv, lxv)));
+                auto inv_l  = rsqrt_v(hs::Max(l_len2, hs::Set(df, 1e-20f)));
+                Lx = hs::Mul(lxv, inv_l); Ly = hs::Mul(lyv, inv_l); Lz = hs::Mul(lzv, inv_l);
+                auto cone_cos = hs::Sub(vzero4, hs::MulAdd(Lz, hs::Set(df, spot_dir.z()), hs::MulAdd(Ly, hs::Set(df, spot_dir.y()), hs::Mul(Lx, hs::Set(df, spot_dir.x())))));
+                auto t = hs::Mul(hs::Sub(cone_cos, hs::Set(df, spot_outer_cos)), hs::Set(df, 1.0f / (spot_inner_cos - spot_outer_cos)));
+                t = hs::Min(vone4, hs::Max(vzero4, t));
+                auto atten = hs::Div(hs::Set(df, 3.5f), hs::MulAdd(hs::Set(df, 0.004f), l_len2, vone4));
+                auto l_ok = hs::Gt(l_len2, hs::Set(df, 0.000001f));
+                light_scale = hs::IfThenElseZero(l_ok, hs::Mul(t, atten));
+            } else {
+                Lx = hs::Set(df, light_dir.x()); Ly = hs::Set(df, light_dir.y()); Lz = hs::Set(df, light_dir.z());
+            }
+            auto ndotl = hs::Max(vzero4, hs::MulAdd(Nz, Lz, hs::MulAdd(Ny, Ly, hs::Mul(Nx, Lx))));
+            auto lvls  = hs::Mul(light_vis, light_scale);
+            auto diffuse = hs::Add(hs::Set(df, 0.35f), hs::Mul(hs::Set(df, 0.8f), hs::Mul(ndotl, lvls)));
+
+            auto v_len2 = hs::MulAdd(ezv, ezv, hs::MulAdd(eyv, eyv, hs::Mul(exv, exv)));
+            auto inv_v  = hs::Sub(vzero4, rsqrt_v(hs::Max(v_len2, hs::Set(df, 1e-20f)))); // eye at origin
+            auto Vx = hs::Mul(exv, inv_v), Vy = hs::Mul(eyv, inv_v), Vz = hs::Mul(ezv, inv_v);
+            auto Hx = hs::Add(Lx, Vx), Hy = hs::Add(Ly, Vy), Hz = hs::Add(Lz, Vz);
+            auto h_len2 = hs::MulAdd(Hz, Hz, hs::MulAdd(Hy, Hy, hs::Mul(Hx, Hx)));
+            auto inv_h  = rsqrt_v(hs::Max(h_len2, hs::Set(df, 1e-20f)));
+            auto sd = hs::Max(vzero4, hs::Mul(inv_h, hs::MulAdd(Nz, Hz, hs::MulAdd(Ny, Hy, hs::Mul(Nx, Hx)))));
+            auto sd2 = hs::Mul(sd, sd); auto sd4 = hs::Mul(sd2, sd2); auto sd8 = hs::Mul(sd4, sd4);
+            auto sd16 = hs::Mul(sd8, sd8); auto sd32 = hs::Mul(sd16, sd16);
+            auto spec_full = hs::Mul(hs::Mul(sd32, sd16), hs::Mul(hs::Set(df, 150.0f), lvls));
+            auto spec = hs::IfThenElseZero(hs::And(hs::Gt(ndotl, vzero4), hs::Gt(light_scale, vzero4)), spec_full);
+            final_r = hs::MulAdd(final_r, diffuse, spec);
+            final_g = hs::MulAdd(final_g, diffuse, spec);
+            final_b = hs::MulAdd(final_b, diffuse, spec);
+        }
+
+        auto c255 = hs::Set(df, 255.0f);
+        final_r = hs::Min(final_r, c255);
+        final_g = hs::Min(final_g, c255);
+        final_b = hs::Min(final_b, c255);
+        float fr[4], fg[4], fb[4], av[4];
+        hs::StoreU(final_r, df, fr); hs::StoreU(final_g, df, fg); hs::StoreU(final_b, df, fb);
+        if (opaque) { av[0] = av[1] = av[2] = av[3] = 1.0f; }
+        else hs::StoreU(interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v), df, av);
+        for (int k = 0; k < 4; k++) {
+            if (!((mbits[0] >> k) & 1)) continue;
+            float rr = fr[k], gg = fg[k], bb = fb[k], a = av[k];
+            if (a < 0.995f && a > 0.005f) {
+                uint8_t dr, dg, db; unpack_rgb_fast(qrow_pixels[x + k], format, dr, dg, db);
+                float ia = 1.0f - a;
+                rr = rr * a + dr * ia; gg = gg * a + dg * ia; bb = bb * a + db * ia;
+            }
+            qrow_pixels[x + k] = pack_rgb_fast(format, (uint8_t)rr, (uint8_t)gg, (uint8_t)bb);
+        }
+        if (depth_write) {
+            hs::StoreU(hs::IfThenElse(qmask, zv, dbuf), df, qrow_depth + x);
+            if (linear_z) {
+                float* lzp = linear_z + (size_t)y * screen_width + x;
+                hs::StoreU(hs::IfThenElse(qmask, persp, hs::LoadU(df, lzp)), df, lzp);
+            }
+            if (normal_buffer) {
+                float NXa[4], NYa[4], NZa[4];
+                hs::StoreU(Nx, df, NXa); hs::StoreU(Ny, df, NYa); hs::StoreU(Nz, df, NZa);
+                for (int k = 0; k < 4; k++) {
+                    if (!((mbits[0] >> k) & 1)) continue;
+                    float* nb = normal_buffer + ((size_t)y * screen_width + x + k) * 3;
+                    nb[0] = NXa[k]; nb[1] = NYa[k]; nb[2] = NZa[k];
+                }
+            }
+        }
+    };
 
     for (int y = y_min; y <= y_max; y++) {
         float w0 = w0_row, w1 = w1_row, w2 = w2_row;
@@ -561,7 +712,33 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                 auto w2v = hs::MulAdd(hs::Set(df, A2), lane_iota, hs::Set(df, w2));
                 auto mn = hs::Min(w0v, hs::Min(w1v, w2v));
                 auto mx = hs::Max(w0v, hs::Max(w1v, w2v));
-                if (hs::AllFalse(df, hs::And(hs::Lt(mn, vzero4), hs::Gt(mx, vzero4)))) {
+                auto mixed = hs::And(hs::Lt(mn, vzero4), hs::Gt(mx, vzero4));
+                if (vec_shade_on) {
+                    // Masked quad path: consumes all 4 pixels regardless of
+                    // coverage; live lanes = inside AND depth-pass. Fully dead
+                    // quads are a 4-wide reject.
+                    auto qaw0 = hs::Abs(w0v);
+                    auto qaw1 = hs::Abs(w1v);
+                    auto qaw2 = hs::Abs(w2v);
+                    auto qwsum = hs::Add(qaw0, hs::Add(qaw1, qaw2));
+                    auto inv_qwsum = hs::Div(vone4, qwsum);
+                    auto zv = hs::Mul(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), inv_qwsum);
+                    auto dbuf = hs::LoadU(df, row_depth + x);
+                    auto qmask = hs::And(hs::Not(mixed), hs::Lt(zv, dbuf));
+                    if (!hs::AllFalse(df, qmask)) {
+                        auto b0v = hs::Mul(qaw0, inv_qwsum);
+                        auto b1v = hs::Mul(qaw1, inv_qwsum);
+                        auto b2v = hs::Mul(qaw2, inv_qwsum);
+                        auto inv_wv = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
+                        auto persp = hs::Div(vone4, inv_wv);
+                        vec_shade_quad(row_pixels, row_depth, x, y,
+                                       b0v, b1v, b2v, persp, zv, dbuf, qmask);
+                    }
+                    x += 3;
+                    w0 += A0 * 4.0f; w1 += A1 * 4.0f; w2 += A2 * 4.0f;
+                    continue;
+                }
+                if (hs::AllFalse(df, mixed)) {
                     auto qaw0 = hs::Abs(w0v);
                     auto qaw1 = hs::Abs(w1v);
                     auto qaw2 = hs::Abs(w2v);
@@ -577,6 +754,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                         auto inv_wv = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
                         auto persp = hs::Div(vone4, inv_wv);
 
+                        // Interpolate to scalars, shade per lane.
                         float zz[4], iw[4], pu[4], pv[4], pr[4], pg[4], pb[4], pa[4];
                         float pnx[4], pny[4], pnz[4], pex[4], pey[4], pez[4];
                         float pss[4], pst[4], psr[4], psq[4];

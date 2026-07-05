@@ -84,6 +84,12 @@ Triangle_Shader :: enum {
 // Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf comparison.
 quad_path_enabled: b32
 
+// Runtime toggle (V key, spike): vectorize the quad-path shade (Phong across 4
+// lanes) instead of scalarizing per lane. Texture/shadow stay scalar gathers.
+// Default off so behavior matches the shipped scalar-per-lane shade; on is for
+// measuring the shade-vectorization ceiling.
+vec_shade_enabled: b32
+
 Raster_Triangle_Setup :: struct {
 	valid:                       bool,
 	x_min, x_max, y_min, y_max: i32,
@@ -453,7 +459,7 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 draw_triangle_barycentric_strip :: proc(
 	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, normal_buffer, linear_z: [^]f32,
 	screen_width, screen_height: i32,
-	v0, v1, v2: Vertex_Varyings,
+	v0, v1, v2: ^Vertex_Varyings,
 	format: ^Pixel_Format, texture: ^Packed_Texture,
 	light_dir, light_pos, spot_dir: Vec3,
 	use_spotlight: bool, spot_inner_cos, spot_outer_cos: f32,
@@ -465,8 +471,7 @@ draw_triangle_barycentric_strip :: proc(
 	fallback_setup: Raster_Triangle_Setup
 	setup: ^Raster_Triangle_Setup
 	if precomputed_setup == nil || !precomputed_setup.valid {
-		v0c, v1c, v2c := v0, v1, v2
-		fallback_setup = build_raster_triangle_setup(&v0c, &v1c, &v2c, screen_width, screen_height)
+		fallback_setup = build_raster_triangle_setup(v0, v1, v2, screen_width, screen_height)
 		setup = &fallback_setup
 	} else {
 		setup = precomputed_setup
@@ -608,6 +613,7 @@ draw_triangle_barycentric_strip :: proc(
 	vzero := simd.f32x4(0)
 	vone := simd.f32x4(1)
 	quad_enabled := sync.atomic_load_explicit(&quad_path_enabled, .Relaxed)
+	vec_shade := sync.atomic_load_explicit(&vec_shade_enabled, .Relaxed)
 
 	for y in y_min ..= y_max {
 		w0, w1, w2 := w0_row, w1_row, w2_row
@@ -625,6 +631,180 @@ draw_triangle_barycentric_strip :: proc(
 				mn := min4(w0v, min4(w1v, w2v))
 				mx := max4(w0v, max4(w1v, w2v))
 				mixed := simd.lanes_lt(mn, vzero) & simd.lanes_gt(mx, vzero)
+				if vec_shade {
+					// Masked quad path (V key): consumes all 4 pixels regardless of
+					// coverage; live lanes = inside AND depth-pass, so fully dead
+					// quads are a 4-wide reject. Vectorized 4-lane Phong shade;
+					// texture and shadow stay scalar gathers (no SIMD gather),
+					// skipped on dead lanes. Mirrors shade_lit_fragment.
+					qaw0 := simd.abs(w0v); qaw1 := simd.abs(w1v); qaw2 := simd.abs(w2v)
+					qwsum := qaw0 + qaw1 + qaw2
+					inv_qwsum := vone / qwsum
+					zv := interp3(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum
+					xu := int(x)
+					dbuf := simd.from_slice(simd.f32x4, row_depth[xu:xu + 4])
+					// inside == NOT mixed, by De Morgan.
+					inside := simd.lanes_ge(mn, vzero) | simd.lanes_le(mx, vzero)
+					qmask := inside & simd.lanes_lt(zv, dbuf)
+					if simd.reduce_or(qmask) != 0 {
+						rsqrt_v :: #force_inline proc(x: simd.f32x4) -> simd.f32x4 {
+							return simd.f32x4(1.0) / simd.sqrt(x)
+						}
+						mbits := simd.to_array(qmask)
+						b0v := qaw0 * inv_qwsum; b1v := qaw1 * inv_qwsum; b2v := qaw2 * inv_qwsum
+						inv_wv := interp3(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v)
+						persp := vone / inv_wv
+						uv := interp3(uw0, b0v, uw1, b1v, uw2, b2v) * persp
+						vv := interp3(v0_w, b0v, v1_w, b1v, v2_w, b2v) * persp
+						rv := interp3(v0.r, b0v, v1.r, b1v, v2.r, b2v)
+						gv := interp3(v0.g, b0v, v1.g, b1v, v2.g, b2v)
+						bvv := interp3(v0.b, b0v, v1.b, b1v, v2.b, b2v)
+						avv := opaque ? vone : interp3(v0.a, b0v, v1.a, b1v, v2.a, b2v)
+						nxv, nyv, nzv: simd.f32x4
+						if perspective_correct_normals {
+							nxv = interp3(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v) * persp
+							nyv = interp3(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v) * persp
+							nzv = interp3(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v) * persp
+						} else {
+							nxv = interp3(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v)
+							nyv = interp3(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v)
+							nzv = interp3(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v)
+						}
+						exv := interp3(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v) * persp
+						eyv := interp3(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v) * persp
+						ezv := interp3(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v) * persp
+
+						// Texture: scalar gather on live lanes, u/v wrapped to [0,1).
+						// Dead lanes may hold extrapolated garbage u/v; they are
+						// skipped (tr/tg/tb stay 0) and masked out below.
+						uu := simd.to_array(uv - simd.floor(uv))
+						vvw := simd.to_array(vv - simd.floor(vv))
+						tr, tg, tb: [4]f32
+						if has_texture {
+							#unroll for k in 0 ..< 4 {
+								if mbits[k] != 0 {
+									tc := sample_texture_anisotropic(tex_level, uu[k], vvw[k], aniso_axis_u, aniso_axis_v, aniso_taps)
+									tr[k] = f32(u8(tc >> 16)); tg[k] = f32(u8(tc >> 8)); tb[k] = f32(u8(tc))
+								}
+							}
+						} else {
+							#unroll for k in 0 ..< 4 { tr[k] = 255.0; tg[k] = 255.0; tb[k] = 255.0 }
+						}
+						final_r := simd.from_array(tr) * rv
+						final_g := simd.from_array(tg) * gv
+						final_b := simd.from_array(tb) * bvv
+
+						// Normalized normal (lighting + G-buffer).
+						n_len2 := fma4(nzv, nzv, fma4(nyv, nyv, nxv * nxv))
+						n_ok := simd.lanes_gt(n_len2, simd.f32x4(0.000001))
+						inv_n := rsqrt_v(max4(n_len2, simd.f32x4(1e-20)))
+						Nx := simd.select(n_ok, nxv * inv_n, nxv)
+						Ny := simd.select(n_ok, nyv * inv_n, nyv)
+						Nz := simd.select(n_ok, nzv * inv_n, nzv)
+
+						when ENABLE_PHONG_SHADING {
+							// Shadow: scalar gather on live lanes; dead lanes keep lvis = 1.
+							lvis := [4]f32{1, 1, 1, 1}
+							if len(shadow_depth) > 0 && shadow_size > 0 {
+								sss := simd.to_array(interp3(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v) * persp)
+								sts := simd.to_array(interp3(st0_w, b0v, st1_w, b1v, st2_w, b2v) * persp)
+								srs := simd.to_array(interp3(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v) * persp)
+								sqs := simd.to_array(interp3(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v) * persp)
+								#unroll for k in 0 ..< 4 {
+									if mbits[k] != 0 {
+										isq := 1.0 / sqs[k]
+										lvis[k] = sample_shadow_compare_bilinear_2x2(shadow_depth, shadow_size, sss[k] * isq, sts[k] * isq, srs[k] * isq)
+									}
+								}
+							}
+							light_vis := simd.from_array(lvis)
+
+							Lx, Ly, Lz := vzero, vzero, vzero
+							light_scale := vone
+							if use_spotlight {
+								lxv := simd.f32x4(light_pos.x) - exv
+								lyv := simd.f32x4(light_pos.y) - eyv
+								lzv := simd.f32x4(light_pos.z) - ezv
+								l_len2 := fma4(lzv, lzv, fma4(lyv, lyv, lxv * lxv))
+								inv_l := rsqrt_v(max4(l_len2, simd.f32x4(1e-20)))
+								Lx = lxv * inv_l; Ly = lyv * inv_l; Lz = lzv * inv_l
+								cone_cos := vzero - fma4(Lz, simd.f32x4(spot_dir.z), fma4(Ly, simd.f32x4(spot_dir.y), Lx * simd.f32x4(spot_dir.x)))
+								t := (cone_cos - simd.f32x4(spot_outer_cos)) * simd.f32x4(1.0 / (spot_inner_cos - spot_outer_cos))
+								t = min4(vone, max4(vzero, t))
+								atten := simd.f32x4(3.5) / fma4(simd.f32x4(0.004), l_len2, vone)
+								l_ok := simd.lanes_gt(l_len2, simd.f32x4(0.000001))
+								light_scale = simd.select(l_ok, t * atten, vzero)
+							} else {
+								Lx = simd.f32x4(light_dir.x); Ly = simd.f32x4(light_dir.y); Lz = simd.f32x4(light_dir.z)
+							}
+							ndotl := max4(vzero, fma4(Nz, Lz, fma4(Ny, Ly, Nx * Lx)))
+							lvls := light_vis * light_scale
+							diffuse := simd.f32x4(0.35) + simd.f32x4(0.8) * (ndotl * lvls)
+
+							v_len2 := fma4(ezv, ezv, fma4(eyv, eyv, exv * exv))
+							inv_v := vzero - rsqrt_v(max4(v_len2, simd.f32x4(1e-20))) // eye at origin
+							Vx := exv * inv_v; Vy := eyv * inv_v; Vz := ezv * inv_v
+							Hx := Lx + Vx; Hy := Ly + Vy; Hz := Lz + Vz
+							h_len2 := fma4(Hz, Hz, fma4(Hy, Hy, Hx * Hx))
+							inv_h := rsqrt_v(max4(h_len2, simd.f32x4(1e-20)))
+							sd := max4(vzero, inv_h * fma4(Nz, Hz, fma4(Ny, Hy, Nx * Hx)))
+							sd2 := sd * sd; sd4 := sd2 * sd2; sd8 := sd4 * sd4
+							sd16 := sd8 * sd8; sd32 := sd16 * sd16
+							spec_full := (sd32 * sd16) * (simd.f32x4(150.0) * lvls)
+							spec_mask := simd.lanes_gt(ndotl, vzero) & simd.lanes_gt(light_scale, vzero)
+							spec := simd.select(spec_mask, spec_full, vzero)
+							final_r = fma4(final_r, diffuse, spec)
+							final_g = fma4(final_g, diffuse, spec)
+							final_b = fma4(final_b, diffuse, spec)
+						}
+
+						c255 := simd.f32x4(255.0)
+						final_r = min4(final_r, c255)
+						final_g = min4(final_g, c255)
+						final_b = min4(final_b, c255)
+						fr := simd.to_array(final_r)
+						fg := simd.to_array(final_g)
+						fb := simd.to_array(final_b)
+						av := simd.to_array(avv)
+						#unroll for k in 0 ..< 4 {
+							if mbits[k] != 0 {
+								rr := fr[k]; gg := fg[k]; bb := fb[k]; a := av[k]
+								if a < 0.995 && a > 0.005 {
+									dst := unpack_rgb_fast(row_pixels[x + i32(k)], format)
+									ia := 1.0 - a
+									rr = rr * a + f32(dst.r) * ia
+									gg = gg * a + f32(dst.g) * ia
+									bb = bb * a + f32(dst.b) * ia
+								}
+								row_pixels[x + i32(k)] = pack_rgb_fast(format, u8(rr), u8(gg), u8(bb))
+							}
+						}
+						if depth_write {
+							intrinsics.unaligned_store((^simd.f32x4)(&row_depth[xu]), simd.select(qmask, zv, dbuf))
+							if linear_z != nil {
+								lzp := int(y * screen_width + x)
+								old_lz := simd.from_slice(simd.f32x4, linear_z[lzp:lzp + 4])
+								intrinsics.unaligned_store((^simd.f32x4)(&linear_z[lzp]), simd.select(qmask, persp, old_lz))
+							}
+							if normal_buffer != nil {
+								NXa := simd.to_array(Nx)
+								NYa := simd.to_array(Ny)
+								NZa := simd.to_array(Nz)
+								#unroll for k in 0 ..< 4 {
+									if mbits[k] != 0 {
+										nb_base := int((y * screen_width + x + i32(k)) * 3)
+										normal_buffer[nb_base] = NXa[k]
+										normal_buffer[nb_base + 1] = NYa[k]
+										normal_buffer[nb_base + 2] = NZa[k]
+									}
+								}
+							}
+						}
+					}
+					x += 4
+					w0 += A0 * 4.0; w1 += A1 * 4.0; w2 += A2 * 4.0
+					continue
+				}
 				if simd.reduce_or(mixed) == 0 {
 					qaw0 := simd.abs(w0v); qaw1 := simd.abs(w1v); qaw2 := simd.abs(w2v)
 					qwsum := qaw0 + qaw1 + qaw2
@@ -812,10 +992,10 @@ draw_spotlight_cone_strip :: proc(
 ) {
 	if !cone.valid do return
 	axis := vec3_normalized(spot_dir)
-	for tri in cone.tris {
+	for &tri in cone.tris {
 		draw_triangle_barycentric_strip(
 			pixels, pitch, depth_buffer, nil, nil,
-			screen_width, screen_height, tri.v0, tri.v1, tri.v2,
+			screen_width, screen_height, &tri.v0, &tri.v1, &tri.v2,
 			format, nil, Vec3{}, light_pos, axis, true, 1.0, spot_outer_cos,
 			nil, 0, x_tile_min, x_tile_max, y_strip_min, y_strip_max,
 			false, .Luminaire_Cone, nil,

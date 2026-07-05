@@ -337,6 +337,10 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
                         const was = draw.g_quad_path_enabled.load(.monotonic);
                         draw.g_quad_path_enabled.store(!was, .monotonic);
                     }
+                    if (event.key == 'v' or event.key == 'V') {
+                        const was = draw.g_vec_shade_enabled.load(.monotonic);
+                        draw.g_vec_shade_enabled.store(!was, .monotonic);
+                    }
                     if (event.key == 'b' or event.key == 'B') {
                         const was = threading.raster_hard_barrier.load(.monotonic);
                         threading.raster_hard_barrier.store(!was, .monotonic);
@@ -420,11 +424,11 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
             ctx.screen_height = fb_h;
             const npix: usize = @intCast(fb_w * fb_h);
             ctx.depth_buffer.clearRetainingCapacity();
-            ctx.depth_buffer.appendNTimes(std.heap.c_allocator, 1.0, npix) catch unreachable;
+            ctx.depth_buffer.appendNTimes(std.heap.c_allocator, 1.0, npix) catch @panic("OOM");
             ctx.normal_buffer.clearRetainingCapacity();
-            ctx.normal_buffer.appendNTimes(std.heap.c_allocator, 0.0, npix * 3) catch unreachable;
+            ctx.normal_buffer.appendNTimes(std.heap.c_allocator, 0.0, npix * 3) catch @panic("OOM");
             ctx.linear_z_buffer.clearRetainingCapacity();
-            ctx.linear_z_buffer.appendNTimes(std.heap.c_allocator, config.LINEAR_Z_SKY, npix) catch unreachable;
+            ctx.linear_z_buffer.appendNTimes(std.heap.c_allocator, config.LINEAR_Z_SKY, npix) catch @panic("OOM");
             last_physics_time = platform.ticksMs();
         }
         ctx.fb = fb;
@@ -518,11 +522,11 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
         const read_snapshot = &pp.pose_snapshots[@intCast(pose_read_idx)];
         for (instances.items, read_snapshot.poses.items, 0..) |inst, pose, i| {
             const center_view = view_matrix.mulVec4(Vec4.init(pose.tx, pose.ty, pose.tz, 1.0));
-            instance_depths.append(std.heap.c_allocator, .{ .depth = center_view.z, .index = i }) catch unreachable;
+            instance_depths.append(std.heap.c_allocator, .{ .depth = center_view.z, .index = i }) catch @panic("OOM");
             if (inst.type == .cube) {
-                occluders_eye.append(std.heap.c_allocator, .{ .eye_pos = center_view.head3(), .inner_radius = cube_inner_occluder_radius }) catch unreachable;
+                occluders_eye.append(std.heap.c_allocator, .{ .eye_pos = center_view.head3(), .inner_radius = cube_inner_occluder_radius }) catch @panic("OOM");
             } else if (inst.type == .sphere) {
-                occluders_eye.append(std.heap.c_allocator, .{ .eye_pos = center_view.head3(), .inner_radius = sphere_inner_occluder_radius }) catch unreachable;
+                occluders_eye.append(std.heap.c_allocator, .{ .eye_pos = center_view.head3(), .inner_radius = sphere_inner_occluder_radius }) catch @panic("OOM");
             }
         }
 

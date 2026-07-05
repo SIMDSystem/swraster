@@ -25,7 +25,7 @@ pub fn mergeSortedRuns(
         // Copy smaller left run aside, merge front-to-back: k = i + (j - mid),
         // i <= mid, so write k never overtakes read j — no unread clobber.
         scratch.clearRetainingCapacity();
-        scratch.appendSlice(std.heap.c_allocator, items[0..left_len]) catch unreachable;
+        scratch.appendSlice(std.heap.c_allocator, items[0..left_len]) catch @panic("OOM");
         const buf = scratch.items;
         var i: usize = 0; // index into buf (left run)
         var j: usize = mid; // index into items (right run)
@@ -48,7 +48,7 @@ pub fn mergeSortedRuns(
         // Copy smaller right run aside, merge back-to-front: k-1 >= read i-1
         // (k = i + j, j >= 1), so the unread left run is never clobbered.
         scratch.clearRetainingCapacity();
-        scratch.appendSlice(std.heap.c_allocator, items[mid..n]) catch unreachable;
+        scratch.appendSlice(std.heap.c_allocator, items[mid..n]) catch @panic("OOM");
         const buf = scratch.items;
         var i: usize = mid; // one past current left index
         var j: usize = right_len; // count remaining in buf

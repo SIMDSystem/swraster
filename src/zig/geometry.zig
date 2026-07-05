@@ -70,7 +70,7 @@ pub const teapot_data = [32][4][4][3]f32{
 };
 
 fn pushVertex(vertices: *RenderVertexList, vert: Vertex3D) i32 {
-    vertices.append(std.heap.c_allocator, vert) catch unreachable;
+    vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
     return @intCast(vertices.items.len - 1);
 }
 
@@ -93,43 +93,43 @@ pub fn generateCube(vertices: *RenderVertexList, faces: *FaceList) void {
     const f1 = mk(vertices, 1, -1, 1, 0, 0, 1, 1, 1);
     const f2 = mk(vertices, 1, 1, 1, 0, 0, 1, 1, 0);
     const f3 = mk(vertices, -1, 1, 1, 0, 0, 1, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = f0, .v1 = f1, .v2 = f2, .r = 1, .g = 0, .b = 0, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = f0, .v1 = f2, .v2 = f3, .r = 1, .g = 0, .b = 0, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = f0, .v1 = f1, .v2 = f2, .r = 1, .g = 0, .b = 0, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = f0, .v1 = f2, .v2 = f3, .r = 1, .g = 0, .b = 0, .a = 1.0 }) catch @panic("OOM");
     // Back (Z-)
     const b0 = mk(vertices, 1, -1, -1, 0, 0, -1, 0, 1);
     const b1 = mk(vertices, -1, -1, -1, 0, 0, -1, 1, 1);
     const b2 = mk(vertices, -1, 1, -1, 0, 0, -1, 1, 0);
     const b3 = mk(vertices, 1, 1, -1, 0, 0, -1, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = b0, .v1 = b1, .v2 = b2, .r = 0, .g = 1, .b = 0, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = b0, .v1 = b2, .v2 = b3, .r = 0, .g = 1, .b = 0, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = b0, .v1 = b1, .v2 = b2, .r = 0, .g = 1, .b = 0, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = b0, .v1 = b2, .v2 = b3, .r = 0, .g = 1, .b = 0, .a = 1.0 }) catch @panic("OOM");
     // Right (X+)
     const r0 = mk(vertices, 1, -1, 1, 1, 0, 0, 0, 1);
     const r1 = mk(vertices, 1, -1, -1, 1, 0, 0, 1, 1);
     const r2 = mk(vertices, 1, 1, -1, 1, 0, 0, 1, 0);
     const r3 = mk(vertices, 1, 1, 1, 1, 0, 0, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = r0, .v1 = r1, .v2 = r2, .r = 1, .g = 0, .b = 1, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = r0, .v1 = r2, .v2 = r3, .r = 1, .g = 0, .b = 1, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = r0, .v1 = r1, .v2 = r2, .r = 1, .g = 0, .b = 1, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = r0, .v1 = r2, .v2 = r3, .r = 1, .g = 0, .b = 1, .a = 1.0 }) catch @panic("OOM");
     // Left (X-)
     const l0 = mk(vertices, -1, -1, -1, -1, 0, 0, 0, 1);
     const l1 = mk(vertices, -1, -1, 1, -1, 0, 0, 1, 1);
     const l2 = mk(vertices, -1, 1, 1, -1, 0, 0, 1, 0);
     const l3 = mk(vertices, -1, 1, -1, -1, 0, 0, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = l0, .v1 = l1, .v2 = l2, .r = 0, .g = 1, .b = 1, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = l0, .v1 = l2, .v2 = l3, .r = 0, .g = 1, .b = 1, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = l0, .v1 = l1, .v2 = l2, .r = 0, .g = 1, .b = 1, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = l0, .v1 = l2, .v2 = l3, .r = 0, .g = 1, .b = 1, .a = 1.0 }) catch @panic("OOM");
     // Top (Y+)
     const t0 = mk(vertices, -1, 1, 1, 0, 1, 0, 0, 1);
     const t1 = mk(vertices, 1, 1, 1, 0, 1, 0, 1, 1);
     const t2 = mk(vertices, 1, 1, -1, 0, 1, 0, 1, 0);
     const t3 = mk(vertices, -1, 1, -1, 0, 1, 0, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = t0, .v1 = t1, .v2 = t2, .r = 0, .g = 0, .b = 1, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = t0, .v1 = t2, .v2 = t3, .r = 0, .g = 0, .b = 1, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = t0, .v1 = t1, .v2 = t2, .r = 0, .g = 0, .b = 1, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = t0, .v1 = t2, .v2 = t3, .r = 0, .g = 0, .b = 1, .a = 1.0 }) catch @panic("OOM");
     // Bottom (Y-)
     const bt0 = mk(vertices, -1, -1, -1, 0, -1, 0, 0, 1);
     const bt1 = mk(vertices, 1, -1, -1, 0, -1, 0, 1, 1);
     const bt2 = mk(vertices, 1, -1, 1, 0, -1, 0, 1, 0);
     const bt3 = mk(vertices, -1, -1, 1, 0, -1, 0, 0, 0);
-    faces.append(std.heap.c_allocator, .{ .v0 = bt0, .v1 = bt1, .v2 = bt2, .r = 1, .g = 1, .b = 0, .a = 1.0 }) catch unreachable;
-    faces.append(std.heap.c_allocator, .{ .v0 = bt0, .v1 = bt2, .v2 = bt3, .r = 1, .g = 1, .b = 0, .a = 1.0 }) catch unreachable;
+    faces.append(std.heap.c_allocator, .{ .v0 = bt0, .v1 = bt1, .v2 = bt2, .r = 1, .g = 1, .b = 0, .a = 1.0 }) catch @panic("OOM");
+    faces.append(std.heap.c_allocator, .{ .v0 = bt0, .v1 = bt2, .v2 = bt3, .r = 1, .g = 1, .b = 0, .a = 1.0 }) catch @panic("OOM");
 }
 
 pub fn generateSphere(radius: f32, slices: i32, stacks: i32, vertices: *RenderVertexList, faces: *FaceList) void {
@@ -151,7 +151,7 @@ pub fn generateSphere(radius: f32, slices: i32, stacks: i32, vertices: *RenderVe
             vert.normal = Vec3.init(x, y, z);
             vert.u = u;
             vert.v = v;
-            vertices.append(std.heap.c_allocator, vert) catch unreachable;
+            vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
         }
     }
 
@@ -161,8 +161,8 @@ pub fn generateSphere(radius: f32, slices: i32, stacks: i32, vertices: *RenderVe
         while (j < slices) : (j += 1) {
             const first = (i * (slices + 1)) + j;
             const second = first + slices + 1;
-            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = 1, .g = 1, .b = 1, .a = 1 }) catch unreachable;
-            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = 1, .g = 1, .b = 1, .a = 1 }) catch unreachable;
+            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = 1, .g = 1, .b = 1, .a = 1 }) catch @panic("OOM");
+            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = 1, .g = 1, .b = 1, .a = 1 }) catch @panic("OOM");
         }
     }
 }
@@ -191,7 +191,7 @@ pub fn generateSpotlightHousing(radius: f32, slices: i32, stacks: i32, opening_h
                 vert.normal = Vec3.init(nsign * x, nsign * y, nsign * z);
                 vert.u = u;
                 vert.v = v;
-                vertices.append(std.heap.c_allocator, vert) catch unreachable;
+                vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
             }
         }
     }
@@ -213,12 +213,12 @@ pub fn generateSpotlightHousing(radius: f32, slices: i32, stacks: i32, opening_h
         while (j < slices) : (j += 1) {
             const first = (i * ring) + j;
             const second = first + ring;
-            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = out_r, .g = out_g, .b = out_b, .a = 1.0 }) catch unreachable;
-            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = out_r, .g = out_g, .b = out_b, .a = 1.0 }) catch unreachable;
+            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = out_r, .g = out_g, .b = out_b, .a = 1.0 }) catch @panic("OOM");
+            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = out_r, .g = out_g, .b = out_b, .a = 1.0 }) catch @panic("OOM");
             const fi = first + vcount;
             const si = second + vcount;
-            faces.append(std.heap.c_allocator, .{ .v0 = fi, .v1 = si, .v2 = fi + 1, .r = in_r, .g = in_g, .b = in_b, .a = 1.0 }) catch unreachable;
-            faces.append(std.heap.c_allocator, .{ .v0 = si, .v1 = si + 1, .v2 = fi + 1, .r = in_r, .g = in_g, .b = in_b, .a = 1.0 }) catch unreachable;
+            faces.append(std.heap.c_allocator, .{ .v0 = fi, .v1 = si, .v2 = fi + 1, .r = in_r, .g = in_g, .b = in_b, .a = 1.0 }) catch @panic("OOM");
+            faces.append(std.heap.c_allocator, .{ .v0 = si, .v1 = si + 1, .v2 = fi + 1, .r = in_r, .g = in_g, .b = in_b, .a = 1.0 }) catch @panic("OOM");
         }
     }
 }
@@ -248,7 +248,7 @@ pub fn generateTorus(main_radius: f32, tube_radius: f32, slices: i32, stacks: i3
             vert.normal = Vec3.init(nx, ny, nz);
             vert.u = (@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(slices))) * 2.0;
             vert.v = @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(stacks));
-            vertices.append(std.heap.c_allocator, vert) catch unreachable;
+            vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
         }
     }
 
@@ -258,8 +258,8 @@ pub fn generateTorus(main_radius: f32, tube_radius: f32, slices: i32, stacks: i3
         while (j < stacks) : (j += 1) {
             const first = (i * (stacks + 1)) + j;
             const second = first + stacks + 1;
-            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = 1, .g = 1, .b = 1, .a = 0.5 }) catch unreachable;
-            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = 1, .g = 1, .b = 1, .a = 0.5 }) catch unreachable;
+            faces.append(std.heap.c_allocator, .{ .v0 = first, .v1 = first + 1, .v2 = second, .r = 1, .g = 1, .b = 1, .a = 0.5 }) catch @panic("OOM");
+            faces.append(std.heap.c_allocator, .{ .v0 = second, .v1 = first + 1, .v2 = second + 1, .r = 1, .g = 1, .b = 1, .a = 0.5 }) catch @panic("OOM");
         }
     }
 }
@@ -321,16 +321,16 @@ pub fn generateTeapot(vertices: *RenderVertexList, faces: *FaceList) void {
                 const qz: i32 = @intFromFloat(pos.z * inv_tolerance);
                 const key = [3]i32{ qx, qy, qz };
                 if (vertex_map.get(key)) |idx| {
-                    patch_vertex_indices.append(std.heap.c_allocator, idx) catch unreachable;
+                    patch_vertex_indices.append(std.heap.c_allocator, idx) catch @panic("OOM");
                 } else {
                     var vert = Vertex3D.at(pos.x, pos.y, pos.z);
                     vert.normal = Vec3.zero();
                     vert.u = u;
                     vert.v = v;
                     const vertex_idx: i32 = @intCast(vertices.items.len);
-                    vertices.append(std.heap.c_allocator, vert) catch unreachable;
-                    vertex_map.put(key, vertex_idx) catch unreachable;
-                    patch_vertex_indices.append(std.heap.c_allocator, vertex_idx) catch unreachable;
+                    vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
+                    vertex_map.put(key, vertex_idx) catch @panic("OOM");
+                    patch_vertex_indices.append(std.heap.c_allocator, vertex_idx) catch @panic("OOM");
                 }
             }
         }
@@ -345,14 +345,14 @@ pub fn generateTeapot(vertices: *RenderVertexList, faces: *FaceList) void {
                 const v1_idx = patch_vertex_indices.items[@intCast(next_row)];
                 const v2_idx = patch_vertex_indices.items[@intCast(base + 1)];
                 const v3_idx = patch_vertex_indices.items[@intCast(next_row + 1)];
-                faces.append(std.heap.c_allocator, .{ .v0 = v0_idx, .v1 = v1_idx, .v2 = v2_idx, .r = 1, .g = 1, .b = 1, .a = 1.0 }) catch unreachable;
-                faces.append(std.heap.c_allocator, .{ .v0 = v2_idx, .v1 = v1_idx, .v2 = v3_idx, .r = 1, .g = 1, .b = 1, .a = 1.0 }) catch unreachable;
+                faces.append(std.heap.c_allocator, .{ .v0 = v0_idx, .v1 = v1_idx, .v2 = v2_idx, .r = 1, .g = 1, .b = 1, .a = 1.0 }) catch @panic("OOM");
+                faces.append(std.heap.c_allocator, .{ .v0 = v2_idx, .v1 = v1_idx, .v2 = v3_idx, .r = 1, .g = 1, .b = 1, .a = 1.0 }) catch @panic("OOM");
             }
         }
     }
 
     // Face normals.
-    var face_normals = alloc.alloc(Vec3, faces.items.len) catch unreachable;
+    var face_normals = alloc.alloc(Vec3, faces.items.len) catch @panic("OOM");
     defer alloc.free(face_normals);
     for (faces.items, 0..) |face, f| {
         const v0 = vertices.items[@intCast(face.v0)].position.head3();
@@ -364,9 +364,9 @@ pub fn generateTeapot(vertices: *RenderVertexList, faces: *FaceList) void {
     }
 
     // Average normals into vertices.
-    var sums = alloc.alloc(Vec3, vertices.items.len) catch unreachable;
+    var sums = alloc.alloc(Vec3, vertices.items.len) catch @panic("OOM");
     defer alloc.free(sums);
-    var counts = alloc.alloc(i32, vertices.items.len) catch unreachable;
+    var counts = alloc.alloc(i32, vertices.items.len) catch @panic("OOM");
     defer alloc.free(counts);
     @memset(sums, Vec3.zero());
     @memset(counts, 0);

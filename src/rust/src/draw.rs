@@ -58,6 +58,12 @@ impl F32x4 {
         }
     }
     #[inline(always)]
+    unsafe fn store(self, p: *mut f32) {
+        unsafe {
+            vst1q_f32(p, self.0)
+        }
+    }
+    #[inline(always)]
     unsafe fn to_array(self) -> [f32; 4] {
         unsafe {
             let mut out = [0.0f32; 4];
@@ -100,11 +106,13 @@ impl F32x4 {
             vmaxvq_u32(vcgeq_f32(z.0, depth.0)) != 0
         }
     }
-    /// self + a*b, fused.
+    /// self*a + b, fused — same argument order as std's f32::mul_add, so the
+    /// vector and scalar forms read identically (the old self+a*b `fma` order
+    /// inverted std and caused two real shading bugs).
     #[inline(always)]
-    unsafe fn fma(self, a: Self, b: Self) -> Self {
+    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
         unsafe {
-            Self(vfmaq_f32(self.0, a.0, b.0))
+            Self(vfmaq_f32(b.0, self.0, a.0))
         }
     }
     #[inline(always)]
@@ -126,6 +134,22 @@ impl F32x4 {
         }
     }
     #[inline(always)]
+    unsafe fn gt(self, rhs: Self) -> Mask4 {
+        unsafe {
+            Mask4(vcgtq_f32(self.0, rhs.0))
+        }
+    }
+    /// Reciprocal sqrt estimate + one Newton-Raphson step (~23-bit), matching the
+    /// scalar `fast_rsqrt` on NEON. vrsqrtsq_f32(a,b) = (3 - a*b)/2, so
+    /// e * vrsqrtsq(x*e, e) = e * (1.5 - 0.5*x*e^2).
+    #[inline(always)]
+    unsafe fn rsqrt(self) -> Self {
+        unsafe {
+            let e = vrsqrteq_f32(self.0);
+            Self(vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(self.0, e), e)))
+        }
+    }
+    #[inline(always)]
     unsafe fn reduce_add(self) -> f32 {
         unsafe {
             vaddvq_f32(self.0)
@@ -143,6 +167,12 @@ impl Mask4 {
     unsafe fn and(self, rhs: Self) -> Self {
         unsafe {
             Self(vandq_u32(self.0, rhs.0))
+        }
+    }
+    #[inline(always)]
+    unsafe fn not(self) -> Self {
+        unsafe {
+            Self(vmvnq_u32(self.0))
         }
     }
     #[inline(always)]
@@ -195,6 +225,12 @@ impl F32x4 {
         }
     }
     #[inline(always)]
+    unsafe fn store(self, p: *mut f32) {
+        unsafe {
+            v128_store(p.cast::<v128>(), self.0)
+        }
+    }
+    #[inline(always)]
     unsafe fn to_array(self) -> [f32; 4] {
         unsafe {
             let mut out = [0.0f32; 4];
@@ -237,11 +273,12 @@ impl F32x4 {
             i32x4_bitmask(f32x4_ge(z.0, depth.0)) != 0
         }
     }
-    /// self + a*b. No FMA instruction in baseline wasm SIMD; plain mul+add.
+    /// self*a + b — std f32::mul_add argument order (see the NEON impl note).
+    /// No FMA instruction in baseline wasm SIMD; plain mul+add.
     #[inline(always)]
-    unsafe fn fma(self, a: Self, b: Self) -> Self {
+    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
         unsafe {
-            Self(f32x4_add(self.0, f32x4_mul(a.0, b.0)))
+            Self(f32x4_add(f32x4_mul(self.0, a.0), b.0))
         }
     }
     #[inline(always)]
@@ -260,6 +297,20 @@ impl F32x4 {
     unsafe fn ge(self, rhs: Self) -> Mask4 {
         unsafe {
             Mask4(f32x4_ge(self.0, rhs.0))
+        }
+    }
+    #[inline(always)]
+    unsafe fn gt(self, rhs: Self) -> Mask4 {
+        unsafe {
+            Mask4(f32x4_gt(self.0, rhs.0))
+        }
+    }
+    /// Reciprocal sqrt. wasm SIMD has no rsqrt op; use exact 1/sqrt to match the
+    /// scalar `fast_rsqrt` on wasm (which is also exact there).
+    #[inline(always)]
+    unsafe fn rsqrt(self) -> Self {
+        unsafe {
+            Self(f32x4_div(f32x4_splat(1.0), f32x4_sqrt(self.0)))
         }
     }
     #[inline(always)]
@@ -283,6 +334,12 @@ impl Mask4 {
     unsafe fn and(self, rhs: Self) -> Self {
         unsafe {
             Self(v128_and(self.0, rhs.0))
+        }
+    }
+    #[inline(always)]
+    unsafe fn not(self) -> Self {
+        unsafe {
+            Self(v128_not(self.0))
         }
     }
     #[inline(always)]
@@ -311,9 +368,12 @@ impl Mask4 {
 #[inline(always)]
 unsafe fn interp3_attrs4(b0: f32, b1: f32, b2: f32, a0: [f32; 4], a1: [f32; 4], a2: [f32; 4]) -> [f32; 4] {
     unsafe {
-        (F32x4::from_array(a0) * F32x4::splat(b0))
-            .fma(F32x4::from_array(a1), F32x4::splat(b1))
-            .fma(F32x4::from_array(a2), F32x4::splat(b2))
+        F32x4::from_array(a2)
+            .mul_add(
+                F32x4::splat(b2),
+                F32x4::from_array(a1)
+                    .mul_add(F32x4::splat(b1), F32x4::from_array(a0) * F32x4::splat(b0)),
+            )
             .to_array()
     }
 }
@@ -323,9 +383,7 @@ unsafe fn interp3_attrs4(b0: f32, b1: f32, b2: f32, a0: [f32; 4], a1: [f32; 4], 
 #[inline(always)]
 unsafe fn interp3v(a0: f32, w0: F32x4, a1: f32, w1: F32x4, a2: f32, w2: F32x4) -> F32x4 {
     unsafe {
-        (F32x4::splat(a0) * w0)
-            .fma(F32x4::splat(a1), w1)
-            .fma(F32x4::splat(a2), w2)
+        F32x4::splat(a2).mul_add(w2, F32x4::splat(a1).mul_add(w1, F32x4::splat(a0) * w0))
     }
 }
 
@@ -478,6 +536,12 @@ pub enum TriangleShader {
 /// Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf
 /// comparison against the 4-wide quad path.
 pub static QUAD_PATH_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Runtime toggle (V key, spike) to vectorize the quad-path shade (Phong across
+/// 4 lanes) instead of scalarizing per lane. Texture/shadow stay scalar gathers.
+/// Default off so behavior matches the shipped scalar-per-lane shade; on is for
+/// measuring the shade-vectorization ceiling.
+pub static VEC_SHADE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Default)]
 pub struct RasterTriangleSetup {
@@ -1181,9 +1245,9 @@ pub unsafe fn draw_triangle_barycentric_strip(
     linear_z: *mut f32,
     screen_width: i32,
     screen_height: i32,
-    v0: VertexVaryings,
-    v1: VertexVaryings,
-    v2: VertexVaryings,
+    v0: &VertexVaryings,
+    v1: &VertexVaryings,
+    v2: &VertexVaryings,
     format: &PixelFormat,
     texture: Option<&PackedTexture>,
     light_dir: Vec3,
@@ -1380,6 +1444,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
         };
 
         let quad_enabled = QUAD_PATH_ENABLED.load(Ordering::Relaxed);
+        let vec_shade_enabled = VEC_SHADE_ENABLED.load(Ordering::Relaxed);
 
         let mut y = y_min;
         while y <= y_max {
@@ -1397,9 +1462,269 @@ pub unsafe fn draw_triangle_barycentric_strip(
                     #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
                     {
                         let lanes = F32x4::lanes();
-                        let w0v = F32x4::splat(w0).fma(F32x4::splat(a0), lanes);
-                        let w1v = F32x4::splat(w1).fma(F32x4::splat(a1), lanes);
-                        let w2v = F32x4::splat(w2).fma(F32x4::splat(a2), lanes);
+                        let w0v = F32x4::splat(a0).mul_add(lanes, F32x4::splat(w0));
+                        let w1v = F32x4::splat(a1).mul_add(lanes, F32x4::splat(w1));
+                        let w2v = F32x4::splat(a2).mul_add(lanes, F32x4::splat(w2));
+
+                        if vec_shade_enabled {
+                            // Masked quad path (V): vectorized 4-lane Phong shade with a
+                            // per-lane (coverage AND depth-pass) write mask. Interior quads
+                            // get an all-true mask; silhouette and depth-partial quads shade
+                            // only their live lanes. Always consumes the 4 pixels.
+                            let zero = F32x4::splat(0.0);
+                            let one = F32x4::splat(1.0);
+                            let tiny = F32x4::splat(1e-20);
+                            let mn = w0v.min(w1v.min(w2v));
+                            let mx = w0v.max(w1v.max(w2v));
+                            let mixed = mn.lt(zero).and(mx.gt(zero));
+                            let qaw0 = w0v.abs();
+                            let qaw1 = w1v.abs();
+                            let qaw2 = w2v.abs();
+                            let qwsum = qaw0 + qaw1 + qaw2;
+                            let inv_qwsum = one / qwsum;
+                            let zv = interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum;
+                            let xu = x as usize;
+                            let dbuf = F32x4::load(row_depth.add(xu));
+                            let qmask = mixed.not().and(zv.lt(dbuf));
+                            if qmask.any() {
+                                let mask_arr = qmask.to_array();
+                                let b0v = qaw0 * inv_qwsum;
+                                let b1v = qaw1 * inv_qwsum;
+                                let b2v = qaw2 * inv_qwsum;
+                                let inv_w_vec = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
+                                let persp = one / inv_w_vec;
+
+                                let uv = interp3v(uw0, b0v, uw1, b1v, uw2, b2v) * persp;
+                                let vv = interp3v(v0_w, b0v, v1_w, b1v, v2_w, b2v) * persp;
+                                let rv = interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v);
+                                let gv = interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v);
+                                let bv = interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v);
+                                let av = if opaque {
+                                    one
+                                } else {
+                                    interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v)
+                                };
+                                let (nxv, nyv, nzv) = if perspective_correct_normals {
+                                    (
+                                        interp3v(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v) * persp,
+                                        interp3v(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v) * persp,
+                                        interp3v(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v) * persp,
+                                    )
+                                } else {
+                                    (
+                                        interp3v(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v),
+                                        interp3v(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v),
+                                        interp3v(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v),
+                                    )
+                                };
+                                let exv = interp3v(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v) * persp;
+                                let eyv = interp3v(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v) * persp;
+                                let ezv = interp3v(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v) * persp;
+
+                                // Texture: scalar gather on live lanes, u/v wrapped to [0,1).
+                                // Dead lanes may hold extrapolated garbage; skipped and masked.
+                                let uu = (uv - uv.floor()).to_array();
+                                let vw = (vv - vv.floor()).to_array();
+                                let (mut tr, mut tg, mut tb) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                                if let Some(level) = ctx.tex_level {
+                                    for k in 0..4 {
+                                        if mask_arr[k] == 0 {
+                                            continue;
+                                        }
+                                        let tc = tex::sample_texture_anisotropic(
+                                            level,
+                                            uu[k],
+                                            vw[k],
+                                            ctx.aniso_axis_u,
+                                            ctx.aniso_axis_v,
+                                            ctx.aniso_taps,
+                                        );
+                                        tr[k] = ((tc >> 16) as u8) as f32;
+                                        tg[k] = ((tc >> 8) as u8) as f32;
+                                        tb[k] = (tc as u8) as f32;
+                                    }
+                                } else {
+                                    for k in 0..4 {
+                                        tr[k] = 255.0;
+                                        tg[k] = 255.0;
+                                        tb[k] = 255.0;
+                                    }
+                                }
+                                let mut final_r = F32x4::from_array(tr) * rv;
+                                let mut final_g = F32x4::from_array(tg) * gv;
+                                let mut final_b = F32x4::from_array(tb) * bv;
+
+                                // Normalized normal (lighting + G-buffer).
+                                let n_len2 = nzv.mul_add(nzv, nyv.mul_add(nyv, nxv * nxv));
+                                let n_ok = n_len2.gt(F32x4::splat(0.000001));
+                                let inv_n = n_len2.max(tiny).rsqrt();
+                                let nx = n_ok.select(nxv * inv_n, nxv);
+                                let ny = n_ok.select(nyv * inv_n, nyv);
+                                let nz = n_ok.select(nzv * inv_n, nzv);
+
+                                if config::ENABLE_PHONG_SHADING {
+                                    // Shadow: scalar gather on live lanes.
+                                    let mut lvis = [1.0f32; 4];
+                                    if !ctx.shadow_depth.is_null() && ctx.shadow_size > 0 {
+                                        let ssv = interp3v(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v) * persp;
+                                        let stv = interp3v(st0_w, b0v, st1_w, b1v, st2_w, b2v) * persp;
+                                        let srv = interp3v(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v) * persp;
+                                        let sqv = interp3v(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v) * persp;
+                                        let sss = ssv.to_array();
+                                        let sts = stv.to_array();
+                                        let srs = srv.to_array();
+                                        let sqs = sqv.to_array();
+                                        for k in 0..4 {
+                                            if mask_arr[k] == 0 {
+                                                continue;
+                                            }
+                                            let isq = 1.0 / sqs[k];
+                                            lvis[k] = shadow::sample_shadow_compare_bilinear_2x2(
+                                                ctx.shadow_depth,
+                                                ctx.shadow_size,
+                                                sss[k] * isq,
+                                                sts[k] * isq,
+                                                srs[k] * isq,
+                                            );
+                                        }
+                                    }
+                                    let light_vis = F32x4::from_array(lvis);
+
+                                    let (lx, ly, lz, light_scale);
+                                    if ctx.use_spotlight {
+                                        let lxv = F32x4::splat(ctx.light_pos.x) - exv;
+                                        let lyv = F32x4::splat(ctx.light_pos.y) - eyv;
+                                        let lzv = F32x4::splat(ctx.light_pos.z) - ezv;
+                                        let l_len2 = lzv.mul_add(lzv, lyv.mul_add(lyv, lxv * lxv));
+                                        let inv_l = l_len2.max(tiny).rsqrt();
+                                        lx = lxv * inv_l;
+                                        ly = lyv * inv_l;
+                                        lz = lzv * inv_l;
+                                        let cone_cos = zero
+                                            - lz.mul_add(
+                                                F32x4::splat(ctx.spot_dir.z),
+                                                ly.mul_add(
+                                                    F32x4::splat(ctx.spot_dir.y),
+                                                    lx * F32x4::splat(ctx.spot_dir.x),
+                                                ),
+                                            );
+                                        let t = (cone_cos - F32x4::splat(ctx.spot_outer_cos))
+                                            * F32x4::splat(
+                                                1.0 / (ctx.spot_inner_cos - ctx.spot_outer_cos),
+                                            );
+                                        let t = one.min(zero.max(t));
+                                        let atten = F32x4::splat(3.5)
+                                            / (one + l_len2 * F32x4::splat(0.004));
+                                        let l_ok = l_len2.gt(F32x4::splat(0.000001));
+                                        light_scale = l_ok.select(t * atten, zero);
+                                    } else {
+                                        lx = F32x4::splat(ctx.light_dir.x);
+                                        ly = F32x4::splat(ctx.light_dir.y);
+                                        lz = F32x4::splat(ctx.light_dir.z);
+                                        light_scale = one;
+                                    }
+
+                                    let ndotl = zero.max(nz.mul_add(lz, ny.mul_add(ly, nx * lx)));
+                                    let lvls = light_vis * light_scale;
+                                    let diffuse =
+                                        F32x4::splat(0.35) + F32x4::splat(0.8) * (ndotl * lvls);
+
+                                    let v_len2 = ezv.mul_add(ezv, eyv.mul_add(eyv, exv * exv));
+                                    // negate: eye at origin
+                                    let inv_v = zero - v_len2.max(tiny).rsqrt();
+                                    let vx = exv * inv_v;
+                                    let vy = eyv * inv_v;
+                                    let vz = ezv * inv_v;
+                                    let hx = lx + vx;
+                                    let hy = ly + vy;
+                                    let hz = lz + vz;
+                                    let h_len2 = hz.mul_add(hz, hy.mul_add(hy, hx * hx));
+                                    let inv_h = h_len2.max(tiny).rsqrt();
+                                    let sd =
+                                        zero.max(inv_h * nz.mul_add(hz, ny.mul_add(hy, nx * hx)));
+                                    let sd2 = sd * sd;
+                                    let sd4 = sd2 * sd2;
+                                    let sd8 = sd4 * sd4;
+                                    let sd16 = sd8 * sd8;
+                                    let sd32 = sd16 * sd16;
+                                    let spec_full = (sd32 * sd16) * (F32x4::splat(150.0) * lvls);
+                                    let spec_mask = ndotl.gt(zero).and(light_scale.gt(zero));
+                                    let spec = spec_mask.select(spec_full, zero);
+                                    final_r = final_r * diffuse + spec;
+                                    final_g = final_g * diffuse + spec;
+                                    final_b = final_b * diffuse + spec;
+                                }
+
+                                let c255 = F32x4::splat(255.0);
+                                let fr = final_r.min(c255).to_array();
+                                let fg = final_g.min(c255).to_array();
+                                let fb = final_b.min(c255).to_array();
+                                let aa = if opaque { [1.0f32; 4] } else { av.to_array() };
+
+                                // Fresh &mut reborrows of exactly this quad's spans: scoped
+                                // noalias metadata for LLVM (raw *mut carries none), sound
+                                // because the tile owns these pixels and the borrows end
+                                // before any raw-pointer path runs again. This is the Rust
+                                // equivalent of the Zig port's `noalias` qualifiers.
+                                let px: &mut [u32] =
+                                    std::slice::from_raw_parts_mut(row_pixels.add(xu), 4);
+                                for k in 0..4 {
+                                    if mask_arr[k] == 0 {
+                                        continue;
+                                    }
+                                    let mut rr = fr[k];
+                                    let mut gg = fg[k];
+                                    let mut bb = fb[k];
+                                    let a = aa[k];
+                                    if a < 0.995 && a > 0.005 {
+                                        let dst = pixel::unpack_rgb_fast(px[k], format);
+                                        let ia = 1.0 - a;
+                                        rr = fma1(rr, a, dst.r as f32 * ia);
+                                        gg = fma1(gg, a, dst.g as f32 * ia);
+                                        bb = fma1(bb, a, dst.b as f32 * ia);
+                                    }
+                                    px[k] =
+                                        pixel::pack_rgb_fast(format, rr as u8, gg as u8, bb as u8);
+                                }
+
+                                if ctx.depth_write {
+                                    let dz: &mut [f32] =
+                                        std::slice::from_raw_parts_mut(row_depth.add(xu), 4);
+                                    qmask.select(zv, dbuf).store(dz.as_mut_ptr());
+                                    if !ctx.linear_z.is_null() {
+                                        let lz: &mut [f32] = std::slice::from_raw_parts_mut(
+                                            ctx.linear_z.add((y * ctx.screen_width) as usize + xu),
+                                            4,
+                                        );
+                                        let old_lz = F32x4::load(lz.as_ptr());
+                                        qmask.select(persp, old_lz).store(lz.as_mut_ptr());
+                                    }
+                                    if !ctx.normal_buffer.is_null() {
+                                        let nrm: &mut [f32] = std::slice::from_raw_parts_mut(
+                                            ctx.normal_buffer
+                                                .add(((y * ctx.screen_width) as usize + xu) * 3),
+                                            12,
+                                        );
+                                        let nxa = nx.to_array();
+                                        let nya = ny.to_array();
+                                        let nza = nz.to_array();
+                                        for k in 0..4 {
+                                            if mask_arr[k] == 0 {
+                                                continue;
+                                            }
+                                            nrm[k * 3] = nxa[k];
+                                            nrm[k * 3 + 1] = nya[k];
+                                            nrm[k * 3 + 2] = nza[k];
+                                        }
+                                    }
+                                }
+                            }
+                            x += 4;
+                            w0 += a0 * 4.0;
+                            w1 += a1 * 4.0;
+                            w2 += a2 * 4.0;
+                            continue;
+                        }
 
                         if !F32x4::any_mixed_sign(w0v, w1v, w2v) {
                             let qaw0 = w0v.abs();
@@ -1452,54 +1777,55 @@ pub unsafe fn draw_triangle_barycentric_strip(
                                 let srv = interp3v(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v) * persp;
                                 let sqv = interp3v(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v) * persp;
 
-                                let z = zv.to_array();
-                                let inv_w = inv_w_vec.to_array();
-                                let u = uv.to_array();
-                                let v = vv.to_array();
-                                let rr = rv.to_array();
-                                let gg = gv.to_array();
-                                let bb = bv.to_array();
-                                let aa = av.to_array();
-                                let nx = nxv.to_array();
-                                let ny = nyv.to_array();
-                                let nz = nzv.to_array();
-                                let ex = exv.to_array();
-                                let ey = eyv.to_array();
-                                let ez = ezv.to_array();
-                                let ss = ssv.to_array();
-                                let st = stv.to_array();
-                                let sr = srv.to_array();
-                                let sq = sqv.to_array();
+                                    // --- Default: interpolate to scalars, shade per lane. ---
+                                    let z = zv.to_array();
+                                    let inv_w = inv_w_vec.to_array();
+                                    let u = uv.to_array();
+                                    let v = vv.to_array();
+                                    let rr = rv.to_array();
+                                    let gg = gv.to_array();
+                                    let bb = bv.to_array();
+                                    let aa = av.to_array();
+                                    let nx = nxv.to_array();
+                                    let ny = nyv.to_array();
+                                    let nz = nzv.to_array();
+                                    let ex = exv.to_array();
+                                    let ey = eyv.to_array();
+                                    let ez = ezv.to_array();
+                                    let ss = ssv.to_array();
+                                    let st = stv.to_array();
+                                    let sr = srv.to_array();
+                                    let sq = sqv.to_array();
 
-                                for k in 0..4 {
-                                    shade_lit_fragment(
-                                        &ctx,
-                                        row_pixels,
-                                        row_depth,
-                                        x + k as i32,
-                                        y,
-                                        z[k],
-                                        inv_w[k],
-                                        LitFrag {
-                                            u: u[k],
-                                            v: v[k],
-                                            r: rr[k],
-                                            g: gg[k],
-                                            b: bb[k],
-                                            a: aa[k],
-                                            nx: nx[k],
-                                            ny: ny[k],
-                                            nz: nz[k],
-                                            ex: ex[k],
-                                            ey: ey[k],
-                                            ez: ez[k],
-                                            ss: ss[k],
-                                            st: st[k],
-                                            sr: sr[k],
-                                            sq: sq[k],
-                                        },
-                                    );
-                                }
+                                    for k in 0..4 {
+                                        shade_lit_fragment(
+                                            &ctx,
+                                            row_pixels,
+                                            row_depth,
+                                            x + k as i32,
+                                            y,
+                                            z[k],
+                                            inv_w[k],
+                                            LitFrag {
+                                                u: u[k],
+                                                v: v[k],
+                                                r: rr[k],
+                                                g: gg[k],
+                                                b: bb[k],
+                                                a: aa[k],
+                                                nx: nx[k],
+                                                ny: ny[k],
+                                                nz: nz[k],
+                                                ex: ex[k],
+                                                ey: ey[k],
+                                                ez: ez[k],
+                                                ss: ss[k],
+                                                st: st[k],
+                                                sr: sr[k],
+                                                sq: sq[k],
+                                            },
+                                        );
+                                    }
                                 x += 4;
                                 w0 += a0 * 4.0;
                                 w1 += a1 * 4.0;
@@ -1605,23 +1931,27 @@ pub unsafe fn draw_triangle_barycentric_strip(
                         }
                     };
                     #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
-                    let frag = LitFrag {
-                        u: (uw0 * b0b + uw1 * b1b + uw2 * b2b) / inv_w,
-                        v: (v0_w * b0b + v1_w * b1b + v2_w * b2b) / inv_w,
-                        r: v0.r * b0b + v1.r * b1b + v2.r * b2b,
-                        g: v0.g * b0b + v1.g * b1b + v2.g * b2b,
-                        b: v0.b * b0b + v1.b * b1b + v2.b * b2b,
-                        a: if opaque { 1.0 } else { v0.a * b0b + v1.a * b1b + v2.a * b2b },
-                        nx: if perspective_correct_normals { (nx0_w * b0b + nx1_w * b1b + nx2_w * b2b) / inv_w } else { v0.nx * b0b + v1.nx * b1b + v2.nx * b2b },
-                        ny: if perspective_correct_normals { (ny0_w * b0b + ny1_w * b1b + ny2_w * b2b) / inv_w } else { v0.ny * b0b + v1.ny * b1b + v2.ny * b2b },
-                        nz: if perspective_correct_normals { (nz0_w * b0b + nz1_w * b1b + nz2_w * b2b) / inv_w } else { v0.nz * b0b + v1.nz * b1b + v2.nz * b2b },
-                        ex: (ex0_w * b0b + ex1_w * b1b + ex2_w * b2b) / inv_w,
-                        ey: (ey0_w * b0b + ey1_w * b1b + ey2_w * b2b) / inv_w,
-                        ez: (ez0_w * b0b + ez1_w * b1b + ez2_w * b2b) / inv_w,
-                        ss: (ss0_w * b0b + ss1_w * b1b + ss2_w * b2b) / inv_w,
-                        st: (st0_w * b0b + st1_w * b1b + st2_w * b2b) / inv_w,
-                        sr: (sr0_w * b0b + sr1_w * b1b + sr2_w * b2b) / inv_w,
-                        sq: (sq0_w * b0b + sq1_w * b1b + sq2_w * b2b) / inv_w,
+                    let frag = {
+                        // One reciprocal instead of a divide per varying.
+                        let persp = 1.0 / inv_w;
+                        LitFrag {
+                            u: (uw0 * b0b + uw1 * b1b + uw2 * b2b) * persp,
+                            v: (v0_w * b0b + v1_w * b1b + v2_w * b2b) * persp,
+                            r: v0.r * b0b + v1.r * b1b + v2.r * b2b,
+                            g: v0.g * b0b + v1.g * b1b + v2.g * b2b,
+                            b: v0.b * b0b + v1.b * b1b + v2.b * b2b,
+                            a: if opaque { 1.0 } else { v0.a * b0b + v1.a * b1b + v2.a * b2b },
+                            nx: if perspective_correct_normals { (nx0_w * b0b + nx1_w * b1b + nx2_w * b2b) * persp } else { v0.nx * b0b + v1.nx * b1b + v2.nx * b2b },
+                            ny: if perspective_correct_normals { (ny0_w * b0b + ny1_w * b1b + ny2_w * b2b) * persp } else { v0.ny * b0b + v1.ny * b1b + v2.ny * b2b },
+                            nz: if perspective_correct_normals { (nz0_w * b0b + nz1_w * b1b + nz2_w * b2b) * persp } else { v0.nz * b0b + v1.nz * b1b + v2.nz * b2b },
+                            ex: (ex0_w * b0b + ex1_w * b1b + ex2_w * b2b) * persp,
+                            ey: (ey0_w * b0b + ey1_w * b1b + ey2_w * b2b) * persp,
+                            ez: (ez0_w * b0b + ez1_w * b1b + ez2_w * b2b) * persp,
+                            ss: (ss0_w * b0b + ss1_w * b1b + ss2_w * b2b) * persp,
+                            st: (st0_w * b0b + st1_w * b1b + st2_w * b2b) * persp,
+                            sr: (sr0_w * b0b + sr1_w * b1b + sr2_w * b2b) * persp,
+                            sq: (sq0_w * b0b + sq1_w * b1b + sq2_w * b2b) * persp,
+                        }
                     };
                     shade_lit_fragment(&ctx, row_pixels, row_depth, x, y, z, inv_w, frag);
                 }
@@ -1763,9 +2093,9 @@ pub unsafe fn draw_spotlight_cone_strip(
                 std::ptr::null_mut(),
                 screen_width,
                 screen_height,
-                tri.v0,
-                tri.v1,
-                tri.v2,
+                &tri.v0,
+                &tri.v1,
+                &tri.v2,
                 format,
                 None,
                 Vec3::zero(),
@@ -1925,12 +2255,12 @@ pub unsafe fn apply_ssao_strip(
                         let kxv = F32x4::load(SSAO_KERNEL_X.as_ptr().add(g * 4));
                         let kyv = F32x4::load(SSAO_KERNEL_Y.as_ptr().add(g * 4));
                         let kzv = F32x4::load(SSAO_KERNEL_Z.as_ptr().add(g * 4));
-                        let ox = (txv * kxv).fma(bxv, kyv).fma(nxv, kzv);
-                        let oy = (tyv * kxv).fma(byv, kyv).fma(nyv, kzv);
-                        let oz = (tzv * kxv).fma(bzv, kyv).fma(nzv, kzv);
-                        let spx = F32x4::splat(cx).fma(ox, rv);
-                        let spy = F32x4::splat(cy).fma(oy, rv);
-                        let spz = czv.fma(oz, rv);
+                        let ox = nxv.mul_add(kzv, bxv.mul_add(kyv, txv * kxv));
+                        let oy = nyv.mul_add(kzv, byv.mul_add(kyv, tyv * kxv));
+                        let oz = nzv.mul_add(kzv, bzv.mul_add(kyv, tzv * kxv));
+                        let spx = ox.mul_add(rv, F32x4::splat(cx));
+                        let spy = oy.mul_add(rv, F32x4::splat(cy));
+                        let spz = oz.mul_add(rv, czv);
                         let valid = spz.lt(F32x4::splat(-0.0001));
                         if !valid.any() {
                             continue;
@@ -1969,7 +2299,7 @@ pub unsafe fn apply_ssao_strip(
                             continue;
                         }
                         let rc = (F32x4::splat(world_radius) / (czv - gzv).abs()).min(vone);
-                        let rc = rc * rc * F32x4::splat(3.0).fma(rc, F32x4::splat(-2.0));
+                        let rc = rc * rc * rc.mul_add(F32x4::splat(-2.0), F32x4::splat(3.0));
                         occlusion += hit.select(rc, vzero).reduce_add();
                     }
                 }

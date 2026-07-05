@@ -237,10 +237,13 @@ fn sort_triangles_by_key(items: &mut [RenderTriangle], ascending: bool, keys: &m
     for (idx, item) in items.iter().enumerate() {
         keys.push(KeyIdx { key: item.sort_z, idx: idx as u32 });
     }
+    // Unstable pdq sort: allocation-free (stable sort_by heap-allocates scratch
+    // per call) and matches the C++/Zig pdqsort lanes. Ties between equal keys
+    // may permute, same as the pdq siblings; the gather below re-copies anyway.
     if ascending {
-        keys.sort_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(std::cmp::Ordering::Equal));
+        keys.sort_unstable_by(|a, b| a.key.total_cmp(&b.key));
     } else {
-        keys.sort_by(|a, b| b.key.partial_cmp(&a.key).unwrap_or(std::cmp::Ordering::Equal));
+        keys.sort_unstable_by(|a, b| b.key.total_cmp(&a.key));
     }
     gather.clear();
     ensure_vec_capacity(gather, n);
@@ -2000,7 +2003,7 @@ impl<'a> WorkerCtx<'a> {
             let draw = |tri: &RenderTriangle, depth_write: bool| {
                 let shader = if tri.debug_unlit_red { TriangleShader::DebugUnlitRed } else { TriangleShader::Lit };
                 draw::draw_triangle_barycentric_strip(
-                    pix, pitch, depth, normal, linz, w, h, tri.v0, tri.v1, tri.v2, &fmt, tex_opt(textures, tri.texture_id),
+                    pix, pitch, depth, normal, linz, w, h, &tri.v0, &tri.v1, &tri.v2, &fmt, tex_opt(textures, tri.texture_id),
                     fp.light_dir, fp.light_pos, fp.spot_dir, fp.use_spotlight, fp.spot_inner_cos, fp.spot_outer_cos, sdc,
                     self.plan.shadow_size, x0, x1, y0, y1, depth_write, shader, Some(&tri.rgb_setup),
                 );

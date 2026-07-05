@@ -101,7 +101,7 @@ pub fn physicsStepToSnapshot(pp: *PhysicsPipeline, delta_time: f32, target_time:
     out_snapshot.sequence = sequence;
     const instances = pp.instances.?;
     if (out_snapshot.poses.items.len != instances.items.len) {
-        out_snapshot.poses.resize(std.heap.c_allocator, instances.items.len) catch unreachable;
+        out_snapshot.poses.resize(std.heap.c_allocator, instances.items.len) catch @panic("OOM");
     }
     for (instances.items, 0..) |inst, i| {
         var pose = buffers.InstancePose{ .tx = inst.tx, .ty = inst.ty, .tz = inst.tz, .qx = inst.qx, .qy = inst.qy, .qz = inst.qz, .qw = inst.qw };

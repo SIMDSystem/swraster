@@ -177,7 +177,7 @@ pub fn buildSpotShadowTexMatrix(light_view_eye: *const Mat4, fov_degrees: f32, n
 
 pub fn transformVertices(source_vertices: *const RenderVertexList, transformed_vertices: *RenderVertexList, transform: *const Mat4) void {
     @setFloatMode(.optimized);
-    transformed_vertices.resize(std.heap.c_allocator, source_vertices.items.len) catch unreachable;
+    transformed_vertices.resize(std.heap.c_allocator, source_vertices.items.len) catch @panic("OOM");
     // Rigid transform: the 3x3 is orthonormal, so it doubles as the normal matrix
     // and preserves length. Source mesh normals are already unit, so the result is
     // unit too -- no per-vertex renormalize needed (the per-pixel shade renormalizes

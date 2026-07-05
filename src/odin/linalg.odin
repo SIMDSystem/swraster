@@ -38,15 +38,11 @@ vec3_zero :: #force_inline proc() -> Vec3 { return {} }
 vec3_constant :: #force_inline proc(s: f32) -> Vec3 { return {s, s, s} }
 
 vec3_add :: #force_inline proc(a, b: Vec3) -> Vec3 {
-	av := vec3_array(a)
-	bv := vec3_array(b)
-	return vec3_from_array({av[0] + bv[0], av[1] + bv[1], av[2] + bv[2]})
+	return {a.x + b.x, a.y + b.y, a.z + b.z}
 }
 
 vec3_sub :: #force_inline proc(a, b: Vec3) -> Vec3 {
-	av := vec3_array(a)
-	bv := vec3_array(b)
-	return vec3_from_array({av[0] - bv[0], av[1] - bv[1], av[2] - bv[2]})
+	return {a.x - b.x, a.y - b.y, a.z - b.z}
 }
 
 vec3_scale :: #force_inline proc(a: Vec3, s: f32) -> Vec3 {
@@ -56,17 +52,15 @@ vec3_scale :: #force_inline proc(a: Vec3, s: f32) -> Vec3 {
 vec3_neg :: #force_inline proc(a: Vec3) -> Vec3 { return {-a.x, -a.y, -a.z} }
 
 vec3_dot :: #force_inline proc(a, b: Vec3) -> f32 {
-	return vec3_dot_array(vec3_array(a), vec3_array(b))
+	return a.x * b.x + a.y * b.y + a.z * b.z
 }
 
 vec3_cross :: #force_inline proc(a, b: Vec3) -> Vec3 {
-	av := vec3_array(a)
-	bv := vec3_array(b)
-	return vec3_from_array({
-		av[1] * bv[2] - av[2] * bv[1],
-		av[2] * bv[0] - av[0] * bv[2],
-		av[0] * bv[1] - av[1] * bv[0],
-	})
+	return {
+		a.y * b.z - a.z * b.y,
+		a.z * b.x - a.x * b.z,
+		a.x * b.y - a.y * b.x,
+	}
 }
 
 vec3_squared_norm :: #force_inline proc(a: Vec3) -> f32 {

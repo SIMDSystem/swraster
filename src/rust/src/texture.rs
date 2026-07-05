@@ -213,10 +213,18 @@ fn sample_texture_bilinear_rgb(level: &PackedTextureLevel, u: f32, v: f32) -> [f
 
     let xm = level.w - 1;
     let ym = level.h - 1;
-    let c00 = level.rgb[(((y0 & ym) * level.w) + (x0 & xm)) as usize];
-    let c10 = level.rgb[(((y0 & ym) * level.w) + (x1 & xm)) as usize];
-    let c01 = level.rgb[(((y1 & ym) * level.w) + (x0 & xm)) as usize];
-    let c11 = level.rgb[(((y1 & ym) * level.w) + (x1 & xm)) as usize];
+    // SAFETY: `rgb.len() == level.w * level.h`. Each index is
+    // `(y & ym) * w + (x & xm)` with `ym = h - 1` and `xm = w - 1`, so the
+    // masked row is in `0..h` and the masked column is in `0..w`; the combined
+    // index is therefore always < w * h and in-range.
+    let (c00, c10, c01, c11) = unsafe {
+        (
+            *level.rgb.get_unchecked((((y0 & ym) * level.w) + (x0 & xm)) as usize),
+            *level.rgb.get_unchecked((((y0 & ym) * level.w) + (x1 & xm)) as usize),
+            *level.rgb.get_unchecked((((y1 & ym) * level.w) + (x0 & xm)) as usize),
+            *level.rgb.get_unchecked((((y1 & ym) * level.w) + (x1 & xm)) as usize),
+        )
+    };
 
     let s00 = (1.0 - tx) * (1.0 - ty);
     let s10 = tx * (1.0 - ty);

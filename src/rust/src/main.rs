@@ -121,6 +121,10 @@ impl ApplicationHandler for App {
                             let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                             draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
                         }
+                        Key::Character("v") | Key::Character("V") => {
+                            let was = draw::VEC_SHADE_ENABLED.load(Ordering::Relaxed);
+                            draw::VEC_SHADE_ENABLED.store(!was, Ordering::Relaxed);
+                        }
                         Key::Character("-") | Key::Character("_") => {
                             if let Some(s) = self.state.as_mut() {
                                 s.adjust_active_workers(-1);
@@ -237,6 +241,10 @@ fn main() {
                         let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                         draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
                     }
+                    k if k == 'v' as i32 || k == 'V' as i32 => {
+                        let was = draw::VEC_SHADE_ENABLED.load(Ordering::Relaxed);
+                        draw::VEC_SHADE_ENABLED.store(!was, Ordering::Relaxed);
+                    }
                     k if k == '-' as i32 || k == '_' as i32 => {
                         state.adjust_active_workers(-1);
                     }
@@ -343,6 +351,10 @@ mod web {
                 Event::Key(k) if k == 'q' as i32 || k == 'Q' as i32 => {
                     let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                     draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
+                }
+                Event::Key(k) if k == 'v' as i32 || k == 'V' as i32 => {
+                    let was = draw::VEC_SHADE_ENABLED.load(Ordering::Relaxed);
+                    draw::VEC_SHADE_ENABLED.store(!was, Ordering::Relaxed);
                 }
                 Event::Key(k) if k == '-' as i32 || k == '_' as i32 => {
                     app.state.adjust_active_workers(-1);

@@ -218,7 +218,7 @@ RUST_APP = $(RUST_BUILD_DIR)/Raster.app
 RUST_SOURCES = $(wildcard $(RUST_SRC_DIR)/src/*.rs) $(RUST_SRC_DIR)/Cargo.toml $(RUST_SRC_DIR)/build.rs
 RUST_WEB_CARGO_DIR = $(WEB_BUILD_DIR)/rust/cargo
 RUST_WEB_DEPS_DIR = $(RUST_WEB_CARGO_DIR)/wasm32-unknown-emscripten/release/deps
-RUST_WEB_RUSTFLAGS = -C target-cpu=generic -C target-feature=+atomics,+bulk-memory,+bulk-memory-opt,+mutable-globals,+simd128,+relaxed-simd,+sign-ext,+nontrapping-fptoint,+multivalue,+extended-const
+RUST_WEB_RUSTFLAGS = -C target-cpu=generic -C target-feature=+atomics,+bulk-memory,+bulk-memory-opt,+mutable-globals,+simd128,+sign-ext,+nontrapping-fptoint,+multivalue,+extended-const
 
 all: deps $(APP_NAME)
 

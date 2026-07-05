@@ -44,6 +44,12 @@ inline fn max4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
 // Q-key toggle to force the scalar path for A/B perf comparison vs the quad path.
 pub var g_quad_path_enabled = std.atomic.Value(bool).init(true);
 
+// V-key A/B toggle (spike): vectorize the quad-path shade (Phong across 4 lanes)
+// instead of scalarizing per lane. Texture/shadow stay scalar gathers. Default
+// off so behavior matches the shipped scalar-per-lane shade; on is for measuring
+// the shade-vectorization ceiling.
+pub var g_vec_shade_enabled = std.atomic.Value(bool).init(false);
+
 pub const RasterTriangleSetup = struct {
     valid: bool = false,
     x_min: i32 = 0,
@@ -778,6 +784,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     const vzero: @Vector(4, f32) = @splat(0.0);
     const vone: @Vector(4, f32) = @splat(1.0);
     const quad_enabled = g_quad_path_enabled.load(.monotonic);
+    const vec_shade_enabled = g_vec_shade_enabled.load(.monotonic);
 
     var y = y_min;
     while (y <= y_max) : (y += 1) {
@@ -797,6 +804,214 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                 const w2v = @as(@Vector(4, f32), @splat(w2)) + @as(@Vector(4, f32), @splat(A2)) * lane_idx;
                 const mn = min4(w0v, min4(w1v, w2v));
                 const mx = max4(w0v, max4(w1v, w2v));
+                if (vec_shade_enabled) {
+                    // Masked quad path (V): vectorized 4-lane Phong shade with a
+                    // per-lane (coverage AND depth-pass) write mask. Interior quads
+                    // get an all-true mask; silhouette and depth-partial quads shade
+                    // only their live lanes. Texture and shadow stay scalar gathers
+                    // (no SIMD gather) skipped for dead lanes. Always consumes the
+                    // 4 pixels; a fully dead quad is a 4-wide reject.
+                    const qaw0 = @abs(w0v);
+                    const qaw1 = @abs(w1v);
+                    const qaw2 = @abs(w2v);
+                    const qwsum = qaw0 + qaw1 + qaw2;
+                    const inv_qwsum = vone / qwsum;
+                    const zv = (@as(@Vector(4, f32), @splat(v0.z)) * qaw0 + @as(@Vector(4, f32), @splat(v1.z)) * qaw1 + @as(@Vector(4, f32), @splat(v2.z)) * qaw2) * inv_qwsum;
+                    const xu: usize = @intCast(x);
+                    const dbuf: @Vector(4, f32) = .{ row_depth[xu], row_depth[xu + 1], row_depth[xu + 2], row_depth[xu + 3] };
+                    // A lane is inside iff NOT (mn < 0 and mx > 0); De Morgan form
+                    // avoids negating the bool vector.
+                    const inside = (mn >= vzero) | (mx <= vzero);
+                    const qmask = inside & (zv < dbuf);
+                    if (@reduce(.Or, qmask)) {
+                        const m: [4]bool = qmask;
+                        const b0v = qaw0 * inv_qwsum;
+                        const b1v = qaw1 * inv_qwsum;
+                        const b2v = qaw2 * inv_qwsum;
+                        const inv_wv = @as(@Vector(4, f32), @splat(v0.inv_w)) * b0v + @as(@Vector(4, f32), @splat(v1.inv_w)) * b1v + @as(@Vector(4, f32), @splat(v2.inv_w)) * b2v;
+                        const persp = vone / inv_wv;
+
+                        const uv = (@as(@Vector(4, f32), @splat(uw0)) * b0v + @as(@Vector(4, f32), @splat(uw1)) * b1v + @as(@Vector(4, f32), @splat(uw2)) * b2v) * persp;
+                        const vv = (@as(@Vector(4, f32), @splat(v0_w)) * b0v + @as(@Vector(4, f32), @splat(v1_w)) * b1v + @as(@Vector(4, f32), @splat(v2_w)) * b2v) * persp;
+                        const rv = @as(@Vector(4, f32), @splat(v0.r)) * b0v + @as(@Vector(4, f32), @splat(v1.r)) * b1v + @as(@Vector(4, f32), @splat(v2.r)) * b2v;
+                        const gv = @as(@Vector(4, f32), @splat(v0.g)) * b0v + @as(@Vector(4, f32), @splat(v1.g)) * b1v + @as(@Vector(4, f32), @splat(v2.g)) * b2v;
+                        const bvv = @as(@Vector(4, f32), @splat(v0.b)) * b0v + @as(@Vector(4, f32), @splat(v1.b)) * b1v + @as(@Vector(4, f32), @splat(v2.b)) * b2v;
+                        const avv = if (is_opaque) @as(@Vector(4, f32), @splat(1.0)) else @as(@Vector(4, f32), @splat(v0.a)) * b0v + @as(@Vector(4, f32), @splat(v1.a)) * b1v + @as(@Vector(4, f32), @splat(v2.a)) * b2v;
+
+                        var nxv: @Vector(4, f32) = undefined;
+                        var nyv: @Vector(4, f32) = undefined;
+                        var nzv: @Vector(4, f32) = undefined;
+                        if (perspective_correct_normals) {
+                            nxv = (@as(@Vector(4, f32), @splat(nx0_w)) * b0v + @as(@Vector(4, f32), @splat(nx1_w)) * b1v + @as(@Vector(4, f32), @splat(nx2_w)) * b2v) * persp;
+                            nyv = (@as(@Vector(4, f32), @splat(ny0_w)) * b0v + @as(@Vector(4, f32), @splat(ny1_w)) * b1v + @as(@Vector(4, f32), @splat(ny2_w)) * b2v) * persp;
+                            nzv = (@as(@Vector(4, f32), @splat(nz0_w)) * b0v + @as(@Vector(4, f32), @splat(nz1_w)) * b1v + @as(@Vector(4, f32), @splat(nz2_w)) * b2v) * persp;
+                        } else {
+                            nxv = @as(@Vector(4, f32), @splat(v0.nx)) * b0v + @as(@Vector(4, f32), @splat(v1.nx)) * b1v + @as(@Vector(4, f32), @splat(v2.nx)) * b2v;
+                            nyv = @as(@Vector(4, f32), @splat(v0.ny)) * b0v + @as(@Vector(4, f32), @splat(v1.ny)) * b1v + @as(@Vector(4, f32), @splat(v2.ny)) * b2v;
+                            nzv = @as(@Vector(4, f32), @splat(v0.nz)) * b0v + @as(@Vector(4, f32), @splat(v1.nz)) * b1v + @as(@Vector(4, f32), @splat(v2.nz)) * b2v;
+                        }
+                        const exv = (@as(@Vector(4, f32), @splat(ex0_w)) * b0v + @as(@Vector(4, f32), @splat(ex1_w)) * b1v + @as(@Vector(4, f32), @splat(ex2_w)) * b2v) * persp;
+                        const eyv = (@as(@Vector(4, f32), @splat(ey0_w)) * b0v + @as(@Vector(4, f32), @splat(ey1_w)) * b1v + @as(@Vector(4, f32), @splat(ey2_w)) * b2v) * persp;
+                        const ezv = (@as(@Vector(4, f32), @splat(ez0_w)) * b0v + @as(@Vector(4, f32), @splat(ez1_w)) * b1v + @as(@Vector(4, f32), @splat(ez2_w)) * b2v) * persp;
+
+                        const vtiny: @Vector(4, f32) = @splat(1e-20);
+                        // Vector rsqrt: under .optimized this lowers to hardware rsqrt
+                        // estimate + Newton step, matching the scalar path.
+                        const rsqrtv = struct {
+                            inline fn f(xx: @Vector(4, f32)) @Vector(4, f32) {
+                                const one: @Vector(4, f32) = @splat(1.0);
+                                return one / @sqrt(xx);
+                            }
+                        }.f;
+
+                        // Texture: scalar gather on live lanes, u/v wrapped to [0,1).
+                        // Dead lanes may hold extrapolated garbage u/v; they are
+                        // skipped (left 0) and masked out of the stores below.
+                        const uw = uv - @floor(uv);
+                        const vw = vv - @floor(vv);
+                        var tr: @Vector(4, f32) = @splat(255.0);
+                        var tg: @Vector(4, f32) = @splat(255.0);
+                        var tb: @Vector(4, f32) = @splat(255.0);
+                        if (has_texture) {
+                            tr = @splat(0.0);
+                            tg = @splat(0.0);
+                            tb = @splat(0.0);
+                            inline for (0..4) |k| {
+                                // Dead lanes skipped: u/v may be extrapolated garbage.
+                                if (m[k]) {
+                                    const tc = tex.sampleTextureAnisotropic(tex_level.?, uw[k], vw[k], aniso_axis_u, aniso_axis_v, aniso_taps);
+                                    tr[k] = @floatFromInt(@as(u8, @truncate(tc >> 16)));
+                                    tg[k] = @floatFromInt(@as(u8, @truncate(tc >> 8)));
+                                    tb[k] = @floatFromInt(@as(u8, @truncate(tc)));
+                                }
+                            }
+                        }
+                        var final_r = tr * rv;
+                        var final_g = tg * gv;
+                        var final_b = tb * bvv;
+
+                        // Normalized normal (lighting + G-buffer).
+                        const n_len2 = nxv * nxv + nyv * nyv + nzv * nzv;
+                        const n_ok = n_len2 > @as(@Vector(4, f32), @splat(0.000001));
+                        const inv_n = rsqrtv(max4(n_len2, vtiny));
+                        const nx = @select(f32, n_ok, nxv * inv_n, nxv);
+                        const ny = @select(f32, n_ok, nyv * inv_n, nyv);
+                        const nz = @select(f32, n_ok, nzv * inv_n, nzv);
+
+                        if (config.ENABLE_PHONG_SHADING) {
+                            // Shadow: scalar gather on live lanes.
+                            var light_vis: @Vector(4, f32) = @splat(1.0);
+                            if (shadow_depth != null and shadow_size > 0) {
+                                const ssv = (@as(@Vector(4, f32), @splat(ss0_w)) * b0v + @as(@Vector(4, f32), @splat(ss1_w)) * b1v + @as(@Vector(4, f32), @splat(ss2_w)) * b2v) * persp;
+                                const stv = (@as(@Vector(4, f32), @splat(st0_w)) * b0v + @as(@Vector(4, f32), @splat(st1_w)) * b1v + @as(@Vector(4, f32), @splat(st2_w)) * b2v) * persp;
+                                const srv = (@as(@Vector(4, f32), @splat(sr0_w)) * b0v + @as(@Vector(4, f32), @splat(sr1_w)) * b1v + @as(@Vector(4, f32), @splat(sr2_w)) * b2v) * persp;
+                                const sqv = (@as(@Vector(4, f32), @splat(sq0_w)) * b0v + @as(@Vector(4, f32), @splat(sq1_w)) * b1v + @as(@Vector(4, f32), @splat(sq2_w)) * b2v) * persp;
+                                inline for (0..4) |k| {
+                                    if (m[k]) {
+                                        const inv_sq = 1.0 / sqv[k];
+                                        light_vis[k] = shadow.sampleShadowCompareBilinear2x2(shadow_depth, shadow_size, ssv[k] * inv_sq, stv[k] * inv_sq, srv[k] * inv_sq);
+                                    }
+                                }
+                            }
+
+                            var lx: @Vector(4, f32) = undefined;
+                            var ly: @Vector(4, f32) = undefined;
+                            var lz: @Vector(4, f32) = undefined;
+                            var light_scale: @Vector(4, f32) = vone;
+                            if (use_spotlight) {
+                                const lxv = @as(@Vector(4, f32), @splat(light_pos.x)) - exv;
+                                const lyv = @as(@Vector(4, f32), @splat(light_pos.y)) - eyv;
+                                const lzv = @as(@Vector(4, f32), @splat(light_pos.z)) - ezv;
+                                const l_len2 = lxv * lxv + lyv * lyv + lzv * lzv;
+                                const inv_l = rsqrtv(max4(l_len2, vtiny));
+                                lx = lxv * inv_l;
+                                ly = lyv * inv_l;
+                                lz = lzv * inv_l;
+                                const cone_cos = -(lx * @as(@Vector(4, f32), @splat(spot_dir.x)) + ly * @as(@Vector(4, f32), @splat(spot_dir.y)) + lz * @as(@Vector(4, f32), @splat(spot_dir.z)));
+                                var t = (cone_cos - @as(@Vector(4, f32), @splat(spot_outer_cos))) * @as(@Vector(4, f32), @splat(1.0 / (spot_inner_cos - spot_outer_cos)));
+                                t = min4(vone, max4(vzero, t));
+                                const atten = @as(@Vector(4, f32), @splat(3.5)) / (@as(@Vector(4, f32), @splat(0.004)) * l_len2 + vone);
+                                const l_ok = l_len2 > @as(@Vector(4, f32), @splat(0.000001));
+                                light_scale = @select(f32, l_ok, t * atten, vzero);
+                            } else {
+                                lx = @splat(light_dir.x);
+                                ly = @splat(light_dir.y);
+                                lz = @splat(light_dir.z);
+                            }
+                            const ndotl = max4(vzero, nx * lx + ny * ly + nz * lz);
+                            const lvls = light_vis * light_scale;
+                            const diffuse = @as(@Vector(4, f32), @splat(0.35)) + @as(@Vector(4, f32), @splat(0.8)) * (ndotl * lvls);
+
+                            const v_len2 = exv * exv + eyv * eyv + ezv * ezv;
+                            const inv_v = -rsqrtv(max4(v_len2, vtiny)); // eye at origin
+                            const vx = exv * inv_v;
+                            const vy = eyv * inv_v;
+                            const vz = ezv * inv_v;
+                            const hx = lx + vx;
+                            const hy = ly + vy;
+                            const hz = lz + vz;
+                            const h_len2 = hx * hx + hy * hy + hz * hz;
+                            const inv_h = rsqrtv(max4(h_len2, vtiny));
+                            const sd = max4(vzero, inv_h * (nx * hx + ny * hy + nz * hz));
+                            const sd2 = sd * sd;
+                            const sd4 = sd2 * sd2;
+                            const sd8 = sd4 * sd4;
+                            const sd16 = sd8 * sd8;
+                            const sd32 = sd16 * sd16;
+                            const spec_full = (sd32 * sd16) * (@as(@Vector(4, f32), @splat(150.0)) * lvls);
+                            const spec_ok = (ndotl > vzero) & (light_scale > vzero);
+                            const spec = @select(f32, spec_ok, spec_full, vzero);
+                            final_r = final_r * diffuse + spec;
+                            final_g = final_g * diffuse + spec;
+                            final_b = final_b * diffuse + spec;
+                        }
+
+                        const c255: @Vector(4, f32) = @splat(255.0);
+                        final_r = min4(final_r, c255);
+                        final_g = min4(final_g, c255);
+                        final_b = min4(final_b, c255);
+
+                        inline for (0..4) |k| {
+                            if (m[k]) {
+                                var rr = final_r[k];
+                                var gg = final_g[k];
+                                var bb = final_b[k];
+                                const a = avv[k];
+                                if (a < 0.995 and a > 0.005) {
+                                    const dst = pixel.unpackRgbFast(row_pixels[xu + k], format);
+                                    const ia = 1.0 - a;
+                                    rr = rr * a + @as(f32, @floatFromInt(dst.r)) * ia;
+                                    gg = gg * a + @as(f32, @floatFromInt(dst.g)) * ia;
+                                    bb = bb * a + @as(f32, @floatFromInt(dst.b)) * ia;
+                                }
+                                row_pixels[xu + k] = pixel.packRgbFast(format, @intFromFloat(rr), @intFromFloat(gg), @intFromFloat(bb));
+                            }
+                        }
+                        if (depth_write) {
+                            row_depth[xu..][0..4].* = @select(f32, qmask, zv, dbuf);
+                            if (linear_z) |lz_buf| {
+                                const lzp = lz_buf + @as(usize, @intCast(y * screen_width + x));
+                                const old_lz: @Vector(4, f32) = lzp[0..4].*;
+                                lzp[0..4].* = @select(f32, qmask, persp, old_lz);
+                            }
+                            if (normal_buffer) |nb_buf| {
+                                inline for (0..4) |k| {
+                                    if (m[k]) {
+                                        const nb = nb_buf + (@as(usize, @intCast(y * screen_width + x)) + k) * 3;
+                                        nb[0] = nx[k];
+                                        nb[1] = ny[k];
+                                        nb[2] = nz[k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    x += 4;
+                    w0 += A0 * 4.0;
+                    w1 += A1 * 4.0;
+                    w2 += A2 * 4.0;
+                    continue;
+                }
                 const mixed = @select(f32, mn < vzero, vone, vzero) * @select(f32, mx > vzero, vone, vzero);
                 if (@reduce(.Add, mixed) == 0.0) {
                     const qaw0 = @abs(w0v);
@@ -842,6 +1057,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                         const srv = (@as(@Vector(4, f32), @splat(sr0_w)) * b0v + @as(@Vector(4, f32), @splat(sr1_w)) * b1v + @as(@Vector(4, f32), @splat(sr2_w)) * b2v) * persp;
                         const sqv = (@as(@Vector(4, f32), @splat(sq0_w)) * b0v + @as(@Vector(4, f32), @splat(sq1_w)) * b1v + @as(@Vector(4, f32), @splat(sq2_w)) * b2v) * persp;
 
+                        // Interpolate to scalars, shade per lane.
                         inline for (0..4) |k| {
                             shadeLitFragment(&ctx, row_pixels, row_depth, x + @as(i32, @intCast(k)), y, zv[k], inv_wv[k], .{
                                 .u = uv[k],
@@ -963,7 +1179,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
 }
 
 pub fn buildLuminaireConeTl(out: *LuminaireConeBuffer, projection: *const Mat4, light_pos: Vec3, spot_dir: Vec3, spot_outer_cos: f32, screen_width: i32, screen_height: i32) void {
-    out.tris.resize(std.heap.c_allocator, @intCast(config.LUMINAIRE_CONE_SEGMENTS)) catch unreachable;
+    out.tris.resize(std.heap.c_allocator, @intCast(config.LUMINAIRE_CONE_SEGMENTS)) catch @panic("OOM");
     out.valid = false;
 
     const axis = spot_dir.normalized();

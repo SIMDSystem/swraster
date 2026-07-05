@@ -89,7 +89,7 @@ pub fn buildGroundGeometry(ground_half: f32, out_vertices: *RenderVertexList, ou
             vert.normal = la.Vec3.init(0, 1, 0);
             vert.u = u;
             vert.v = vv;
-            verts.append(std.heap.c_allocator, vert) catch unreachable;
+            verts.append(std.heap.c_allocator, vert) catch @panic("OOM");
             return @intCast(verts.items.len - 1);
         }
     }.f;
@@ -97,15 +97,15 @@ pub fn buildGroundGeometry(ground_half: f32, out_vertices: *RenderVertexList, ou
     const g1 = addVertex(out_vertices, ground_half, -ground_half, 2.0, 0.0);
     const g2 = addVertex(out_vertices, ground_half, ground_half, 2.0, 2.0);
     const g3 = addVertex(out_vertices, -ground_half, ground_half, 0.0, 2.0);
-    out_faces.append(std.heap.c_allocator, .{ .v0 = g0, .v1 = g2, .v2 = g1, .r = 0.68, .g = 0.68, .b = 0.68, .a = 1.0 }) catch unreachable;
-    out_faces.append(std.heap.c_allocator, .{ .v0 = g0, .v1 = g3, .v2 = g2, .r = 0.68, .g = 0.68, .b = 0.68, .a = 1.0 }) catch unreachable;
+    out_faces.append(std.heap.c_allocator, .{ .v0 = g0, .v1 = g2, .v2 = g1, .r = 0.68, .g = 0.68, .b = 0.68, .a = 1.0 }) catch @panic("OOM");
+    out_faces.append(std.heap.c_allocator, .{ .v0 = g0, .v1 = g3, .v2 = g2, .r = 0.68, .g = 0.68, .b = 0.68, .a = 1.0 }) catch @panic("OOM");
 }
 
 pub fn buildTumblingWalls(bi: *jolt.BodyInterface, box_half: f32, wall_thick: f32, bounce: f32, out_walls: *std.ArrayList(WallData)) void {
     const createWall = struct {
         fn f(bi2: *jolt.BodyInterface, shape: *jolt.Shape, local_pos: Vec3, bounce2: f32, walls: *std.ArrayList(WallData)) void {
             const id = jolt.jph_body_create_and_add(bi2, shape, local_pos, Quat.identity(), .kinematic, setup.PhysicsLayers.NON_MOVING, bounce2, .activate);
-            walls.append(std.heap.c_allocator, .{ .id = id, .local_pos = local_pos }) catch unreachable;
+            walls.append(std.heap.c_allocator, .{ .id = id, .local_pos = local_pos }) catch @panic("OOM");
         }
     }.f;
 
@@ -164,7 +164,7 @@ pub fn buildTeapotCompoundShape(scale: f32, tess: i32) ?*jolt.Shape {
                         const x = bezierSample(&px, u) * scale2;
                         const y = bezierSample(&py, u) * scale2;
                         const z = bezierSample(&pz, u) * scale2;
-                        points.append(a, Vec3.init(x, y, z)) catch unreachable;
+                        points.append(a, Vec3.init(x, y, z)) catch @panic("OOM");
                     }
                 }
             }
@@ -228,7 +228,7 @@ pub fn populateSceneInstances(bi: *jolt.BodyInterface, tex_main_cube: ?*const Pa
             const rz = randUnit() * 2.0 * std.math.pi;
             const initial_rotation = Quat.sEulerAngles(Vec3.init(rx, ry, rz));
             inst.body_id = jolt.jph_body_create_and_add(bi2, shape, Vec3.init(px, py, pz), initial_rotation, .dynamic, setup.PhysicsLayers.MOVING, 0.8, .activate);
-            insts.append(std.heap.c_allocator, inst) catch unreachable;
+            insts.append(std.heap.c_allocator, inst) catch @panic("OOM");
         }
     }.f;
 
@@ -276,7 +276,7 @@ pub fn populateSceneInstances(bi: *jolt.BodyInterface, tex_main_cube: ?*const Pa
         const rz = randUnit() * 2.0 * std.math.pi;
         const initial_rotation = Quat.sEulerAngles(Vec3.init(rx, ry, rz));
         inst.body_id = jolt.jph_body_create_and_add(bi, shape, Vec3.init(inst.tx, inst.ty, inst.tz), initial_rotation, .dynamic, setup.PhysicsLayers.MOVING, 0.9, .activate);
-        instances.append(std.heap.c_allocator, inst) catch unreachable;
+        instances.append(std.heap.c_allocator, inst) catch @panic("OOM");
     }
 
     var ground = CubeInstance{};
@@ -289,7 +289,7 @@ pub fn populateSceneInstances(bi: *jolt.BodyInterface, tex_main_cube: ?*const Pa
     ground.color_b = 0.68;
     ground.shadow_screendoor_mask = -1;
     ground.body_id = .{};
-    instances.append(std.heap.c_allocator, ground) catch unreachable;
+    instances.append(std.heap.c_allocator, ground) catch @panic("OOM");
 }
 
 pub fn captureInitialInstanceStates(instances: *const std.ArrayList(CubeInstance), bi: *jolt.BodyInterface) std.ArrayList(InitialInstanceState) {
@@ -319,7 +319,7 @@ pub fn captureInitialInstanceStates(instances: *const std.ArrayList(CubeInstance
             state.qz = rot.z;
             state.qw = rot.w;
         }
-        out.append(std.heap.c_allocator, state) catch unreachable;
+        out.append(std.heap.c_allocator, state) catch @panic("OOM");
     }
     return out;
 }
@@ -328,7 +328,7 @@ pub fn writeInstancePoseSnapshot(snapshot: *buffers.PoseSnapshot, instances: *co
     snapshot.sim_time = snapshot_time;
     snapshot.sequence = sequence;
     if (snapshot.poses.items.len != instances.items.len) {
-        snapshot.poses.resize(std.heap.c_allocator, instances.items.len) catch unreachable;
+        snapshot.poses.resize(std.heap.c_allocator, instances.items.len) catch @panic("OOM");
     }
     for (instances.items, 0..) |inst, i| {
         snapshot.poses.items[i] = .{ .tx = inst.tx, .ty = inst.ty, .tz = inst.tz, .qx = inst.qx, .qy = inst.qy, .qz = inst.qz, .qw = inst.qw };

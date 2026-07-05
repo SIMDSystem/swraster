@@ -87,7 +87,7 @@ pub fn initThreadCounts() void {
     config.NUM_TILE_BINS = config.NUM_STRIPS * config.TILE_X_SPLITS;
 
     const alloc = std.heap.c_allocator;
-    tile_bin_locks = alloc.alloc(sync.Mutex, @intCast(config.NUM_TILE_BINS)) catch unreachable;
+    tile_bin_locks = alloc.alloc(sync.Mutex, @intCast(config.NUM_TILE_BINS)) catch @panic("OOM");
     for (tile_bin_locks) |*m| m.* = .{};
 
 }
@@ -196,7 +196,7 @@ pub fn makeThreadPerfSearch(args: []const [:0]const u8) ThreadPerfSearch {
     while (tl <= search.max_tl_threads) : (tl += 1) {
         var raster = search.min_raster_threads;
         while (raster <= search.max_raster_threads) : (raster += 1) {
-            search.variants.append(std.heap.c_allocator, .{ .tl_threads = tl, .raster_threads = raster }) catch unreachable;
+            search.variants.append(std.heap.c_allocator, .{ .tl_threads = tl, .raster_threads = raster }) catch @panic("OOM");
         }
     }
     return search;
