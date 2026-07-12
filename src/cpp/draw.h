@@ -15,9 +15,6 @@ struct LuminaireConeBuffer;
 // Q-key A/B toggle: force the scalar path instead of the 4-wide quad path.
 extern std::atomic<bool> g_quad_path_enabled;
 
-// V-key A/B toggle (spike): vectorized quad-path shade vs scalar-per-lane.
-extern std::atomic<bool> g_vec_shade_enabled;
-
 enum class TriangleShader {
     Lit,
     DebugUnlitRed,

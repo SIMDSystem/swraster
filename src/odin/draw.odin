@@ -84,12 +84,6 @@ Triangle_Shader :: enum {
 // Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf comparison.
 quad_path_enabled: b32
 
-// Runtime toggle (V key, spike): vectorize the quad-path shade (Phong across 4
-// lanes) instead of scalarizing per lane. Texture/shadow stay scalar gathers.
-// Default off so behavior matches the shipped scalar-per-lane shade; on is for
-// measuring the shade-vectorization ceiling.
-vec_shade_enabled: b32
-
 Raster_Triangle_Setup :: struct {
 	valid:                       bool,
 	x_min, x_max, y_min, y_max: i32,
@@ -613,7 +607,6 @@ draw_triangle_barycentric_strip :: proc(
 	vzero := simd.f32x4(0)
 	vone := simd.f32x4(1)
 	quad_enabled := sync.atomic_load_explicit(&quad_path_enabled, .Relaxed)
-	vec_shade := sync.atomic_load_explicit(&vec_shade_enabled, .Relaxed)
 
 	for y in y_min ..= y_max {
 		w0, w1, w2 := w0_row, w1_row, w2_row
@@ -622,8 +615,8 @@ draw_triangle_barycentric_strip :: proc(
 
 		x := x_min
 		for x <= x_max {
-			// 4-wide maskless quad path: only when all four lanes are covered and
-			// pass depth, so no write mask is needed.
+			// 4-wide quad path with a per-lane write mask; row tails (<4 px) and
+			// non-Lit shaders fall through to the scalar path.
 			if quad_enabled && shader == .Lit && x + 3 <= x_max {
 				w0v := fma4(simd.f32x4(A0), lane_idx, simd.f32x4(w0))
 				w1v := fma4(simd.f32x4(A1), lane_idx, simd.f32x4(w1))
@@ -631,8 +624,8 @@ draw_triangle_barycentric_strip :: proc(
 				mn := min4(w0v, min4(w1v, w2v))
 				mx := max4(w0v, max4(w1v, w2v))
 				mixed := simd.lanes_lt(mn, vzero) & simd.lanes_gt(mx, vzero)
-				if vec_shade {
-					// Masked quad path (V key): consumes all 4 pixels regardless of
+				{
+					// Masked quad path: consumes all 4 pixels regardless of
 					// coverage; live lanes = inside AND depth-pass, so fully dead
 					// quads are a 4-wide reject. Vectorized 4-lane Phong shade;
 					// texture and shadow stay scalar gathers (no SIMD gather),
@@ -804,54 +797,6 @@ draw_triangle_barycentric_strip :: proc(
 					x += 4
 					w0 += A0 * 4.0; w1 += A1 * 4.0; w2 += A2 * 4.0
 					continue
-				}
-				if simd.reduce_or(mixed) == 0 {
-					qaw0 := simd.abs(w0v); qaw1 := simd.abs(w1v); qaw2 := simd.abs(w2v)
-					qwsum := qaw0 + qaw1 + qaw2
-					// One reciprocal of the edge-sum, reused for z and the barycentrics.
-					inv_qwsum := vone / qwsum
-					zv := interp3(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum
-					xu := int(x)
-					dbuf := simd.from_slice(simd.f32x4, row_depth[xu:xu + 4])
-					if simd.reduce_or(simd.lanes_ge(zv, dbuf)) == 0 {
-						b0v := qaw0 * inv_qwsum; b1v := qaw1 * inv_qwsum; b2v := qaw2 * inv_qwsum
-						inv_wv := interp3(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v)
-						persp := vone / inv_wv
-						uv := interp3(uw0, b0v, uw1, b1v, uw2, b2v) * persp
-						vv := interp3(v0_w, b0v, v1_w, b1v, v2_w, b2v) * persp
-						rv := interp3(v0.r, b0v, v1.r, b1v, v2.r, b2v)
-						gv := interp3(v0.g, b0v, v1.g, b1v, v2.g, b2v)
-						bvv := interp3(v0.b, b0v, v1.b, b1v, v2.b, b2v)
-						avv := opaque ? vone : interp3(v0.a, b0v, v1.a, b1v, v2.a, b2v)
-						nxv, nyv, nzv: simd.f32x4
-						if perspective_correct_normals {
-							nxv = interp3(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v) * persp
-							nyv = interp3(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v) * persp
-							nzv = interp3(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v) * persp
-						} else {
-							nxv = interp3(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v)
-							nyv = interp3(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v)
-							nzv = interp3(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v)
-						}
-						exv := interp3(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v) * persp
-						eyv := interp3(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v) * persp
-						ezv := interp3(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v) * persp
-						ssv := interp3(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v) * persp
-						stv := interp3(st0_w, b0v, st1_w, b1v, st2_w, b2v) * persp
-						srv := interp3(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v) * persp
-						sqv := interp3(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v) * persp
-						#unroll for k in 0 ..< 4 {
-							shade_lit_fragment(&ctx, row_pixels, row_depth, x + i32(k), y, simd.extract(zv, k), simd.extract(inv_wv, k), Lit_Frag{
-								u = simd.extract(uv, k), v = simd.extract(vv, k), r = simd.extract(rv, k), g = simd.extract(gv, k), b = simd.extract(bvv, k), a = simd.extract(avv, k),
-								nx = simd.extract(nxv, k), ny = simd.extract(nyv, k), nz = simd.extract(nzv, k),
-								ex = simd.extract(exv, k), ey = simd.extract(eyv, k), ez = simd.extract(ezv, k),
-								ss = simd.extract(ssv, k), st = simd.extract(stv, k), sr = simd.extract(srv, k), sq = simd.extract(sqv, k),
-							})
-						}
-						x += 4
-						w0 += A0 * 4.0; w1 += A1 * 4.0; w2 += A2 * 4.0
-						continue
-					}
 				}
 			}
 

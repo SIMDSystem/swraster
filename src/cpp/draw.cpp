@@ -257,12 +257,6 @@ void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
 // Q-key A/B toggle: force the scalar path instead of the 4-wide quad path.
 std::atomic<bool> g_quad_path_enabled{true};
 
-// V-key A/B toggle (spike): vectorize the quad-path shade (Phong across 4 lanes)
-// instead of scalarizing per lane. Texture/shadow stay scalar gathers. Default
-// off so behavior matches the shipped scalar-per-lane shade; on is for measuring
-// the shade-vectorization ceiling. Not yet mirrored to the other ports.
-std::atomic<bool> g_vec_shade_enabled{false};
-
 // Main strip-clipped barycentric rasterizer; flat single function to keep the
 // inner loop predictable to the optimizer.
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
@@ -554,9 +548,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     };
     const bool quad_on = (shader == TriangleShader::Lit) &&
                          g_quad_path_enabled.load(std::memory_order_relaxed);
-    const bool vec_shade_on = quad_on && g_vec_shade_enabled.load(std::memory_order_relaxed);
-
-    // V-on quad shade: 4-lane Phong with a per-lane write mask (coverage AND
+    // Quad shade: 4-lane Phong with a per-lane write mask (coverage AND
     // depth-pass). Interior quads arrive with an all-true mask; silhouette and
     // depth-partial quads shade only their live lanes, replacing the per-pixel
     // scalar edge walk. Texture and shadow are per-lane scalar gathers (no SIMD
@@ -713,87 +705,29 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                 auto mn = hs::Min(w0v, hs::Min(w1v, w2v));
                 auto mx = hs::Max(w0v, hs::Max(w1v, w2v));
                 auto mixed = hs::And(hs::Lt(mn, vzero4), hs::Gt(mx, vzero4));
-                if (vec_shade_on) {
-                    // Masked quad path: consumes all 4 pixels regardless of
-                    // coverage; live lanes = inside AND depth-pass. Fully dead
-                    // quads are a 4-wide reject.
-                    auto qaw0 = hs::Abs(w0v);
-                    auto qaw1 = hs::Abs(w1v);
-                    auto qaw2 = hs::Abs(w2v);
-                    auto qwsum = hs::Add(qaw0, hs::Add(qaw1, qaw2));
-                    auto inv_qwsum = hs::Div(vone4, qwsum);
-                    auto zv = hs::Mul(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), inv_qwsum);
-                    auto dbuf = hs::LoadU(df, row_depth + x);
-                    auto qmask = hs::And(hs::Not(mixed), hs::Lt(zv, dbuf));
-                    if (!hs::AllFalse(df, qmask)) {
-                        auto b0v = hs::Mul(qaw0, inv_qwsum);
-                        auto b1v = hs::Mul(qaw1, inv_qwsum);
-                        auto b2v = hs::Mul(qaw2, inv_qwsum);
-                        auto inv_wv = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
-                        auto persp = hs::Div(vone4, inv_wv);
-                        vec_shade_quad(row_pixels, row_depth, x, y,
-                                       b0v, b1v, b2v, persp, zv, dbuf, qmask);
-                    }
-                    x += 3;
-                    w0 += A0 * 4.0f; w1 += A1 * 4.0f; w2 += A2 * 4.0f;
-                    continue;
+                // Masked quad path: consumes all 4 pixels regardless of
+                // coverage; live lanes = inside AND depth-pass. Fully dead
+                // quads are a 4-wide reject.
+                auto qaw0 = hs::Abs(w0v);
+                auto qaw1 = hs::Abs(w1v);
+                auto qaw2 = hs::Abs(w2v);
+                auto qwsum = hs::Add(qaw0, hs::Add(qaw1, qaw2));
+                auto inv_qwsum = hs::Div(vone4, qwsum);
+                auto zv = hs::Mul(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), inv_qwsum);
+                auto dbuf = hs::LoadU(df, row_depth + x);
+                auto qmask = hs::And(hs::Not(mixed), hs::Lt(zv, dbuf));
+                if (!hs::AllFalse(df, qmask)) {
+                    auto b0v = hs::Mul(qaw0, inv_qwsum);
+                    auto b1v = hs::Mul(qaw1, inv_qwsum);
+                    auto b2v = hs::Mul(qaw2, inv_qwsum);
+                    auto inv_wv = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
+                    auto persp = hs::Div(vone4, inv_wv);
+                    vec_shade_quad(row_pixels, row_depth, x, y,
+                                   b0v, b1v, b2v, persp, zv, dbuf, qmask);
                 }
-                if (hs::AllFalse(df, mixed)) {
-                    auto qaw0 = hs::Abs(w0v);
-                    auto qaw1 = hs::Abs(w1v);
-                    auto qaw2 = hs::Abs(w2v);
-                    auto qwsum = hs::Add(qaw0, hs::Add(qaw1, qaw2));
-                    // One reciprocal of the edge-sum, reused for z and the barycentrics.
-                    auto inv_qwsum = hs::Div(vone4, qwsum);
-                    auto zv = hs::Mul(interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2), inv_qwsum);
-                    auto dbuf = hs::LoadU(df, row_depth + x);
-                    if (hs::AllFalse(df, hs::Ge(zv, dbuf))) {
-                        auto b0v = hs::Mul(qaw0, inv_qwsum);
-                        auto b1v = hs::Mul(qaw1, inv_qwsum);
-                        auto b2v = hs::Mul(qaw2, inv_qwsum);
-                        auto inv_wv = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
-                        auto persp = hs::Div(vone4, inv_wv);
-
-                        // Interpolate to scalars, shade per lane.
-                        float zz[4], iw[4], pu[4], pv[4], pr[4], pg[4], pb[4], pa[4];
-                        float pnx[4], pny[4], pnz[4], pex[4], pey[4], pez[4];
-                        float pss[4], pst[4], psr[4], psq[4];
-                        hs::StoreU(zv, df, zz);
-                        hs::StoreU(inv_wv, df, iw);
-                        hs::StoreU(hs::Mul(interp3v(u0_w, b0v, u1_w, b1v, u2_w, b2v), persp), df, pu);
-                        hs::StoreU(hs::Mul(interp3v(v0_w, b0v, v1_w, b1v, v2_w, b2v), persp), df, pv);
-                        hs::StoreU(interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v), df, pr);
-                        hs::StoreU(interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v), df, pg);
-                        hs::StoreU(interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v), df, pb);
-                        if (opaque) { pa[0] = pa[1] = pa[2] = pa[3] = 1.0f; }
-                        else hs::StoreU(interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v), df, pa);
-                        if (perspective_correct_normals) {
-                            hs::StoreU(hs::Mul(interp3v(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v), persp), df, pnx);
-                            hs::StoreU(hs::Mul(interp3v(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v), persp), df, pny);
-                            hs::StoreU(hs::Mul(interp3v(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v), persp), df, pnz);
-                        } else {
-                            hs::StoreU(interp3v(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v), df, pnx);
-                            hs::StoreU(interp3v(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v), df, pny);
-                            hs::StoreU(interp3v(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v), df, pnz);
-                        }
-                        hs::StoreU(hs::Mul(interp3v(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v), persp), df, pex);
-                        hs::StoreU(hs::Mul(interp3v(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v), persp), df, pey);
-                        hs::StoreU(hs::Mul(interp3v(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v), persp), df, pez);
-                        hs::StoreU(hs::Mul(interp3v(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v), persp), df, pss);
-                        hs::StoreU(hs::Mul(interp3v(st0_w, b0v, st1_w, b1v, st2_w, b2v), persp), df, pst);
-                        hs::StoreU(hs::Mul(interp3v(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v), persp), df, psr);
-                        hs::StoreU(hs::Mul(interp3v(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v), persp), df, psq);
-
-                        for (int k = 0; k < 4; k++) {
-                            shade_lit(row_pixels, row_depth, x + k, y, zz[k], iw[k], pu[k], pv[k],
-                                      pr[k], pg[k], pb[k], pa[k], pnx[k], pny[k], pnz[k],
-                                      pex[k], pey[k], pez[k], pss[k], pst[k], psr[k], psq[k]);
-                        }
-                        x += 3;
-                        w0 += A0 * 4.0f; w1 += A1 * 4.0f; w2 += A2 * 4.0f;
-                        continue;
-                    }
-                }
+                x += 3;
+                w0 += A0 * 4.0f; w1 += A1 * 4.0f; w2 += A2 * 4.0f;
+                continue;
             }
 
             // Inside test (both windings).

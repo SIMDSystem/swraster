@@ -89,23 +89,6 @@ impl F32x4 {
             Self(vmaxq_f32(self.0, rhs.0))
         }
     }
-    #[inline(always)]
-    unsafe fn any_mixed_sign(w0: Self, w1: Self, w2: Self) -> bool {
-        unsafe {
-            let zero = vdupq_n_f32(0.0);
-            let mn = w0.min(w1.min(w2)).0;
-            let mx = w0.max(w1.max(w2)).0;
-            let neg = vcltq_f32(mn, zero);
-            let pos = vcgtq_f32(mx, zero);
-            vmaxvq_u32(vandq_u32(neg, pos)) != 0
-        }
-    }
-    #[inline(always)]
-    unsafe fn any_depth_reject(z: Self, depth: Self) -> bool {
-        unsafe {
-            vmaxvq_u32(vcgeq_f32(z.0, depth.0)) != 0
-        }
-    }
     /// self*a + b, fused — same argument order as std's f32::mul_add, so the
     /// vector and scalar forms read identically (the old self+a*b `fma` order
     /// inverted std and caused two real shading bugs).
@@ -256,21 +239,6 @@ impl F32x4 {
     unsafe fn max(self, rhs: Self) -> Self {
         unsafe {
             Self(f32x4_pmax(self.0, rhs.0))
-        }
-    }
-    #[inline(always)]
-    unsafe fn any_mixed_sign(w0: Self, w1: Self, w2: Self) -> bool {
-        unsafe {
-            let zero = f32x4_splat(0.0);
-            let mn = w0.min(w1.min(w2)).0;
-            let mx = w0.max(w1.max(w2)).0;
-            i32x4_bitmask(v128_and(f32x4_lt(mn, zero), f32x4_gt(mx, zero))) != 0
-        }
-    }
-    #[inline(always)]
-    unsafe fn any_depth_reject(z: Self, depth: Self) -> bool {
-        unsafe {
-            i32x4_bitmask(f32x4_ge(z.0, depth.0)) != 0
         }
     }
     /// self*a + b — std f32::mul_add argument order (see the NEON impl note).
@@ -536,12 +504,6 @@ pub enum TriangleShader {
 /// Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf
 /// comparison against the 4-wide quad path.
 pub static QUAD_PATH_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// Runtime toggle (V key, spike) to vectorize the quad-path shade (Phong across
-/// 4 lanes) instead of scalarizing per lane. Texture/shadow stay scalar gathers.
-/// Default off so behavior matches the shipped scalar-per-lane shade; on is for
-/// measuring the shade-vectorization ceiling.
-pub static VEC_SHADE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Default)]
 pub struct RasterTriangleSetup {
@@ -1444,7 +1406,6 @@ pub unsafe fn draw_triangle_barycentric_strip(
         };
 
         let quad_enabled = QUAD_PATH_ENABLED.load(Ordering::Relaxed);
-        let vec_shade_enabled = VEC_SHADE_ENABLED.load(Ordering::Relaxed);
 
         let mut y = y_min;
         while y <= y_max {
@@ -1456,8 +1417,8 @@ pub unsafe fn draw_triangle_barycentric_strip(
 
             let mut x = x_min;
             while x <= x_max {
-                // 4-wide maskless quad fast path: taken only when all four lanes
-                // are covered and pass depth (no write mask); else fall through scalar.
+                // 4-wide quad fast path with a per-lane write mask; row tails
+                // (<4 px) and non-Lit shaders fall through to the scalar path.
                 if quad_enabled && shader == TriangleShader::Lit && x + 3 <= x_max {
                     #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
                     {
@@ -1466,8 +1427,8 @@ pub unsafe fn draw_triangle_barycentric_strip(
                         let w1v = F32x4::splat(a1).mul_add(lanes, F32x4::splat(w1));
                         let w2v = F32x4::splat(a2).mul_add(lanes, F32x4::splat(w2));
 
-                        if vec_shade_enabled {
-                            // Masked quad path (V): vectorized 4-lane Phong shade with a
+                        {
+                            // Masked quad path: vectorized 4-lane Phong shade with a
                             // per-lane (coverage AND depth-pass) write mask. Interior quads
                             // get an all-true mask; silhouette and depth-partial quads shade
                             // only their live lanes. Always consumes the 4 pixels.
@@ -1726,113 +1687,6 @@ pub unsafe fn draw_triangle_barycentric_strip(
                             continue;
                         }
 
-                        if !F32x4::any_mixed_sign(w0v, w1v, w2v) {
-                            let qaw0 = w0v.abs();
-                            let qaw1 = w1v.abs();
-                            let qaw2 = w2v.abs();
-                            let qwsum = qaw0 + qaw1 + qaw2;
-                            // One reciprocal of the edge-sum, reused for z and the barycentrics.
-                            let inv_qwsum = F32x4::splat(1.0) / qwsum;
-                            let zv = interp3v(v0.z, qaw0, v1.z, qaw1, v2.z, qaw2) * inv_qwsum;
-                            let xu = x as usize;
-                            let dbuf = F32x4::load(row_depth.add(xu));
-
-                            if !F32x4::any_depth_reject(zv, dbuf) {
-                                let b0v = qaw0 * inv_qwsum;
-                                let b1v = qaw1 * inv_qwsum;
-                                let b2v = qaw2 * inv_qwsum;
-                                let inv_w_vec = interp3v(v0.inv_w, b0v, v1.inv_w, b1v, v2.inv_w, b2v);
-                                let persp = F32x4::splat(1.0) / inv_w_vec;
-
-                                let uv = interp3v(uw0, b0v, uw1, b1v, uw2, b2v) * persp;
-                                let vv = interp3v(v0_w, b0v, v1_w, b1v, v2_w, b2v) * persp;
-                                let rv = interp3v(v0.r, b0v, v1.r, b1v, v2.r, b2v);
-                                let gv = interp3v(v0.g, b0v, v1.g, b1v, v2.g, b2v);
-                                let bv = interp3v(v0.b, b0v, v1.b, b1v, v2.b, b2v);
-                                let av = if opaque {
-                                    F32x4::splat(1.0)
-                                } else {
-                                    interp3v(v0.a, b0v, v1.a, b1v, v2.a, b2v)
-                                };
-
-                                let (nxv, nyv, nzv) = if perspective_correct_normals {
-                                    (
-                                        interp3v(nx0_w, b0v, nx1_w, b1v, nx2_w, b2v) * persp,
-                                        interp3v(ny0_w, b0v, ny1_w, b1v, ny2_w, b2v) * persp,
-                                        interp3v(nz0_w, b0v, nz1_w, b1v, nz2_w, b2v) * persp,
-                                    )
-                                } else {
-                                    (
-                                        interp3v(v0.nx, b0v, v1.nx, b1v, v2.nx, b2v),
-                                        interp3v(v0.ny, b0v, v1.ny, b1v, v2.ny, b2v),
-                                        interp3v(v0.nz, b0v, v1.nz, b1v, v2.nz, b2v),
-                                    )
-                                };
-
-                                let exv = interp3v(ex0_w, b0v, ex1_w, b1v, ex2_w, b2v) * persp;
-                                let eyv = interp3v(ey0_w, b0v, ey1_w, b1v, ey2_w, b2v) * persp;
-                                let ezv = interp3v(ez0_w, b0v, ez1_w, b1v, ez2_w, b2v) * persp;
-                                let ssv = interp3v(ss0_w, b0v, ss1_w, b1v, ss2_w, b2v) * persp;
-                                let stv = interp3v(st0_w, b0v, st1_w, b1v, st2_w, b2v) * persp;
-                                let srv = interp3v(sr0_w, b0v, sr1_w, b1v, sr2_w, b2v) * persp;
-                                let sqv = interp3v(sq0_w, b0v, sq1_w, b1v, sq2_w, b2v) * persp;
-
-                                    // --- Default: interpolate to scalars, shade per lane. ---
-                                    let z = zv.to_array();
-                                    let inv_w = inv_w_vec.to_array();
-                                    let u = uv.to_array();
-                                    let v = vv.to_array();
-                                    let rr = rv.to_array();
-                                    let gg = gv.to_array();
-                                    let bb = bv.to_array();
-                                    let aa = av.to_array();
-                                    let nx = nxv.to_array();
-                                    let ny = nyv.to_array();
-                                    let nz = nzv.to_array();
-                                    let ex = exv.to_array();
-                                    let ey = eyv.to_array();
-                                    let ez = ezv.to_array();
-                                    let ss = ssv.to_array();
-                                    let st = stv.to_array();
-                                    let sr = srv.to_array();
-                                    let sq = sqv.to_array();
-
-                                    for k in 0..4 {
-                                        shade_lit_fragment(
-                                            &ctx,
-                                            row_pixels,
-                                            row_depth,
-                                            x + k as i32,
-                                            y,
-                                            z[k],
-                                            inv_w[k],
-                                            LitFrag {
-                                                u: u[k],
-                                                v: v[k],
-                                                r: rr[k],
-                                                g: gg[k],
-                                                b: bb[k],
-                                                a: aa[k],
-                                                nx: nx[k],
-                                                ny: ny[k],
-                                                nz: nz[k],
-                                                ex: ex[k],
-                                                ey: ey[k],
-                                                ez: ez[k],
-                                                ss: ss[k],
-                                                st: st[k],
-                                                sr: sr[k],
-                                                sq: sq[k],
-                                            },
-                                        );
-                                    }
-                                x += 4;
-                                w0 += a0 * 4.0;
-                                w1 += a1 * 4.0;
-                                w2 += a2 * 4.0;
-                                continue;
-                            }
-                        }
                     }
                 }
 

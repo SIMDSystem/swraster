@@ -44,12 +44,6 @@ inline fn max4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
 // Q-key toggle to force the scalar path for A/B perf comparison vs the quad path.
 pub var g_quad_path_enabled = std.atomic.Value(bool).init(true);
 
-// V-key A/B toggle (spike): vectorize the quad-path shade (Phong across 4 lanes)
-// instead of scalarizing per lane. Texture/shadow stay scalar gathers. Default
-// off so behavior matches the shipped scalar-per-lane shade; on is for measuring
-// the shade-vectorization ceiling.
-pub var g_vec_shade_enabled = std.atomic.Value(bool).init(false);
-
 pub const RasterTriangleSetup = struct {
     valid: bool = false,
     x_min: i32 = 0,
@@ -784,7 +778,6 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     const vzero: @Vector(4, f32) = @splat(0.0);
     const vone: @Vector(4, f32) = @splat(1.0);
     const quad_enabled = g_quad_path_enabled.load(.monotonic);
-    const vec_shade_enabled = g_vec_shade_enabled.load(.monotonic);
 
     var y = y_min;
     while (y <= y_max) : (y += 1) {
@@ -796,16 +789,16 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
 
         var x = x_min;
         while (x <= x_max) {
-            // 4-wide maskless quad path: only when all 4 lanes are covered and
-            // pass depth (no write mask needed). Anything else falls to scalar.
+            // 4-wide quad fast path with a per-lane write mask; row tails
+            // (<4 px) and non-Lit shaders fall through to the scalar path.
             if (quad_enabled and shader == .Lit and x + 3 <= x_max) {
                 const w0v = @as(@Vector(4, f32), @splat(w0)) + @as(@Vector(4, f32), @splat(A0)) * lane_idx;
                 const w1v = @as(@Vector(4, f32), @splat(w1)) + @as(@Vector(4, f32), @splat(A1)) * lane_idx;
                 const w2v = @as(@Vector(4, f32), @splat(w2)) + @as(@Vector(4, f32), @splat(A2)) * lane_idx;
                 const mn = min4(w0v, min4(w1v, w2v));
                 const mx = max4(w0v, max4(w1v, w2v));
-                if (vec_shade_enabled) {
-                    // Masked quad path (V): vectorized 4-lane Phong shade with a
+                {
+                    // Masked quad path: vectorized 4-lane Phong shade with a
                     // per-lane (coverage AND depth-pass) write mask. Interior quads
                     // get an all-true mask; silhouette and depth-partial quads shade
                     // only their live lanes. Texture and shadow stay scalar gathers
@@ -1011,80 +1004,6 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
                     w1 += A1 * 4.0;
                     w2 += A2 * 4.0;
                     continue;
-                }
-                const mixed = @select(f32, mn < vzero, vone, vzero) * @select(f32, mx > vzero, vone, vzero);
-                if (@reduce(.Add, mixed) == 0.0) {
-                    const qaw0 = @abs(w0v);
-                    const qaw1 = @abs(w1v);
-                    const qaw2 = @abs(w2v);
-                    const qwsum = qaw0 + qaw1 + qaw2;
-                    // One reciprocal of the edge-sum, reused for z and the barycentrics.
-                    const inv_qwsum = vone / qwsum;
-                    const zv = (@as(@Vector(4, f32), @splat(v0.z)) * qaw0 + @as(@Vector(4, f32), @splat(v1.z)) * qaw1 + @as(@Vector(4, f32), @splat(v2.z)) * qaw2) * inv_qwsum;
-                    const xu: usize = @intCast(x);
-                    const dbuf: @Vector(4, f32) = .{ row_depth[xu], row_depth[xu + 1], row_depth[xu + 2], row_depth[xu + 3] };
-                    if (@reduce(.Add, @select(f32, zv >= dbuf, vone, vzero)) == 0.0) {
-                        const b0v = qaw0 * inv_qwsum;
-                        const b1v = qaw1 * inv_qwsum;
-                        const b2v = qaw2 * inv_qwsum;
-                        const inv_wv = @as(@Vector(4, f32), @splat(v0.inv_w)) * b0v + @as(@Vector(4, f32), @splat(v1.inv_w)) * b1v + @as(@Vector(4, f32), @splat(v2.inv_w)) * b2v;
-                        const persp = vone / inv_wv;
-
-                        const uv = (@as(@Vector(4, f32), @splat(uw0)) * b0v + @as(@Vector(4, f32), @splat(uw1)) * b1v + @as(@Vector(4, f32), @splat(uw2)) * b2v) * persp;
-                        const vv = (@as(@Vector(4, f32), @splat(v0_w)) * b0v + @as(@Vector(4, f32), @splat(v1_w)) * b1v + @as(@Vector(4, f32), @splat(v2_w)) * b2v) * persp;
-                        const rv = @as(@Vector(4, f32), @splat(v0.r)) * b0v + @as(@Vector(4, f32), @splat(v1.r)) * b1v + @as(@Vector(4, f32), @splat(v2.r)) * b2v;
-                        const gv = @as(@Vector(4, f32), @splat(v0.g)) * b0v + @as(@Vector(4, f32), @splat(v1.g)) * b1v + @as(@Vector(4, f32), @splat(v2.g)) * b2v;
-                        const bvv = @as(@Vector(4, f32), @splat(v0.b)) * b0v + @as(@Vector(4, f32), @splat(v1.b)) * b1v + @as(@Vector(4, f32), @splat(v2.b)) * b2v;
-                        const avv = if (is_opaque) @as(@Vector(4, f32), @splat(1.0)) else @as(@Vector(4, f32), @splat(v0.a)) * b0v + @as(@Vector(4, f32), @splat(v1.a)) * b1v + @as(@Vector(4, f32), @splat(v2.a)) * b2v;
-
-                        var nxv: @Vector(4, f32) = undefined;
-                        var nyv: @Vector(4, f32) = undefined;
-                        var nzv: @Vector(4, f32) = undefined;
-                        if (perspective_correct_normals) {
-                            nxv = (@as(@Vector(4, f32), @splat(nx0_w)) * b0v + @as(@Vector(4, f32), @splat(nx1_w)) * b1v + @as(@Vector(4, f32), @splat(nx2_w)) * b2v) * persp;
-                            nyv = (@as(@Vector(4, f32), @splat(ny0_w)) * b0v + @as(@Vector(4, f32), @splat(ny1_w)) * b1v + @as(@Vector(4, f32), @splat(ny2_w)) * b2v) * persp;
-                            nzv = (@as(@Vector(4, f32), @splat(nz0_w)) * b0v + @as(@Vector(4, f32), @splat(nz1_w)) * b1v + @as(@Vector(4, f32), @splat(nz2_w)) * b2v) * persp;
-                        } else {
-                            nxv = @as(@Vector(4, f32), @splat(v0.nx)) * b0v + @as(@Vector(4, f32), @splat(v1.nx)) * b1v + @as(@Vector(4, f32), @splat(v2.nx)) * b2v;
-                            nyv = @as(@Vector(4, f32), @splat(v0.ny)) * b0v + @as(@Vector(4, f32), @splat(v1.ny)) * b1v + @as(@Vector(4, f32), @splat(v2.ny)) * b2v;
-                            nzv = @as(@Vector(4, f32), @splat(v0.nz)) * b0v + @as(@Vector(4, f32), @splat(v1.nz)) * b1v + @as(@Vector(4, f32), @splat(v2.nz)) * b2v;
-                        }
-                        const exv = (@as(@Vector(4, f32), @splat(ex0_w)) * b0v + @as(@Vector(4, f32), @splat(ex1_w)) * b1v + @as(@Vector(4, f32), @splat(ex2_w)) * b2v) * persp;
-                        const eyv = (@as(@Vector(4, f32), @splat(ey0_w)) * b0v + @as(@Vector(4, f32), @splat(ey1_w)) * b1v + @as(@Vector(4, f32), @splat(ey2_w)) * b2v) * persp;
-                        const ezv = (@as(@Vector(4, f32), @splat(ez0_w)) * b0v + @as(@Vector(4, f32), @splat(ez1_w)) * b1v + @as(@Vector(4, f32), @splat(ez2_w)) * b2v) * persp;
-                        const ssv = (@as(@Vector(4, f32), @splat(ss0_w)) * b0v + @as(@Vector(4, f32), @splat(ss1_w)) * b1v + @as(@Vector(4, f32), @splat(ss2_w)) * b2v) * persp;
-                        const stv = (@as(@Vector(4, f32), @splat(st0_w)) * b0v + @as(@Vector(4, f32), @splat(st1_w)) * b1v + @as(@Vector(4, f32), @splat(st2_w)) * b2v) * persp;
-                        const srv = (@as(@Vector(4, f32), @splat(sr0_w)) * b0v + @as(@Vector(4, f32), @splat(sr1_w)) * b1v + @as(@Vector(4, f32), @splat(sr2_w)) * b2v) * persp;
-                        const sqv = (@as(@Vector(4, f32), @splat(sq0_w)) * b0v + @as(@Vector(4, f32), @splat(sq1_w)) * b1v + @as(@Vector(4, f32), @splat(sq2_w)) * b2v) * persp;
-
-                        // Interpolate to scalars, shade per lane.
-                        inline for (0..4) |k| {
-                            shadeLitFragment(&ctx, row_pixels, row_depth, x + @as(i32, @intCast(k)), y, zv[k], inv_wv[k], .{
-                                .u = uv[k],
-                                .v = vv[k],
-                                .r = rv[k],
-                                .g = gv[k],
-                                .b = bvv[k],
-                                .a = avv[k],
-                                .nx = nxv[k],
-                                .ny = nyv[k],
-                                .nz = nzv[k],
-                                .ex = exv[k],
-                                .ey = eyv[k],
-                                .ez = ezv[k],
-                                .ss = ssv[k],
-                                .st = stv[k],
-                                .sr = srv[k],
-                                .sq = sqv[k],
-                            });
-                        }
-
-                        x += 4;
-                        w0 += A0 * 4.0;
-                        w1 += A1 * 4.0;
-                        w2 += A2 * 4.0;
-                        continue;
-                    }
                 }
             }
 

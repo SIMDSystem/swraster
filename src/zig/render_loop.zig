@@ -337,10 +337,6 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
                         const was = draw.g_quad_path_enabled.load(.monotonic);
                         draw.g_quad_path_enabled.store(!was, .monotonic);
                     }
-                    if (event.key == 'v' or event.key == 'V') {
-                        const was = draw.g_vec_shade_enabled.load(.monotonic);
-                        draw.g_vec_shade_enabled.store(!was, .monotonic);
-                    }
                     if (event.key == 'b' or event.key == 'B') {
                         const was = threading.raster_hard_barrier.load(.monotonic);
                         threading.raster_hard_barrier.store(!was, .monotonic);
