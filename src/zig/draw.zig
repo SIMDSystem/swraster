@@ -746,8 +746,12 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
             }
         }
         if (lod_footprint > 1.0) {
-            mip_level = @intFromFloat(std.math.log2(lod_footprint) + 0.5);
-            if (mip_level >= @as(i32, @intCast(texture.?.levels.len))) mip_level = @as(i32, @intCast(texture.?.levels.len)) - 1;
+            // Clamp in float, then convert. A grazing triangle whose tile centre
+            // lands near 1/w = 0 overflows the footprint to +inf, and
+            // @intFromFloat(inf) is illegal behavior (INT_MIN on x86, saturated on
+            // ARM): an int-side upper clamp alone indexes levels[INT_MIN] on x86.
+            const max_level: f32 = @floatFromInt(texture.?.levels.len - 1);
+            mip_level = @intFromFloat(@min(std.math.log2(lod_footprint) + 0.5, max_level));
         }
         tex_level = &texture.?.levels[@intCast(mip_level)];
     }

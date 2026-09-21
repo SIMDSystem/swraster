@@ -407,8 +407,12 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
             }
         }
         if (lod_footprint > 1.0f) {
-            mip_level = (int)(log2f(lod_footprint) + 0.5f);
-            if (mip_level >= (int)texture->levels.size()) mip_level = (int)texture->levels.size() - 1;
+            // Clamp in float, then convert. A grazing triangle whose tile centre
+            // lands near 1/w = 0 overflows the footprint to +inf, and (int)inf is
+            // INT_MIN on x86 (cvttss2si's integer indefinite) but saturates on
+            // ARM: an int-side upper clamp alone reads levels[INT_MIN] on x86.
+            float max_level = (float)((int)texture->levels.size() - 1);
+            mip_level = (int)fminf(log2f(lod_footprint) + 0.5f, max_level);
         }
         const PackedTextureLevel& level = texture->levels[mip_level];
         tex_level = &level;

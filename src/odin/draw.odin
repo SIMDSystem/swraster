@@ -575,8 +575,12 @@ draw_triangle_barycentric_strip :: proc(
 			}
 		}
 		if lod_footprint > 1.0 {
-			mip_level = i32(math.log2(lod_footprint) + 0.5)
-			if mip_level >= i32(len(texture.levels)) do mip_level = i32(len(texture.levels)) - 1
+			// Clamp in float, then convert. A grazing triangle whose tile centre
+			// lands near 1/w = 0 overflows the footprint to +inf, and i32(inf) is
+			// out of range (INT_MIN on x86, saturated on ARM): an int-side upper
+			// clamp alone indexes levels[INT_MIN] on x86.
+			max_level := f32(len(texture.levels) - 1)
+			mip_level = i32(min(math.log2(lod_footprint) + 0.5, max_level))
 		}
 		tex_level = &texture.levels[mip_level]
 	}

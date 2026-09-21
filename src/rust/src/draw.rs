@@ -1552,10 +1552,11 @@ pub unsafe fn draw_triangle_barycentric_strip(
                 }
             }
             if lod_footprint > 1.0 {
-                mip_level = (lod_footprint.log2() + 0.5) as i32;
-                if mip_level >= t.levels.len() as i32 {
-                    mip_level = t.levels.len() as i32 - 1;
-                }
+                // Clamp in float, then convert, as the other ports must: a grazing
+                // triangle overflows the footprint to +inf. (`as i32` saturates, so
+                // Rust was safe either way; C++/Zig/Odin read levels[INT_MIN] on x86.)
+                let max_level = (t.levels.len() - 1) as f32;
+                mip_level = (lod_footprint.log2() + 0.5).min(max_level) as i32;
             }
             tex_level = Some(&t.levels[mip_level as usize]);
         }
