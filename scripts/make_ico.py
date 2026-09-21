@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-# Build a multi-resolution Windows .ico from a source PNG using sips (no PIL).
+# Build a multi-resolution Windows .ico from a source PNG. Resizes with Pillow
+# when installed (any host), else macOS sips (no PIL needed on the Mac host).
 # Entries are PNG-compressed (valid on Vista+); sizes 16..256.
+import io
 import os
 import struct
 import subprocess
@@ -10,12 +12,17 @@ import tempfile
 SIZES = [16, 24, 32, 48, 64, 128, 256]
 
 
-def main():
-    if len(sys.argv) != 3:
-        sys.exit("usage: make_ico.py <src.png> <out.ico>")
-    src, out = sys.argv[1], sys.argv[2]
+def resize_pillow(src):
+    from PIL import Image
+    with Image.open(src) as im:
+        im = im.convert("RGBA")
+        for s in SIZES:
+            buf = io.BytesIO()
+            im.resize((s, s), Image.LANCZOS).save(buf, format="PNG")
+            yield s, buf.getvalue()
 
-    images = []
+
+def resize_sips(src):
     with tempfile.TemporaryDirectory() as td:
         for s in SIZES:
             p = os.path.join(td, f"{s}.png")
@@ -24,7 +31,19 @@ def main():
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             with open(p, "rb") as f:
-                images.append((s, f.read()))
+                yield s, f.read()
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: make_ico.py <src.png> <out.ico>")
+    src, out = sys.argv[1], sys.argv[2]
+
+    try:
+        import PIL  # noqa: F401
+        images = list(resize_pillow(src))
+    except ImportError:
+        images = list(resize_sips(src))
 
     header = struct.pack("<HHH", 0, 1, len(images))  # reserved, type=icon, count
     offset = 6 + 16 * len(images)

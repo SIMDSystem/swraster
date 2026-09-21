@@ -5,6 +5,8 @@
 use std::arch::aarch64::*;
 #[cfg(target_arch = "wasm32")]
 use std::arch::wasm32::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct PackedTextureLevel {
@@ -197,6 +199,20 @@ unsafe fn blend_rgb_bilinear_wasm(c00: u32, c10: u32, c01: u32, c11: u32, s00: f
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn blend_rgb_bilinear_x86(c00: u32, c10: u32, c01: u32, c11: u32, s00: f32, s10: f32, s01: f32, s11: f32) -> [f32; 4] {
+    unsafe {
+        let mut acc = _mm_mul_ps(_mm_loadu_ps(unpack_rgb_f32(c00).as_ptr()), _mm_set1_ps(s00));
+        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c10).as_ptr()), _mm_set1_ps(s10), acc);
+        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c01).as_ptr()), _mm_set1_ps(s01), acc);
+        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c11).as_ptr()), _mm_set1_ps(s11), acc);
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), acc);
+        out
+    }
+}
+
 /// One bilinear tap as an *unrounded* RGB vector (lanes 0-2). Shared by the point
 /// and anisotropic samplers so the aniso path can accumulate taps in a float
 /// vector instead of round-tripping each tap through an integer pack.
@@ -243,8 +259,14 @@ fn sample_texture_bilinear_rgb(level: &PackedTextureLevel, u: f32, v: f32) -> [f
             return blend_rgb_bilinear_wasm(c00, c10, c01, c11, s00, s10, s01, s11);
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe {
+            return blend_rgb_bilinear_x86(c00, c10, c01, c11, s00, s10, s01, s11);
+        }
+    }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64")))]
     {
         let a = unpack_rgb_f32(c00);
         let b = unpack_rgb_f32(c10);

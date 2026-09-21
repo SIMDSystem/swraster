@@ -8,11 +8,20 @@ import "core:math"
 import "core:strings"
 import "core:sync"
 
-foreign import libSystem "system:System"
-
-foreign libSystem {
-	@(private="file")
-	_NSGetExecutablePath :: proc "c" (buf: [^]u8, bufsize: ^c.uint) -> c.int ---
+// The running executable's path, to find the .app bundle Resources / assets/.
+when ODIN_OS == .Darwin {
+	foreign import libSystem "system:System"
+	foreign libSystem {
+		@(private="file")
+		_NSGetExecutablePath :: proc "c" (buf: [^]u8, bufsize: ^c.uint) -> c.int ---
+	}
+} else when ODIN_OS == .Windows {
+	// ANSI, matching the libc fopen the loader opens paths with.
+	foreign import kernel32 "system:kernel32.lib"
+	foreign kernel32 {
+		@(private="file")
+		GetModuleFileNameA :: proc "system" (module: rawptr, buf: [^]u8, cap: u32) -> u32 ---
+	}
 }
 
 Worker_Ctx :: struct {
@@ -20,8 +29,23 @@ Worker_Ctx :: struct {
 	ctx: ^Renderer_Context,
 }
 
+// Path of the running executable (CWD-independent asset lookup); "" on web.
+executable_path :: proc(buf: []u8) -> string {
+	when ODIN_OS == .Darwin {
+		size := c.uint(len(buf))
+		if _NSGetExecutablePath(&buf[0], &size) != 0 do return ""
+		return string(cstring(&buf[0]))
+	} else when ODIN_OS == .Windows {
+		n := GetModuleFileNameA(nil, &buf[0], u32(len(buf)))
+		if n == 0 || int(n) >= len(buf) do return ""
+		return string(buf[:n])
+	} else {
+		return ""
+	}
+}
+
 exe_dir_from_path :: proc(path: string) -> string {
-	if i := strings.last_index_byte(path, '/'); i >= 0 {
+	if i := strings.last_index_any(path, "/\\"); i >= 0 {
 		return path[:i]
 	}
 	return ""
@@ -33,22 +57,18 @@ try_load_bmp :: proc(path: string) -> ^Surface {
 }
 
 load_texture :: proc(basename: cstring) -> ^Surface {
-	when ODIN_OS == .Darwin {
-		buf: [4096]u8
-		size: c.uint = 4096
-		if _NSGetExecutablePath(&buf[0], &size) == 0 {
-			exe := string(buf[:size])
-			if pos := strings.index(exe, ".app/Contents/MacOS/"); pos >= 0 {
-				p := fmt.tprintf("%s.app/Contents/Resources/%s", exe[:pos], basename)
+	buf: [4096]u8
+	if exe := executable_path(buf[:]); exe != "" {
+		if pos := strings.index(exe, ".app/Contents/MacOS/"); pos >= 0 {
+			p := fmt.tprintf("%s.app/Contents/Resources/%s", exe[:pos], basename)
+			if s := try_load_bmp(p); s != nil do return s
+		}
+		exe_dir := exe_dir_from_path(exe)
+		if exe_dir != "" {
+			asset_rels := [?]string{"/assets/", "/../assets/", "/../../assets/", "/../../../assets/", "/../../../../assets/", "/../../../../../assets/", "/../Resources/"}
+			for rel in asset_rels {
+				p := fmt.tprintf("%s%s%s", exe_dir, rel, basename)
 				if s := try_load_bmp(p); s != nil do return s
-			}
-			exe_dir := exe_dir_from_path(exe)
-			if exe_dir != "" {
-				asset_rels := [?]string{"/assets/", "/../assets/", "/../../assets/", "/../../../assets/", "/../../../../assets/", "/../../../../../assets/", "/../Resources/"}
-				for rel in asset_rels {
-					p := fmt.tprintf("%s%s%s", exe_dir, rel, basename)
-					if s := try_load_bmp(p); s != nil do return s
-				}
 			}
 		}
 	}

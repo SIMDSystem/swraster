@@ -13,20 +13,26 @@
 
 #if defined(__ARM_NEON) && !defined(__EMSCRIPTEN__)
 #include <arm_neon.h>
+#elif defined(__SSE__) && !defined(__EMSCRIPTEN__)
+#include <immintrin.h>
 #endif
 
 using namespace Eigen;
 
-// Reciprocal sqrt for per-pixel normalization. On NEON: hardware estimate plus
-// one Newton-Raphson step (~23-bit, visually exact) and no divide. Elsewhere
-// (incl. wasm, which has no rsqrt op): exact 1/sqrtf. Mirrors the min4/max4
-// platform-split idiom; per-port results agree to within a couple of ULP.
+// Reciprocal sqrt for per-pixel normalization. On NEON and SSE: hardware
+// estimate plus one Newton-Raphson step (~23-bit, visually exact) and no
+// divide. Elsewhere (incl. wasm, which has no rsqrt op): exact 1/sqrtf. Mirrors
+// the min4/max4 platform-split idiom; per-port results agree to within a
+// couple of ULP.
 static inline float fast_rsqrt(float x) {
 #if defined(__ARM_NEON) && !defined(__EMSCRIPTEN__)
     float32x2_t v = vdup_n_f32(x);
     float32x2_t e = vrsqrte_f32(v);
     e = vmul_f32(e, vrsqrts_f32(vmul_f32(v, e), e));
     return vget_lane_f32(e, 0);
+#elif defined(__SSE__) && !defined(__EMSCRIPTEN__)
+    float e = _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+    return e * (1.5f - 0.5f * x * e * e);
 #else
     return 1.0f / sqrtf(x);
 #endif

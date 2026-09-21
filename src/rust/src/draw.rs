@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::arch::aarch64::*;
 #[cfg(target_arch = "wasm32")]
 use std::arch::wasm32::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 
 type ShadowDepth = u16;
 
@@ -332,7 +334,130 @@ impl Mask4 {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+// x86-64-v3 (SSE4.1 + FMA3): the same 4-lane surface as the NEON and wasm
+// impls. The Windows lane builds with -Ctarget-cpu=x86-64-v3, so these
+// intrinsics' features are baseline and need no runtime dispatch.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct F32x4(__m128);
+
+#[cfg(target_arch = "x86_64")]
+impl F32x4 {
+    #[inline(always)]
+    unsafe fn splat(v: f32) -> Self {
+        unsafe { Self(_mm_set1_ps(v)) }
+    }
+    #[inline(always)]
+    unsafe fn lanes() -> Self {
+        unsafe { Self(_mm_setr_ps(0.0, 1.0, 2.0, 3.0)) }
+    }
+    #[inline(always)]
+    unsafe fn from_array(v: [f32; 4]) -> Self {
+        unsafe { Self(_mm_loadu_ps(v.as_ptr())) }
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const f32) -> Self {
+        unsafe { Self(_mm_loadu_ps(p)) }
+    }
+    #[inline(always)]
+    unsafe fn store(self, p: *mut f32) {
+        unsafe { _mm_storeu_ps(p, self.0) }
+    }
+    #[inline(always)]
+    unsafe fn to_array(self) -> [f32; 4] {
+        unsafe {
+            let mut out = [0.0f32; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), self.0);
+            out
+        }
+    }
+    #[inline(always)]
+    unsafe fn abs(self) -> Self {
+        unsafe { Self(_mm_andnot_ps(_mm_set1_ps(-0.0), self.0)) }
+    }
+    #[inline(always)]
+    unsafe fn min(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_min_ps(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    unsafe fn max(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_max_ps(self.0, rhs.0)) }
+    }
+    /// self*a + b, fused (FMA3); std's f32::mul_add argument order.
+    #[inline(always)]
+    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+        unsafe { Self(_mm_fmadd_ps(self.0, a.0, b.0)) }
+    }
+    #[inline(always)]
+    unsafe fn floor(self) -> Self {
+        unsafe { Self(_mm_floor_ps(self.0)) }
+    }
+    #[inline(always)]
+    unsafe fn lt(self, rhs: Self) -> Mask4 {
+        unsafe { Mask4(_mm_cmplt_ps(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    unsafe fn ge(self, rhs: Self) -> Mask4 {
+        unsafe { Mask4(_mm_cmpge_ps(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    unsafe fn gt(self, rhs: Self) -> Mask4 {
+        unsafe { Mask4(_mm_cmpgt_ps(self.0, rhs.0)) }
+    }
+    /// rsqrtps estimate (~12-bit) + one Newton-Raphson step (~23-bit), the same
+    /// estimate-plus-refinement as the NEON impl: e * (1.5 - 0.5*x*e*e).
+    #[inline(always)]
+    unsafe fn rsqrt(self) -> Self {
+        unsafe {
+            let e = _mm_rsqrt_ps(self.0);
+            let half_x_e2 = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5), self.0), _mm_mul_ps(e, e));
+            Self(_mm_mul_ps(e, _mm_sub_ps(_mm_set1_ps(1.5), half_x_e2)))
+        }
+    }
+    #[inline(always)]
+    unsafe fn reduce_add(self) -> f32 {
+        unsafe {
+            let s = _mm_hadd_ps(self.0, self.0);
+            _mm_cvtss_f32(_mm_hadd_ps(s, s))
+        }
+    }
+}
+
+// Lanes are all-ones / all-zeros (compare results), so the sign bit stands in
+// for the lane in any() and blendv, as vmaxvq/bitselect do on NEON/wasm.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Mask4(__m128);
+
+#[cfg(target_arch = "x86_64")]
+impl Mask4 {
+    #[inline(always)]
+    unsafe fn and(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_and_ps(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    unsafe fn not(self) -> Self {
+        unsafe { Self(_mm_xor_ps(self.0, _mm_castsi128_ps(_mm_set1_epi32(-1)))) }
+    }
+    #[inline(always)]
+    unsafe fn any(self) -> bool {
+        unsafe { _mm_movemask_ps(self.0) != 0 }
+    }
+    #[inline(always)]
+    unsafe fn select(self, t: F32x4, f: F32x4) -> F32x4 {
+        unsafe { F32x4(_mm_blendv_ps(f.0, t.0, self.0)) }
+    }
+    #[inline(always)]
+    unsafe fn to_array(self) -> [u32; 4] {
+        unsafe {
+            let mut out = [0u32; 4];
+            _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), _mm_castps_si128(self.0));
+            out
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn interp3_attrs4(b0: f32, b1: f32, b2: f32, a0: [f32; 4], a1: [f32; 4], a2: [f32; 4]) -> [f32; 4] {
     unsafe {
@@ -347,7 +472,7 @@ unsafe fn interp3_attrs4(b0: f32, b1: f32, b2: f32, a0: [f32; 4], a1: [f32; 4], 
 }
 
 /// a0*w0 + a1*w1 + a2*w2 as mul + 2 fused ops (explicit; Rust is strict-IEEE).
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn interp3v(a0: f32, w0: F32x4, a1: f32, w1: F32x4, a2: f32, w2: F32x4) -> F32x4 {
     unsafe {
@@ -375,7 +500,7 @@ pub(crate) fn fma1(a: f32, b: f32, c: f32) -> f32 {
 /// Mirrors the C++ platform-split; per-port results agree to within a couple ULP.
 #[inline(always)]
 pub(crate) fn fast_rsqrt(x: f32) -> f32 {
-    #[cfg(all(target_arch = "aarch64", not(target_arch = "wasm32")))]
+    #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: vrsqrtes_f32/vrsqrtss_f32 require the `neon` target feature,
         // which is baseline (always enabled) on aarch64.
@@ -384,7 +509,16 @@ pub(crate) fn fast_rsqrt(x: f32) -> f32 {
             e * vrsqrtss_f32(x * e, e)
         }
     }
-    #[cfg(not(all(target_arch = "aarch64", not(target_arch = "wasm32"))))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        // rsqrtss estimate + one Newton-Raphson step (~23-bit), as on NEON.
+        // SAFETY: SSE is baseline on x86_64.
+        unsafe {
+            let e = _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+            e * (1.5 - 0.5 * x * e * e)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         1.0 / x.sqrt()
     }
@@ -411,7 +545,13 @@ fn dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
         );
         return f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v) + f32x4_extract_lane::<2>(v);
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let a = F32x4::from_array([ax, ay, az, 0.0]);
+        let b = F32x4::from_array([bx, by, bz, 0.0]);
+        return (a * b).reduce_add();
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64")))]
     {
         ax * bx + ay * by + az * bz
     }
@@ -491,6 +631,42 @@ impl std::ops::Div for F32x4 {
     #[inline(always)]
     fn div(self, rhs: Self) -> Self {
         Self(f32x4_div(self.0, rhs.0))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl std::ops::Add for F32x4 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_add_ps(self.0, rhs.0)) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl std::ops::Sub for F32x4 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_sub_ps(self.0, rhs.0)) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl std::ops::Mul for F32x4 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_mul_ps(self.0, rhs.0)) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl std::ops::Div for F32x4 {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        unsafe { Self(_mm_div_ps(self.0, rhs.0)) }
     }
 }
 
@@ -1420,7 +1596,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
                 // 4-wide quad fast path with a per-lane write mask; row tails
                 // (<4 px) and non-Lit shaders fall through to the scalar path.
                 if quad_enabled && shader == TriangleShader::Lit && x + 3 <= x_max {
-                    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+                    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64"))]
                     {
                         let lanes = F32x4::lanes();
                         let w0v = F32x4::splat(a0).mul_add(lanes, F32x4::splat(w0));
@@ -1754,7 +1930,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
                         break 'scalar;
                     }
 
-                    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+                    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64"))]
                     let frag = {
                         let persp = 1.0 / inv_w;
                         let uvexey = interp3_attrs4(b0b, b1b, b2b, [uw0, v0_w, ex0_w, ey0_w], [uw1, v1_w, ex1_w, ey1_w], [uw2, v2_w, ex2_w, ey2_w]);
@@ -1784,7 +1960,7 @@ pub unsafe fn draw_triangle_barycentric_strip(
                             sq: nxsq[3] * persp,
                         }
                     };
-                    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64")))]
                     let frag = {
                         // One reciprocal instead of a divide per varying.
                         let persp = 1.0 / inv_w;
@@ -2090,7 +2266,7 @@ pub unsafe fn apply_ssao_strip(
 
                 // 4-wide masked tap loop; only the depth gather is scalar.
                 let mut occlusion = 0.0f32;
-                #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+                #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64"))]
                 {
                     let vzero = F32x4::splat(0.0);
                     let vone = F32x4::splat(1.0);
@@ -2157,7 +2333,7 @@ pub unsafe fn apply_ssao_strip(
                         occlusion += hit.select(rc, vzero).reduce_add();
                     }
                 }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64")))]
                 for i in 0..KERNEL_SIZE {
                     let kx = SSAO_KERNEL_X[i];
                     let ky = SSAO_KERNEL_Y[i];

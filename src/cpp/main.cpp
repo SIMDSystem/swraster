@@ -39,6 +39,15 @@
 #include <limits.h>
 #include <pthread.h>
 #endif
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // GetModuleFileNameA
+#endif
 
 using namespace JPH;
 using namespace Eigen;
@@ -51,41 +60,52 @@ static inline void set_physics_qos() {
 static inline void set_physics_qos() {}
 #endif
 
+// Absolute, '/'-separated path of the running executable, so asset lookup is
+// CWD-independent (a double-clicked exe starts in its own bin/). False on web.
+static bool executable_path(char* out, size_t cap) {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+    char raw[PATH_MAX];
+    uint32_t size = sizeof(raw);
+    if (cap < PATH_MAX || _NSGetExecutablePath(raw, &size) != 0) return false;
+    return realpath(raw, out) != nullptr;
+#elif defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    DWORD n = GetModuleFileNameA(nullptr, out, (DWORD)cap);
+    if (n == 0 || n >= cap) return false;
+    for (char* p = out; *p; ++p) if (*p == '\\') *p = '/';
+    return true;
+#else
+    (void)out; (void)cap;
+    return false;
+#endif
+}
+
 // Texture loader: bundled .app Resources first, then assets/ near the binary or CWD.
 static Surface* load_texture(const char* basename) {
-#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
-    {
-        char exe_path[PATH_MAX];
-        uint32_t size = PATH_MAX;
-        if (_NSGetExecutablePath(exe_path, &size) == 0) {
-            char real_path[PATH_MAX];
-            if (realpath(exe_path, real_path)) {
-                char* macos_pos = strstr(real_path, ".app/Contents/MacOS/");
-                if (macos_pos) {
-                    *macos_pos = '\0';
-                    char texture_path[PATH_MAX];
-                    snprintf(texture_path, PATH_MAX, "%s.app/Contents/Resources/%s", real_path, basename);
-                    Surface* s = Platform::LoadBMP(texture_path);
-                    if (s) return s;
-                }
-                // Walk up from the binary (<repo>/build/cpp/bin/raster) for assets/.
-                if (char* slash = strrchr(real_path, '/')) {
-                    *slash = '\0';
-                    static const char* rels[] = {
-                        "/assets/", "/../assets/", "/../../assets/",
-                        "/../../../assets/", "/../../../../assets/",
-                        "/../../../../../assets/", "/../Resources/",
-                    };
-                    for (const char* rel : rels) {
-                        char texture_path[PATH_MAX];
-                        snprintf(texture_path, PATH_MAX, "%s%s%s", real_path, rel, basename);
-                        if (Surface* s = Platform::LoadBMP(texture_path)) return s;
-                    }
-                }
-                }
+    char exe[4096];
+    if (executable_path(exe, sizeof(exe))) {
+        char* macos_pos = strstr(exe, ".app/Contents/MacOS/");
+        if (macos_pos) {
+            *macos_pos = '\0';
+            char texture_path[4096];
+            snprintf(texture_path, sizeof(texture_path), "%s.app/Contents/Resources/%s", exe, basename);
+            Surface* s = Platform::LoadBMP(texture_path);
+            if (s) return s;
+        }
+        // Walk up from the binary (<repo>/build/<platform>/<lang>/bin/raster) for assets/.
+        if (char* slash = strrchr(exe, '/')) {
+            *slash = '\0';
+            static const char* rels[] = {
+                "/assets/", "/../assets/", "/../../assets/",
+                "/../../../assets/", "/../../../../assets/",
+                "/../../../../../assets/", "/../Resources/",
+            };
+            for (const char* rel : rels) {
+                char texture_path[4096];
+                snprintf(texture_path, sizeof(texture_path), "%s%s%s", exe, rel, basename);
+                if (Surface* s = Platform::LoadBMP(texture_path)) return s;
             }
         }
-#endif
+    }
     char path[256];
     snprintf(path, sizeof(path), "../Resources/%s", basename);
     if (Surface* s = Platform::LoadBMP(path)) return s;

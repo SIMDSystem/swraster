@@ -32,6 +32,7 @@ const FaceList = geom.FaceList;
 const ShadowDepth = config.ShadowDepth;
 
 const is_mac = builtin.target.os.tag == .macos;
+const is_win = builtin.target.os.tag == .windows;
 const is_web = builtin.target.os.tag == .emscripten;
 
 // Default panic/log pull in std.Io.Threaded + WasmAllocator, which don't
@@ -64,8 +65,10 @@ pub const std_options: std.Options = .{
     .logFn = if (is_web) webLogFn else std.log.defaultLog,
 };
 
-// macOS: resolve the running executable path to find the .app bundle Resources.
+// The running executable's path, to find the .app bundle Resources / assets/.
 extern fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
+// Windows: ANSI, matching the libc fopen the loader opens paths with.
+extern "kernel32" fn GetModuleFileNameA(?*anyopaque, [*]u8, u32) callconv(.c) u32;
 
 fn tryLoad(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ?*Surface {
     const path = std.fmt.allocPrintSentinel(alloc, fmt, args, 0) catch return null;
@@ -73,27 +76,38 @@ fn tryLoad(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ?*
     return platform.loadBmp(path.ptr);
 }
 
+/// Path of the running executable (CWD-independent asset lookup); null on web.
+fn executablePath(buf: []u8) ?[]const u8 {
+    if (is_mac) {
+        var size: u32 = @intCast(buf.len);
+        if (_NSGetExecutablePath(buf.ptr, &size) != 0) return null;
+        return std.mem.sliceTo(buf, 0);
+    } else if (is_win) {
+        const n = GetModuleFileNameA(null, buf.ptr, @intCast(buf.len));
+        if (n == 0 or n >= buf.len) return null;
+        return buf[0..n];
+    } else {
+        return null;
+    }
+}
+
 fn loadTexture(basename: [:0]const u8) ?*Surface {
     const alloc = std.heap.c_allocator;
-    if (is_mac) {
-        var buf: [4096]u8 = undefined;
-        var size: u32 = buf.len;
-        if (_NSGetExecutablePath(&buf, &size) == 0) {
-            const exe = std.mem.sliceTo(&buf, 0);
-            // Inside a .app bundle: Contents/Resources.
-            if (std.mem.indexOf(u8, exe, ".app/Contents/MacOS/")) |pos| {
-                if (tryLoad(alloc, "{s}.app/Contents/Resources/{s}", .{ exe[0..pos], basename })) |s| return s;
-            }
-            // Else walk up from the exe dir looking for assets/ (CWD-independent).
-            if (std.fs.path.dirname(exe)) |exe_dir| {
-                if (tryLoad(alloc, "{s}/assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../../assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../../../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
-                if (tryLoad(alloc, "{s}/../Resources/{s}", .{ exe_dir, basename })) |s| return s;
-            }
+    var buf: [4096]u8 = undefined;
+    if (executablePath(&buf)) |exe| {
+        // Inside a .app bundle: Contents/Resources.
+        if (std.mem.indexOf(u8, exe, ".app/Contents/MacOS/")) |pos| {
+            if (tryLoad(alloc, "{s}.app/Contents/Resources/{s}", .{ exe[0..pos], basename })) |s| return s;
+        }
+        // Else walk up from the exe dir looking for assets/ (CWD-independent).
+        if (std.fs.path.dirname(exe)) |exe_dir| {
+            if (tryLoad(alloc, "{s}/assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../../assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../../../../../assets/{s}", .{ exe_dir, basename })) |s| return s;
+            if (tryLoad(alloc, "{s}/../Resources/{s}", .{ exe_dir, basename })) |s| return s;
         }
     }
     {

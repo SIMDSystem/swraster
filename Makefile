@@ -1,7 +1,39 @@
 CXX = clang++
 EMCXX ?= em++
 EMCC ?= emcc
+EMAR ?= emar
 EMCMAKE ?= emcmake
+
+# --- Build host --------------------------------------------------------------
+# macOS (Apple Silicon, Homebrew) is the primary host and builds every lane. A
+# Windows host (GNU make + Git Bash sh) builds the windows-* and web-* lanes
+# from the same recipes: same zig/emsdk-driven toolchain, vendored under tools/
+# by scripts/setup-windows.sh (tools/ is gitignored, like the macOS zig SDK).
+UNAME_S := $(shell uname -s)
+ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S)))
+HOST := windows
+else
+HOST := macos
+endif
+
+ifeq ($(HOST),windows)
+TOOLS_DIR      := tools
+ZIG            ?= $(TOOLS_DIR)/zig-toolchain/zig-x86_64-windows-0.16.0/zig.exe
+ODIN           ?= $(TOOLS_DIR)/odin/odin.exe
+EIGEN_INC      ?= $(TOOLS_DIR)/eigen
+PYTHON         ?= python
+EMSCRIPTEN_ROOT := $(abspath $(TOOLS_DIR)/emsdk/upstream/emscripten)
+WEB_CMAKE_GEN  ?= -G Ninja
+WIN_RUST_LINKER ?= scripts/zig-cc-win.bat
+export PATH := $(abspath $(TOOLS_DIR)/cmake/bin);$(abspath $(TOOLS_DIR)/ninja);$(EMSCRIPTEN_ROOT);$(USERPROFILE)/.cargo/bin;$(PATH)
+.DEFAULT_GOAL := windows-all
+else
+EIGEN_INC      ?= /opt/homebrew/include/eigen3
+PYTHON         ?= python3
+EMSCRIPTEN_ROOT := $(shell dirname "$$(command -v $(EMCXX) 2>/dev/null)" 2>/dev/null)
+WEB_CMAKE_GEN  ?=
+WIN_RUST_LINKER ?= scripts/zig-cc-win.sh
+endif
 
 # Layout: src/<lang> code; src/web page sources; build/deps shared Jolt+joltc;
 # build/<lang> intermediates+bin+app; build/web/<lang> docroot.
@@ -38,7 +70,7 @@ JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=native"
 # JPH_* defines must match how libJolt.a was built; adding JPH_ENABLE_ASSERTS
 # here without asserts in Jolt leaves JPH::AssertFailed unresolved at link.
-CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -march=native -mtune=native -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I/opt/homebrew/include/eigen3 -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
+CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -march=native -mtune=native -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 # Codegen flags repeated at the ThinLTO link, where cross-TU opt runs.
 LDFLAGS = -flto=thin -O3 -march=native -fomit-frame-pointer
 TARGET = $(CPP_BUILD_DIR)/bin/raster
@@ -60,7 +92,6 @@ ZIG_WEB_TARGET = $(ZIG_WEB_DIR)/raster.html
 ODIN_WEB_TARGET = $(ODIN_WEB_DIR)/raster.html
 RUST_WEB_TARGET = $(RUST_WEB_DIR)/raster.html
 # emsdk sysroot libc headers (the Zig wasm compile needs these).
-EMSCRIPTEN_ROOT := $(shell dirname "$$(command -v $(EMCXX) 2>/dev/null)" 2>/dev/null)
 EM_SYSROOT_INC = $(EMSCRIPTEN_ROOT)/cache/sysroot/include
 ASSET_NAMES = baboon.bmp lenna.bmp tiles.bmp
 ASSET_FILES = $(addprefix $(ASSET_DIR)/,$(ASSET_NAMES))
@@ -75,7 +106,7 @@ WEB_WASM_FEATURES = -msimd128 -msse4.2 -mnontrapping-fptoint -msign-ext -mbulk-m
 # Binaryen's wasm-opt runs; without it emcc links at -O0.
 WEB_CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -fomit-frame-pointer -fstrict-aliasing \
   $(WEB_WASM_FEATURES) \
-  -I$(SRC_DIR) -I/opt/homebrew/include/eigen3 -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
+  -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
   -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM -DJPH_CROSS_PLATFORM_DETERMINISTIC -DJPH_ENABLE_ASSERTS \
   -DDEFAULT_TL_THREADS=$(WEB_TL_THREADS) -DDEFAULT_RASTER_THREADS=$(WEB_RASTER_THREADS) -DDEFAULT_JOLT_WORKER_THREADS=$(WEB_JOLT_WORKER_THREADS) \
   -pthread
@@ -160,8 +191,10 @@ ODIN_OBJ_DIR = $(ODIN_BUILD_DIR)/obj
 ODIN_OBJ_WEB_DIR = $(WEB_BUILD_DIR)/odin/obj
 ODIN_NATIVE_OBJ = $(ODIN_OBJ_DIR)/swraster_native.o
 ODIN_NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework IOSurface -framework Foundation -lobjc -lc++ -pthread
-# -build-mode:llvm-ir writes <basename>.ll into the CWD (ignores -out dir), so
-# the IR rules mv it into place.
+# -build-mode:llvm-ir takes a directory for -out (Odin dev-2026-09; earlier
+# releases ignored -out and wrote <basename>.ll into the CWD) and names the file
+# itself (currently a bare `.ll`), so the IR rules emit into a scratch ir/ dir
+# and mv whatever .ll appears into place.
 ODIN_WEB_BC = $(ODIN_OBJ_WEB_DIR)/swraster_web.ll
 ODIN_WEB_OPT ?= -o:speed -no-bounds-check
 ODIN_WEB_OBJ = $(ODIN_OBJ_WEB_DIR)/swraster_web.o
@@ -187,7 +220,7 @@ CPP_LLVM23_BIN = $(CPP_BUILD_DIR)/bin/raster-llvm23
 CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -mcpu=apple-m4 \
   -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
   -target arm64-apple-macos -isysroot $(MACOS_SDK) \
-  -I$(SRC_DIR) -I/opt/homebrew/include/eigen3 -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
+  -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
   -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 
 $(CPP_LLVM23_BIN): $(NATIVE_SOURCES) $(JOLT_LIB) Makefile
@@ -217,8 +250,18 @@ RUST_BIN = $(RUST_BUILD_DIR)/bin/raster
 RUST_APP = $(RUST_BUILD_DIR)/Raster.app
 RUST_SOURCES = $(wildcard $(RUST_SRC_DIR)/src/*.rs) $(RUST_SRC_DIR)/Cargo.toml $(RUST_SRC_DIR)/build.rs
 RUST_WEB_CARGO_DIR = $(WEB_BUILD_DIR)/rust/cargo
-RUST_WEB_DEPS_DIR = $(RUST_WEB_CARGO_DIR)/wasm32-unknown-emscripten/release/deps
-RUST_WEB_RUSTFLAGS = -C target-cpu=generic -C target-feature=+atomics,+bulk-memory,+bulk-memory-opt,+mutable-globals,+simd128,+sign-ext,+nontrapping-fptoint,+multivalue,+extended-const
+# cargo uplifts the bin's raster.js + raster.wasm here; the emcc preload bundle
+# raster.data stays wherever the link ran (deps/ on older cargo, the crate's
+# build/<hash>/out/ on current nightlies), so the docroot rule locates it.
+RUST_WEB_OUT_DIR = $(RUST_WEB_CARGO_DIR)/wasm32-unknown-emscripten/release
+RUST_WEB_JS = $(RUST_WEB_OUT_DIR)/raster.js
+# -Clinker: link with em++ rather than rustc's default emcc, which in current
+# emsdks no longer links libc++ (joltc is C++) and on Windows is looked up as an
+# emcc.bat that no longer ships.
+RUST_WEB_RUSTFLAGS = -Clinker=$(EMCXX) -C target-cpu=generic -C target-feature=+atomics,+bulk-memory,+bulk-memory-opt,+mutable-globals,+simd128,+sign-ext,+nontrapping-fptoint,+multivalue,+extended-const
+# Host triple of the installed rustc (names the nightly toolchain's rust-src).
+RUSTC ?= rustc
+RUST_HOST = $(shell $(RUSTC) -vV 2>/dev/null | sed -n 's/^host: //p')
 
 all: deps $(APP_NAME)
 
@@ -281,7 +324,7 @@ $(JOLT_WEB_LIB): Makefile $(JOLT_DIR)/Build/CMakeLists.txt
 	@command -v $(EMCMAKE) >/dev/null 2>&1 || { echo "Error: Emscripten emcmake not found. Activate/install emsdk first."; exit 1; }
 	@echo "Building Jolt Physics for WebAssembly..."
 	@mkdir -p $(JOLT_WEB_BUILD_DIR)
-	$(EMCMAKE) cmake -S $(JOLT_DIR)/Build -B $(JOLT_WEB_BUILD_DIR) $(WEB_JOLT_CMAKE_FLAGS)
+	$(EMCMAKE) cmake -S $(JOLT_DIR)/Build -B $(JOLT_WEB_BUILD_DIR) $(WEB_CMAKE_GEN) $(WEB_JOLT_CMAKE_FLAGS)
 	cmake --build $(JOLT_WEB_BUILD_DIR) --target Jolt --parallel $(WEB_JOBS)
 
 # C++ web (two-step): per-TU wasm objects, then the emcc -O3 wasm-opt link.
@@ -347,12 +390,12 @@ web-zig: $(ZIG_WEB_TARGET) $(WEB_BUILD_DIR)/index.html
 $(ODIN_WEB_BC): $(ODIN_SOURCES)
 	@command -v $(EMCC) >/dev/null 2>&1 || { echo "Error: Emscripten not found. Activate/install emsdk first."; exit 1; }
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
-	@mkdir -p $(ODIN_OBJ_WEB_DIR)
+	@mkdir -p $(ODIN_OBJ_WEB_DIR)/ir
 	@echo "Emitting Odin wasm LLVM IR ($(ODIN_WEB_OPT))..."
 	$(ODIN) build $(ODIN_SRC_DIR) -target:freestanding_wasm32 -build-mode:llvm-ir \
-		-out:$(ODIN_WEB_BC) $(ODIN_WEB_OPT) -strict-target-features \
+		-out:$(ODIN_OBJ_WEB_DIR)/ir $(ODIN_WEB_OPT) -strict-target-features \
 		-target-features:+atomics,+bulk-memory,+simd128,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+extended-const
-	@mv -f swraster_web.ll $(ODIN_WEB_BC)
+	@mv -f "$$(find $(ODIN_OBJ_WEB_DIR)/ir -name '*.ll' | head -n 1)" $(ODIN_WEB_BC)
 
 $(ODIN_WEB_OBJ): $(ODIN_WEB_BC) Makefile
 	@echo "Lowering Odin wasm IR with emcc -O3..."
@@ -368,24 +411,24 @@ $(ODIN_WEB_TARGET): $(ODIN_WEB_OBJ) $(JOLTC_WEB_OBJS) $(JOLT_WEB_LIB) $(ASSET_FI
 web-odin: $(ODIN_WEB_TARGET) $(WEB_BUILD_DIR)/index.html
 	@echo "Odin web build written to $(ODIN_WEB_DIR)/"
 
-$(RUST_WEB_DEPS_DIR)/raster.js $(RUST_WEB_DEPS_DIR)/raster.wasm $(RUST_WEB_DEPS_DIR)/raster.data: $(RUST_SOURCES) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_JSLIB) $(WEB_SHELL) Makefile
+$(RUST_WEB_JS): $(RUST_SOURCES) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_JSLIB) $(WEB_SHELL) Makefile
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
 	@command -v $(EMCC) >/dev/null 2>&1 || { echo "Error: Emscripten not found. Activate/install emsdk first."; exit 1; }
 	@rustup +nightly --version >/dev/null 2>&1 || { echo "Error: nightly Rust toolchain required for -Z build-std (rustup toolchain install nightly)."; exit 1; }
 	@rustup +nightly target list --installed | grep -q wasm32-unknown-emscripten || rustup +nightly target add wasm32-unknown-emscripten
-	@rustup component list --toolchain nightly-aarch64-apple-darwin --installed | grep -q '^rust-src' || rustup component add rust-src --toolchain nightly-aarch64-apple-darwin
+	@rustup component list --toolchain nightly-$(RUST_HOST) --installed | grep -q '^rust-src' || rustup component add rust-src --toolchain nightly-$(RUST_HOST)
 	@rm -rf $(RUST_WEB_CARGO_DIR)
 	@echo "Building Rust web (nightly build-std, wasm32-unknown-emscripten)..."
 	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(RUST_WEB_CARGO_DIR)) CARGO_INCREMENTAL=0 \
-		CC_wasm32_unknown_emscripten=$(EMCC) CXX_wasm32_unknown_emscripten=$(EMCXX) \
+		CC_wasm32_unknown_emscripten=$(EMCC) CXX_wasm32_unknown_emscripten=$(EMCXX) AR_wasm32_unknown_emscripten=$(EMAR) \
 		RUSTFLAGS="$(RUST_WEB_RUSTFLAGS)" \
 		$(CARGO) +nightly build -Z build-std=std,panic_abort --release --target wasm32-unknown-emscripten
 
-$(RUST_WEB_TARGET): $(RUST_WEB_DEPS_DIR)/raster.js $(RUST_WEB_DEPS_DIR)/raster.wasm $(RUST_WEB_DEPS_DIR)/raster.data $(WEB_SHELL)
+$(RUST_WEB_TARGET): $(RUST_WEB_JS) $(WEB_SHELL)
 	@mkdir -p $(RUST_WEB_DIR)
-	@cp $(RUST_WEB_DEPS_DIR)/raster.js $(RUST_WEB_DIR)/raster.js
-	@cp $(RUST_WEB_DEPS_DIR)/raster.wasm $(RUST_WEB_DIR)/raster.wasm
-	@cp $(RUST_WEB_DEPS_DIR)/raster.data $(RUST_WEB_DIR)/raster.data
+	@cp $(RUST_WEB_JS) $(RUST_WEB_DIR)/raster.js
+	@cp $(RUST_WEB_OUT_DIR)/raster.wasm $(RUST_WEB_DIR)/raster.wasm
+	@cp "$$(find $(RUST_WEB_OUT_DIR) -name raster.data | head -n 1)" $(RUST_WEB_DIR)/raster.data
 	@sed 's#{{{ SCRIPT }}}#<script async type="text/javascript" src="raster.js"></script>#' $(WEB_SHELL) > $(RUST_WEB_TARGET)
 
 web-rust: $(RUST_WEB_TARGET) $(WEB_BUILD_DIR)/index.html
@@ -479,7 +522,7 @@ $(ODIN_BIN): $(ODIN_NATIVE_OBJ) $(JOLT_LIB) $(JOLTC_LIB)
 
 # --- Odin native via LLVM 23 (split IR interchange): Odin -o:speed IR, clang-23
 # does the final NEON codegen. ~1% over Odin's own LLVM 22 backend. (llvm-ir
-# writes <basename>.ll to the CWD -> mv.)
+# emits into the ir/ scratch dir -> mv; see ODIN_WEB_BC.)
 ODIN_LLVM23_DIR = $(ODIN_BUILD_DIR)/obj-llvm23
 ODIN_LLVM23_BIN = $(ODIN_BUILD_DIR)/bin/raster-llvm23
 ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
@@ -487,10 +530,10 @@ ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
 $(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
-	@mkdir -p $(ODIN_LLVM23_DIR)
+	@mkdir -p $(ODIN_LLVM23_DIR)/ir
 	@echo "Emitting Odin native LLVM IR ($(ODIN_OPT) $(ODIN_MICROARCH))..."
-	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:llvm-ir -out:$(ODIN_NATIVE_LL) $(ODIN_OPT) $(ODIN_MICROARCH)
-	@mv -f swraster_native.ll $(ODIN_NATIVE_LL)
+	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:llvm-ir -out:$(ODIN_LLVM23_DIR)/ir $(ODIN_OPT) $(ODIN_MICROARCH)
+	@mv -f "$$(find $(ODIN_LLVM23_DIR)/ir -name '*.ll' | head -n 1)" $(ODIN_NATIVE_LL)
 
 $(ODIN_LLVM23_DIR)/swraster_native.o: $(ODIN_NATIVE_LL)
 	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=apple-m4)..."
@@ -564,14 +607,20 @@ WIN_MARCH    ?= x86-64-v3
 WIN_ZIG_TGT  = -target x86_64-windows-gnu -mcpu=$(subst -,_,$(WIN_MARCH))
 WIN_CXX      = $(ZIG) c++ $(WIN_ZIG_TGT)
 WIN_AR       = $(ZIG) ar
-WIN_INC      = -I$(SRC_DIR) -I/opt/homebrew/include/eigen3 -I$(JOLT_DIR) -I$(HIGHWAY_DIR)
+WIN_INC      = -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR)
 WIN_DEFS     = -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM -D_USE_MATH_DEFINES
-WIN_CXXFLAGS = -std=c++17 -O2 -Wno-nullability-completeness $(WIN_INC) $(WIN_DEFS)
+# Same optimization set as the macOS CXXFLAGS (-O3 + vectorize/unroll). The app
+# is a whole-program unity TU like the macOS clang-23 lane: ThinLTO through
+# zig's lld on COFF loses the mingw libm objects (undefined frexpf at link).
+WIN_CXXFLAGS = -std=c++17 -DNDEBUG -O3 -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
+  -Wno-nullability-completeness $(WIN_INC) $(WIN_DEFS)
 WIN_LIBS     = -lgdi32 -luser32
 
 # App icon: assemble a multi-size .ico from the master PNG (scripts/make_ico.py,
-# stdlib + sips, no PIL), compile it to a COFF resource object, and link it into
-# every lane. Windows uses the lowest-id ICON resource as the exe/taskbar icon.
+# Pillow or sips), compile it to a COFF resource object, and link it into every
+# lane. Windows uses the lowest-id ICON resource as the exe/taskbar icon. The
+# macOS host compiles the .rc with llvm-windres; the Windows host uses zig's
+# bundled resource compiler (`zig rc`), so no LLVM install is needed there.
 WINDRES      ?= /opt/homebrew/opt/llvm/bin/llvm-windres
 WIN_ICO      = $(WIN_DIR)/icon.ico
 WIN_ICON_RC  = $(ASSET_DIR)/win_icon.rc
@@ -579,10 +628,15 @@ WIN_ICON_OBJ = $(WIN_DIR)/icon.o
 $(WIN_ICO): $(ICON_PNG) scripts/make_ico.py
 	@mkdir -p $(WIN_DIR)
 	@echo "Assembling Windows .ico from $(ICON_PNG)..."
-	@python3 scripts/make_ico.py $(ICON_PNG) $@
+	@$(PYTHON) scripts/make_ico.py $(ICON_PNG) $@
+ifeq ($(HOST),windows)
+$(WIN_ICON_OBJ): $(WIN_ICO) $(WIN_ICON_RC)
+	$(ZIG) rc /:target x86_64-windows-gnu /:output-format coff -I $(WIN_DIR) -FO $@ $(WIN_ICON_RC)
+else
 $(WIN_ICON_OBJ): $(WIN_ICO) $(WIN_ICON_RC)
 	@command -v $(WINDRES) >/dev/null 2>&1 || { echo "Error: llvm-windres not found at $(WINDRES) (brew install llvm)."; exit 1; }
 	$(WINDRES) --target=pe-x86-64 -I $(WIN_DIR) -O coff -o $@ $(WIN_ICON_RC)
+endif
 
 # Materialize the empty platform skeleton (build/ is gitignored; regenerate any time).
 windows-dirs:
@@ -615,18 +669,20 @@ $(WIN_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_set
 	$(WIN_CXX) $(WIN_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $(WIN_JOLTC_DIR)/physics_setup.o
 	$(WIN_AR) rcs $@ $(WIN_JOLTC_DIR)/joltc.o $(WIN_JOLTC_DIR)/physics_setup.o
 
-# App TUs + link. -mwindows + explicit --subsystem,windows for a GUI (no console)
-# app; mingw's libmingw32 bridges WinMain -> our int main().
+# Unity TU + link (physics_pipeline.cpp's set_physics_qos collides in unity ->
+# own TU, as does the Win32 backend). -mwindows + explicit --subsystem,windows
+# for a GUI (no console) app; mingw's libmingw32 bridges WinMain -> int main().
+WIN_CPP_OBJS = $(addprefix $(WIN_CPP_DIR)/obj/,unity.o physics_pipeline.o platform_win.o)
 $(WIN_CPP_BIN): $(WIN_CPP_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) $(HIGHWAY_HEADER) Makefile
 	@mkdir -p $(WIN_CPP_DIR)/obj $(WIN_CPP_DIR)/bin
-	@echo "Cross-compiling swraster C++ for Windows ($(WIN_MARCH))..."
-	@for s in $(WIN_CPP_SOURCES); do \
-	  o=$(WIN_CPP_DIR)/obj/$$(basename $$s .cpp).o; \
-	  $(WIN_CXX) $(WIN_CXXFLAGS) -c $$s -o $$o || exit 1; \
-	done
+	@echo "Compiling swraster C++ for Windows ($(WIN_MARCH)), unity TU..."
+	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(WIN_CPP_DIR)/obj/unity.cpp
+	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(WIN_CPP_DIR)/obj/unity.cpp -o $(WIN_CPP_DIR)/obj/unity.o
+	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(WIN_CPP_DIR)/obj/physics_pipeline.o
+	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(SRC_DIR)/platform_win.cpp -o $(WIN_CPP_DIR)/obj/platform_win.o
 	@echo "Linking raster.exe..."
-	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O2 -o $@ \
-	  $(WIN_CPP_DIR)/obj/*.o $(WIN_ICON_OBJ) $(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS)
+	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O3 -o $@ \
+	  $(WIN_CPP_OBJS) $(WIN_ICON_OBJ) $(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS)
 	@echo "  -> $@"
 
 windows-cpp: $(WIN_CPP_BIN)
@@ -680,7 +736,7 @@ WIN_RUST_TARGET    = x86_64-pc-windows-gnullvm
 WIN_RUST_BIN       = $(WIN_RUST_DIR)/bin/raster.exe
 WIN_RUST_CARGO_DIR = $(WIN_RUST_DIR)/cargo
 WIN_RUST_CARGO_BIN = $(WIN_RUST_CARGO_DIR)/$(WIN_RUST_TARGET)/release/raster.exe
-WIN_RUST_LINKER    = scripts/zig-cc-win.sh
+# WIN_RUST_LINKER: scripts/zig-cc-win.sh (macOS) or .bat (Windows; see host block).
 $(WIN_RUST_BIN): $(RUST_SOURCES) $(WIN_RUST_LINKER) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
 	@rustup target list --installed 2>/dev/null | grep -q $(WIN_RUST_TARGET) || { echo "Error: rust target $(WIN_RUST_TARGET) not installed (rustup target add $(WIN_RUST_TARGET))."; exit 1; }
@@ -694,6 +750,9 @@ $(WIN_RUST_BIN): $(RUST_SOURCES) $(WIN_RUST_LINKER) $(WIN_JOLT_LIB) $(WIN_JOLTC_
 	@echo "  -> $(WIN_RUST_BIN)"
 
 windows-rust: $(WIN_RUST_BIN)
+
+# All four Windows exes (the default goal on a Windows host).
+windows-all: windows-cpp windows-zig windows-odin windows-rust
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -732,4 +791,4 @@ rebuild-rust:
 	$(MAKE) clean-rust
 	$(MAKE) rust
 
-.PHONY: apps cpp-llvm23 cpp-apple odin-llvm23 clean clean-deps clean-cpp clean-zig clean-odin clean-web clean-rust rebuild-cpp rebuild-zig rebuild-odin rebuild-rust app all web web-cpp web-zig web-odin web-rust web-all zig zig-bin odin odin-bin rust rust-bin windows-dirs windows-cpp windows-zig windows-odin windows-rust
+.PHONY: apps cpp-llvm23 cpp-apple odin-llvm23 clean clean-deps clean-cpp clean-zig clean-odin clean-web clean-rust rebuild-cpp rebuild-zig rebuild-odin rebuild-rust app all web web-cpp web-zig web-odin web-rust web-all zig zig-bin odin odin-bin rust rust-bin windows-dirs windows-cpp windows-zig windows-odin windows-rust windows-all

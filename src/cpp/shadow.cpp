@@ -8,6 +8,8 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__SSE2__) && !defined(__EMSCRIPTEN__)
+#include <emmintrin.h>
 #endif
 
 using namespace Eigen;
@@ -45,6 +47,22 @@ float sample_shadow_compare_bilinear(const ShadowDepth* shadow_depth, int shadow
         c10 = mask[1] ? 1.0f : 0.0f;
         c01 = mask[2] ? 1.0f : 0.0f;
         c11 = mask[3] ? 1.0f : 0.0f;
+    } else
+#elif defined(__SSE2__) && !defined(__EMSCRIPTEN__)
+    if (x0 >= 0 && y0 >= 0 && x0 + 1 < shadow_size && y0 + 1 < shadow_size) {
+        // SSE2 has no unsigned 16-bit compare: biased >= r16 <=> sat(r16 - biased) == 0.
+        __m128i depths  = _mm_setr_epi16(
+            shadow_depth[(size_t)y0 * shadow_size + x0],
+            shadow_depth[(size_t)y0 * shadow_size + x0 + 1],
+            shadow_depth[(size_t)(y0 + 1) * shadow_size + x0],
+            shadow_depth[(size_t)(y0 + 1) * shadow_size + x0 + 1], 0, 0, 0, 0);
+        __m128i biased  = _mm_adds_epu16(depths, _mm_set1_epi16((short)SHADOW_DEPTH_BIAS_U16));
+        __m128i visible = _mm_cmpeq_epi16(_mm_subs_epu16(_mm_set1_epi16((short)r16), biased), _mm_setzero_si128());
+        int bits = _mm_movemask_epi8(visible);
+        c00 = (bits & 0x0001) ? 1.0f : 0.0f;
+        c10 = (bits & 0x0004) ? 1.0f : 0.0f;
+        c01 = (bits & 0x0010) ? 1.0f : 0.0f;
+        c11 = (bits & 0x0040) ? 1.0f : 0.0f;
     } else
 #endif
     {

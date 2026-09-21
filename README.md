@@ -18,7 +18,7 @@ See [documentation.md](documentation.md) for the engineering notes (architecture
 
 ## Ports × platforms
 
-| Port | macOS (native) | Web (WASM) | Windows (cross from macOS) |
+| Port | macOS (native) | Web (WASM) | Windows (native) |
 |------|:---:|:---:|:---:|
 | C++ | ✓ | ✓ | ✓ |
 | Zig | ✓ | ✓ | ✓ |
@@ -27,25 +27,26 @@ See [documentation.md](documentation.md) for the engineering notes (architecture
 
 - **macOS** backend: Cocoa + IOSurface. Output is a signed `Raster.app` bundle.
 - **Web** backend: emscripten + `<canvas>`, pthreads (needs cross-origin isolation).
-- **Windows** backend: Win32 + GDI (`StretchDIBits`), PE32+ GUI, `x86-64-v3` (AVX2 + FMA3). Cross-compiled from macOS via Zig.
-
-> ⚠️ **Windows builds are a work in progress.** They cross-compile and link cleanly, but have **not been run or tested on real Windows hardware** and are unpolished. Treat them as experimental.
+- **Windows** backend: Win32 + GDI (`StretchDIBits`), PE32+ GUI, `x86-64-v3` (AVX2 + FMA3). Built with Zig's LLVM-mingw toolchain, either natively on Windows or cross-compiled from macOS. All four ports run on real hardware (Ryzen 9 5950X, Windows 10).
 
 ## Repository layout
 
 ```
 src/cpp  src/zig  src/odin  src/rust   the four ports
 src/web                                shared web shell + JS glue
-scripts                                serve_web.py, make_ico.py, zig-cc-win.sh
+scripts                                serve_web.py, make_ico.py, zig-cc-win.{sh,bat}, setup-windows.sh
 assets                                 meshes/textures, icon.png, Info.plist
 third_party/JoltPhysics  third_party/highway   submodules
-tools/zig-toolchain                    vendored Zig 0.16 (no install needed)
+tools/                                 vendored toolchains (gitignored): Zig 0.16 on macOS;
+                                       everything on a Windows host (scripts/setup-windows.sh)
 build/{apple,windows,web}/<lang>/      build output (gitignored)
 ```
 
 ## Requirements
 
-The build host is **macOS on Apple Silicon** (paths assume Homebrew at `/opt/homebrew`). Zig is vendored in `tools/`, so it does not need installing. Everything else is per-target:
+Build hosts are **macOS on Apple Silicon** (every lane) and **Windows x64** (the Windows and web lanes; see [Windows (native host)](#windows-native-host)).
+
+On macOS, paths assume Homebrew at `/opt/homebrew`. Zig is vendored in `tools/`, so it does not need installing. Everything else is per-target:
 
 | Dependency | Needed for | Install |
 |---|---|---|
@@ -113,14 +114,12 @@ make web-rust
 make web-all      # all four
 
 # serve with the COOP/COEP headers SharedArrayBuffer/pthreads need:
-python3 scripts/serve_web.py            # http://127.0.0.1:8000
+python3 scripts/serve_web.py            # http://127.0.0.1:8000  (python on Windows)
 ```
 
 Then open `http://127.0.0.1:8000` and pick a port.
 
 ### Windows (cross-compiled from macOS)
-
-> ⚠️ Work in progress: these binaries are **untested on real hardware** and unpolished (see the note above).
 
 Produces `build/windows/<lang>/bin/raster.exe` (PE32+ GUI, `x86-64-v3`/FMA3) using the vendored Zig as the toolchain, so no Windows machine is required to build. The icon step uses `llvm-windres` (`brew install llvm`). The Rust lane needs the `x86_64-pc-windows-gnullvm` target (`rustup target add x86_64-pc-windows-gnullvm`).
 
@@ -129,7 +128,22 @@ make windows-cpp
 make windows-zig
 make windows-odin
 make windows-rust
+make windows-all  # all four
 ```
+
+### Windows (native host)
+
+The same `windows-*` and `web-*` lanes build on a Windows machine through the same toolchain (Zig's LLVM-mingw for the exes, emsdk for wasm). Prerequisites on the host are only **Git for Windows** (its `sh` runs the make recipes) and **Python 3**; `scripts/setup-windows.sh` vendors everything else into `tools/` (Zig 0.16.0, Odin, emsdk, Eigen, GNU make, CMake, Ninja) and installs Rust per-user via rustup with the `x86_64-pc-windows-gnu` host, so no admin rights and no Visual Studio are needed. From Git Bash at the repo root:
+
+```sh
+sh scripts/setup-windows.sh                # once (idempotent); ~2 GB under tools/
+export PATH="$PWD/tools/make/bin:$PATH"    # per shell
+make                                       # = make windows-all -> build/windows/<lang>/bin/raster.exe
+make web-all                               # the four WASM lanes -> build/web/<lang>/
+python scripts/serve_web.py
+```
+
+The exes locate `assets/` relative to their own path, so they run from Explorer as well as from a shell.
 
 ### Clean
 
@@ -141,7 +155,7 @@ make clean-cpp | clean-zig | clean-odin | clean-rust | clean-web
 
 ## Running
 
-Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), or open the web build in a browser.
+Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), a `build/windows/<lang>/bin/raster.exe`, or open the web build in a browser.
 
 **Mouse**
 

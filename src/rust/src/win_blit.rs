@@ -306,10 +306,13 @@ impl Drop for Window {
 
 // LLVM lowers paired sin/cos to sincosf, a GNU libm extension that zig's bundled
 // LLVM-mingw libm omits. Provide it (std and the renderer both reference it).
+// black_box hides that both calls share one argument, else LLVM fuses this very
+// pair back into a sincosf call: the shim recursing into itself until the
+// stack overflows (STATUS_STACK_OVERFLOW at startup).
 #[no_mangle]
 pub extern "C" fn sincosf(x: f32, s: *mut f32, c: *mut f32) {
     unsafe {
         *s = x.sin();
-        *c = x.cos();
+        *c = std::hint::black_box(x).cos();
     }
 }
