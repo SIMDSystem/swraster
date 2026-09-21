@@ -6,12 +6,15 @@ EMCMAKE ?= emcmake
 
 # --- Build host --------------------------------------------------------------
 # macOS (Apple Silicon, Homebrew) is the primary host and builds every lane. A
-# Windows host (GNU make + Git Bash sh) builds the windows-* and web-* lanes
-# from the same recipes: same zig/emsdk-driven toolchain, vendored under tools/
-# by scripts/setup-windows.sh (tools/ is gitignored, like the macOS zig SDK).
+# Windows host (GNU make + Git Bash sh) builds the windows-* and web-* lanes and
+# a Linux host (x86-64, X11) the linux-* and web-* lanes, from the same recipes:
+# the same zig/emsdk-driven toolchain, vendored under tools/ by
+# scripts/setup-{windows,linux}.sh (tools/ is gitignored, like the macOS zig SDK).
 UNAME_S := $(shell uname -s)
 ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S)))
 HOST := windows
+else ifeq ($(UNAME_S),Linux)
+HOST := linux
 else
 HOST := macos
 endif
@@ -27,6 +30,17 @@ WEB_CMAKE_GEN  ?= -G Ninja
 WIN_RUST_LINKER ?= scripts/zig-cc-win.bat
 export PATH := $(abspath $(TOOLS_DIR)/cmake/bin);$(abspath $(TOOLS_DIR)/ninja);$(EMSCRIPTEN_ROOT);$(USERPROFILE)/.cargo/bin;$(PATH)
 .DEFAULT_GOAL := windows-all
+else ifeq ($(HOST),linux)
+TOOLS_DIR      := tools
+ZIG            ?= $(TOOLS_DIR)/zig-toolchain/zig-x86_64-linux-0.16.0/zig
+ODIN           ?= $(TOOLS_DIR)/odin-linux/odin
+EIGEN_INC      ?= $(TOOLS_DIR)/eigen
+PYTHON         ?= python3
+EMSCRIPTEN_ROOT := $(shell dirname "$$(command -v $(EMCXX) 2>/dev/null)" 2>/dev/null)
+WEB_CMAKE_GEN  ?=
+WIN_RUST_LINKER ?= scripts/zig-cc-win.sh
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+.DEFAULT_GOAL := linux-all
 else
 EIGEN_INC      ?= /opt/homebrew/include/eigen3
 PYTHON         ?= python3
@@ -754,6 +768,129 @@ windows-rust: $(WIN_RUST_BIN)
 # All four Windows exes (the default goal on a Windows host).
 windows-all: windows-cpp windows-zig windows-odin windows-rust
 
+# --- Linux (x86-64-v3 / FMA3, X11) -------------------------------------------
+# The same zig-driven lane as Windows, built on a Linux host: `zig c++` against
+# an explicit x86_64-linux-gnu target compiles Jolt, joltc and the ports (so the
+# codegen family matches the other lanes), with the system X11 headers and libs
+# added after zig's own (-idirafter / -L). Backends are platform_linux.{cpp,zig,
+# odin} and linux_blit.rs: an XImage the renderer fills, blitted with XPutImage.
+LINUX_DIR       = $(BUILD_DIR)/linux
+LINUX_DEPS_DIR  = $(LINUX_DIR)/deps
+LINUX_JOLT_DIR  = $(LINUX_DEPS_DIR)/jolt
+LINUX_JOLTC_DIR = $(LINUX_DEPS_DIR)/joltc
+LINUX_CPP_DIR   = $(LINUX_DIR)/cpp
+LINUX_ZIG_DIR   = $(LINUX_DIR)/zig
+LINUX_ODIN_DIR  = $(LINUX_DIR)/odin
+LINUX_RUST_DIR  = $(LINUX_DIR)/rust
+LINUX_MARCH    ?= x86-64-v3
+LINUX_SYS_INC  ?= /usr/include
+LINUX_SYS_LIB  ?= /usr/lib/x86_64-linux-gnu
+
+LINUX_ZIG_TGT  = -target x86_64-linux-gnu -mcpu=$(subst -,_,$(LINUX_MARCH))
+LINUX_CXX      = $(ZIG) c++ $(LINUX_ZIG_TGT)
+LINUX_AR       = $(ZIG) ar
+LINUX_INC      = -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -idirafter $(LINUX_SYS_INC)
+LINUX_DEFS     = -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
+LINUX_CXXFLAGS = -std=c++17 -O3 -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
+  -Wno-nullability-completeness $(LINUX_INC) $(LINUX_DEFS)
+LINUX_LIBS     = -L$(LINUX_SYS_LIB) -lX11
+
+LINUX_JOLT_LIB  = $(LINUX_JOLT_DIR)/libJolt.a
+LINUX_JOLTC_LIB = $(LINUX_JOLTC_DIR)/libjoltc.a
+
+$(LINUX_JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt Makefile
+	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
+	@mkdir -p $(LINUX_JOLT_DIR)/obj
+	@echo "Compiling Jolt for Linux ($(LINUX_MARCH))..."
+	@find $(JOLT_DIR)/Jolt -name '*.cpp' -print0 | xargs -0 -P 8 -I{} sh -c \
+	  '$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c "$$1" -o "$(LINUX_JOLT_DIR)/obj/$$(echo "$$1" | sed "s#[/.]#_#g").o"' _ {}
+	$(LINUX_AR) rcs $@ $(LINUX_JOLT_DIR)/obj/*.o
+
+$(LINUX_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile
+	@mkdir -p $(LINUX_JOLTC_DIR)
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/joltc.cpp -o $(LINUX_JOLTC_DIR)/joltc.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $(LINUX_JOLTC_DIR)/physics_setup.o
+	$(LINUX_AR) rcs $@ $(LINUX_JOLTC_DIR)/joltc.o $(LINUX_JOLTC_DIR)/physics_setup.o
+
+# --- C++ Linux build (unity TU, like the Windows and macOS clang-23 lanes) ----
+LINUX_CPP_BIN     = $(LINUX_CPP_DIR)/bin/raster
+LINUX_CPP_SOURCES = $(SOURCES) $(SRC_DIR)/platform_linux.cpp
+LINUX_CPP_OBJS    = $(addprefix $(LINUX_CPP_DIR)/obj/,unity.o physics_pipeline.o platform_linux.o)
+$(LINUX_CPP_BIN): $(LINUX_CPP_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) $(HIGHWAY_HEADER) Makefile
+	@mkdir -p $(LINUX_CPP_DIR)/obj $(LINUX_CPP_DIR)/bin
+	@echo "Compiling swraster C++ for Linux ($(LINUX_MARCH)), unity TU..."
+	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(LINUX_CPP_DIR)/obj/unity.cpp
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(LINUX_CPP_DIR)/obj/unity.cpp -o $(LINUX_CPP_DIR)/obj/unity.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(LINUX_CPP_DIR)/obj/physics_pipeline.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(SRC_DIR)/platform_linux.cpp -o $(LINUX_CPP_DIR)/obj/platform_linux.o
+	@echo "Linking raster..."
+	$(LINUX_CXX) -O3 -o $@ $(LINUX_CPP_OBJS) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lpthread
+	@echo "  -> $@"
+
+linux-cpp: $(LINUX_CPP_BIN)
+
+# --- Zig Linux build ---------------------------------------------------------
+LINUX_ZIG_BIN = $(LINUX_ZIG_DIR)/bin/raster
+$(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
+	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
+	@mkdir -p $(LINUX_ZIG_DIR)/bin
+	@echo "Compiling Zig for Linux ($(LINUX_MARCH))..."
+	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-exe main.zig \
+		$(LINUX_ZIG_TGT) -O$(ZIG_OPT) \
+		-lc -lc++ \
+		-femit-bin=$(abspath $(LINUX_ZIG_BIN)) \
+		$(abspath $(LINUX_JOLTC_LIB)) $(abspath $(LINUX_JOLT_LIB)) $(LINUX_LIBS) \
+		--cache-dir $(abspath $(ZIG_CACHE))/local --global-cache-dir $(abspath $(ZIG_CACHE))/global
+	@echo "  -> $(LINUX_ZIG_BIN)"
+
+linux-zig: $(LINUX_ZIG_BIN)
+
+# --- Odin Linux build --------------------------------------------------------
+# Emit an object and link with zig (as the Windows lane does) so Odin's runtime,
+# the zig-built Jolt/joltc archives and libc++ come from one toolchain.
+LINUX_ODIN_BIN = $(LINUX_ODIN_DIR)/bin/raster
+LINUX_ODIN_OBJ = $(LINUX_ODIN_DIR)/obj/swraster_linux.o
+LINUX_ODIN_MARCH ?= -microarch:x86-64-v3
+$(LINUX_ODIN_BIN): $(ODIN_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
+	@command -v $(ODIN) >/dev/null 2>&1 || [ -x $(ODIN) ] || { echo "Error: odin not found at $(ODIN)."; exit 1; }
+	@mkdir -p $(LINUX_ODIN_DIR)/obj $(LINUX_ODIN_DIR)/bin
+	@echo "Emitting Odin Linux object ($(ODIN_OPT) $(LINUX_ODIN_MARCH))..."
+	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:obj -target:linux_amd64 \
+		$(ODIN_OPT) $(LINUX_ODIN_MARCH) -out:$(LINUX_ODIN_OBJ)
+	@echo "Linking Odin raster for Linux ($(LINUX_MARCH))..."
+	$(LINUX_CXX) -O3 -o $@ $(LINUX_ODIN_OBJ) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lm -lpthread
+	@echo "  -> $(LINUX_ODIN_BIN)"
+
+linux-odin: $(LINUX_ODIN_BIN)
+
+# --- Rust Linux build --------------------------------------------------------
+# cargo build for the host target with zig cc as the linker driver (scripts/
+# zig-cc-linux.sh), so libc++ and the prebuilt archives resolve as in the other
+# lanes. Raw Xlib backend (linux_blit.rs), no winit.
+LINUX_RUST_TARGET    = x86_64-unknown-linux-gnu
+LINUX_RUST_BIN       = $(LINUX_RUST_DIR)/bin/raster
+LINUX_RUST_CARGO_DIR = $(LINUX_RUST_DIR)/cargo
+LINUX_RUST_CARGO_BIN = $(LINUX_RUST_CARGO_DIR)/$(LINUX_RUST_TARGET)/release/raster
+LINUX_RUST_LINKER    = scripts/zig-cc-linux.sh
+$(LINUX_RUST_BIN): $(RUST_SOURCES) $(LINUX_RUST_LINKER) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
+	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
+	@mkdir -p $(LINUX_RUST_DIR)/bin
+	@echo "Compiling Rust for Linux ($(LINUX_MARCH))..."
+	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(LINUX_RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 \
+		ZIG=$(abspath $(ZIG)) ZIG_MCPU=$(subst -,_,$(LINUX_MARCH)) ZIG_LIBDIR=$(LINUX_SYS_LIB) \
+		RUSTFLAGS="-Clinker=$(abspath $(LINUX_RUST_LINKER)) -Ctarget-cpu=$(LINUX_MARCH)" \
+		$(CARGO) build --release --target $(LINUX_RUST_TARGET)
+	@cp $(LINUX_RUST_CARGO_BIN) $(LINUX_RUST_BIN)
+	@echo "  -> $(LINUX_RUST_BIN)"
+
+linux-rust: $(LINUX_RUST_BIN)
+
+# All four Linux binaries (the default goal on a Linux host).
+linux-all: linux-cpp linux-zig linux-odin linux-rust
+
+clean-linux:
+	rm -rf $(LINUX_DIR)
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -791,4 +928,4 @@ rebuild-rust:
 	$(MAKE) clean-rust
 	$(MAKE) rust
 
-.PHONY: apps cpp-llvm23 cpp-apple odin-llvm23 clean clean-deps clean-cpp clean-zig clean-odin clean-web clean-rust rebuild-cpp rebuild-zig rebuild-odin rebuild-rust app all web web-cpp web-zig web-odin web-rust web-all zig zig-bin odin odin-bin rust rust-bin windows-dirs windows-cpp windows-zig windows-odin windows-rust windows-all
+.PHONY: apps cpp-llvm23 cpp-apple odin-llvm23 clean clean-deps clean-cpp clean-zig clean-odin clean-web clean-rust clean-linux rebuild-cpp rebuild-zig rebuild-odin rebuild-rust app all web web-cpp web-zig web-odin web-rust web-all zig zig-bin odin odin-bin rust rust-bin windows-dirs windows-cpp windows-zig windows-odin windows-rust windows-all linux-cpp linux-zig linux-odin linux-rust linux-all

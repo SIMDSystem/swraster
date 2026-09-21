@@ -18,33 +18,35 @@ See [documentation.md](documentation.md) for the engineering notes (architecture
 
 ## Ports × platforms
 
-| Port | macOS (native) | Web (WASM) | Windows (native) |
-|------|:---:|:---:|:---:|
-| C++ | ✓ | ✓ | ✓ |
-| Zig | ✓ | ✓ | ✓ |
-| Odin | ✓ | ✓ | ✓ |
-| Rust | ✓ | ✓ | ✓ |
+| Port | macOS (native) | Web (WASM) | Windows (native) | Linux (native) |
+|------|:---:|:---:|:---:|:---:|
+| C++ | ✓ | ✓ | ✓ | ✓ |
+| Zig | ✓ | ✓ | ✓ | ✓ |
+| Odin | ✓ | ✓ | ✓ | ✓ |
+| Rust | ✓ | ✓ | ✓ | ✓ |
 
 - **macOS** backend: Cocoa + IOSurface. Output is a signed `Raster.app` bundle.
 - **Web** backend: emscripten + `<canvas>`, pthreads (needs cross-origin isolation).
 - **Windows** backend: Win32 + GDI (`StretchDIBits`), PE32+ GUI, `x86-64-v3` (AVX2 + FMA3). Built with Zig's LLVM-mingw toolchain, either natively on Windows or cross-compiled from macOS. All four ports run on real hardware (Ryzen 9 5950X, Windows 10).
+- **Linux** backend: Xlib (`XPutImage`), ELF, `x86-64-v3`. Built with the same Zig toolchain on a Linux host; all four ports run under X11 (tested on Ubuntu 22.04 / WSLg).
 
 ## Repository layout
 
 ```
 src/cpp  src/zig  src/odin  src/rust   the four ports
 src/web                                shared web shell + JS glue
-scripts                                serve_web.py, make_ico.py, zig-cc-win.{sh,bat}, setup-windows.sh
+scripts                                serve_web.py, make_ico.py, setup-{windows,linux}.sh,
+                                       zig-cc-win.{sh,bat}, zig-cc-linux.sh (Rust linker shims)
 assets                                 meshes/textures, icon.png, Info.plist
 third_party/JoltPhysics  third_party/highway   submodules
 tools/                                 vendored toolchains (gitignored): Zig 0.16 on macOS;
-                                       everything on a Windows host (scripts/setup-windows.sh)
-build/{apple,windows,web}/<lang>/      build output (gitignored)
+                                       everything on a Windows or Linux host (scripts/setup-*.sh)
+build/{apple,windows,linux,web}/<lang>/  build output (gitignored)
 ```
 
 ## Requirements
 
-Build hosts are **macOS on Apple Silicon** (every lane) and **Windows x64** (the Windows and web lanes; see [Windows (native host)](#windows-native-host)).
+Build hosts are **macOS on Apple Silicon** (every lane), **Windows x64** (the Windows and web lanes; see [Windows (native host)](#windows-native-host)) and **Linux x86-64** (the Linux lanes; see [Linux](#linux)).
 
 On macOS, paths assume Homebrew at `/opt/homebrew`. Zig is vendored in `tools/`, so it does not need installing. Everything else is per-target:
 
@@ -145,17 +147,27 @@ python scripts/serve_web.py
 
 The exes locate `assets/` relative to their own path, so they run from Explorer as well as from a shell.
 
+### Linux
+
+Native X11 builds of all four ports, produced on a Linux host by the same Zig toolchain (`zig c++` for Jolt, joltc and the C++ port; `zig cc` as the link driver for the Zig, Odin and Rust lanes). The only system dependency is the X11 development package (`libx11-dev` on Debian/Ubuntu); `scripts/setup-linux.sh` vendors Zig, Odin and Eigen into `tools/` and installs Rust via rustup. Tested on Ubuntu 22.04 under WSL2/WSLg.
+
+```sh
+sh scripts/setup-linux.sh                  # once (idempotent)
+make                                       # = make linux-all -> build/linux/<lang>/bin/raster
+make linux-cpp | linux-zig | linux-odin | linux-rust
+```
+
 ### Clean
 
 ```sh
 make clean        # remove build/
 make clean-deps   # remove built dependencies (Jolt/joltc)
-make clean-cpp | clean-zig | clean-odin | clean-rust | clean-web
+make clean-cpp | clean-zig | clean-odin | clean-rust | clean-web | clean-linux
 ```
 
 ## Running
 
-Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), a `build/windows/<lang>/bin/raster.exe`, or open the web build in a browser.
+Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), a `build/windows/<lang>/bin/raster.exe`, a `build/linux/<lang>/bin/raster`, or open the web build in a browser.
 
 **Mouse**
 

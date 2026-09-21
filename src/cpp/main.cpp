@@ -48,6 +48,9 @@
 #endif
 #include <windows.h>   // GetModuleFileNameA
 #endif
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <unistd.h>    // readlink
+#endif
 
 using namespace JPH;
 using namespace Eigen;
@@ -72,6 +75,11 @@ static bool executable_path(char* out, size_t cap) {
     DWORD n = GetModuleFileNameA(nullptr, out, (DWORD)cap);
     if (n == 0 || n >= cap) return false;
     for (char* p = out; *p; ++p) if (*p == '\\') *p = '/';
+    return true;
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0) return false;
+    out[n] = '\0';
     return true;
 #else
     (void)out; (void)cap;

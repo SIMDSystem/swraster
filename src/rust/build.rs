@@ -11,19 +11,23 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let is_emscripten = target.contains("emscripten");
     let is_windows = target.contains("windows");
-    let jolt_lib_dir = if is_emscripten {
-        repo_root.join("build/web/deps/jolt")
+    let is_linux = target.contains("linux") && !is_emscripten;
+    let (platform_dir, jolt_lib_dir) = if is_emscripten {
+        ("web", repo_root.join("build/web/deps/jolt"))
     } else if is_windows {
-        repo_root.join("build/windows/deps/jolt")
+        ("windows", repo_root.join("build/windows/deps/jolt"))
+    } else if is_linux {
+        ("linux", repo_root.join("build/linux/deps/jolt"))
     } else {
-        repo_root.join("build/apple/deps/jolt")
+        ("apple", repo_root.join("build/apple/deps/jolt"))
     };
 
-    // Windows is cross-built from macOS, where the `cc` crate has no Windows C++
-    // compiler. The C++/Odin lanes already cross-compiled Jolt + joltc with zig
-    // (libc++ ABI), so reuse those archives and link libc++ to match.
-    if is_windows {
-        let joltc_dir = repo_root.join("build/windows/deps/joltc");
+    // The Windows and Linux lanes are zig-driven: the C++/Odin lanes already
+    // built Jolt + joltc with `zig c++` (libc++ ABI) and the link runs through
+    // `zig cc`, so reuse those archives and link libc++ to match rather than
+    // compiling joltc with the `cc` crate's system compiler.
+    if is_windows || is_linux {
+        let joltc_dir = repo_root.join(format!("build/{platform_dir}/deps/joltc"));
         println!("cargo:rerun-if-changed={}", joltc_dir.join("libjoltc.a").display());
         println!("cargo:rustc-link-search=native={}", joltc_dir.display());
         println!("cargo:rustc-link-search=native={}", jolt_lib_dir.display());
@@ -31,11 +35,13 @@ fn main() {
         println!("cargo:rustc-link-lib=static=Jolt");
         println!("cargo:rustc-link-lib=dylib=c++");
 
-        // Embed the app icon (Makefile builds it; absent for a bare `cargo build`).
-        let icon_obj = repo_root.join("build/windows/icon.o");
-        println!("cargo:rerun-if-changed={}", icon_obj.display());
-        if icon_obj.exists() {
-            println!("cargo:rustc-link-arg={}", icon_obj.display());
+        if is_windows {
+            // Embed the app icon (Makefile builds it; absent for a bare `cargo build`).
+            let icon_obj = repo_root.join("build/windows/icon.o");
+            println!("cargo:rerun-if-changed={}", icon_obj.display());
+            if icon_obj.exists() {
+                println!("cargo:rustc-link-arg={}", icon_obj.display());
+            }
         }
         return;
     }

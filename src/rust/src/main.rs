@@ -15,6 +15,8 @@ mod linalg;
 mod mac_blit;
 #[cfg(windows)]
 mod win_blit;
+#[cfg(target_os = "linux")]
+mod linux_blit;
 mod physics;
 mod physics_setup;
 mod pixel;
@@ -212,9 +214,16 @@ fn main() {
     event_loop.run_app(&mut app).expect("event loop error");
 }
 
+// Windows and Linux share one loop over the raw Win32 / Xlib backends, which
+// expose the same Window/Event surface.
 #[cfg(windows)]
+use win_blit as blit;
+#[cfg(target_os = "linux")]
+use linux_blit as blit;
+
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
-    use win_blit::{Event, Window};
+    use blit::{Event, Window};
 
     let mut win = Window::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32, "swraster");
     let mut state = RenderState::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32);

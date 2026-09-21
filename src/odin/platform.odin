@@ -322,6 +322,8 @@ platform_init :: proc(w, h: i32, title: cstring) -> bool {
 		return mac_init(w, h, title)
 	} else when ODIN_OS == .Windows {
 		return win_init(w, h, title)
+	} else when ODIN_OS == .Linux {
+		return linux_init(w, h, title)
 	} else when IS_WEB_TARGET {
 		return web_init(c.int(w), c.int(h), title)
 	}
@@ -333,6 +335,8 @@ platform_shutdown :: proc() {
 		mac_shutdown()
 	} else when ODIN_OS == .Windows {
 		win_shutdown()
+	} else when ODIN_OS == .Linux {
+		linux_shutdown()
 	} else when IS_WEB_TARGET {
 		web_shutdown()
 	}
@@ -343,6 +347,8 @@ platform_get_framebuffer :: proc() -> ^Surface {
 		return mac_get_framebuffer()
 	} else when ODIN_OS == .Windows {
 		return win_get_framebuffer()
+	} else when ODIN_OS == .Linux {
+		return linux_get_framebuffer()
 	} else when IS_WEB_TARGET {
 		return web_get_framebuffer()
 	}
@@ -354,6 +360,8 @@ platform_present :: proc() {
 		mac_present()
 	} else when ODIN_OS == .Windows {
 		win_present()
+	} else when ODIN_OS == .Linux {
+		linux_present()
 	} else when IS_WEB_TARGET {
 		web_present()
 	}
@@ -364,6 +372,8 @@ platform_is_renderable :: proc() -> bool {
 		return mac_is_renderable()
 	} else when ODIN_OS == .Windows {
 		return win_is_renderable()
+	} else when ODIN_OS == .Linux {
+		return linux_is_renderable()
 	} else when IS_WEB_TARGET {
 		return web_is_renderable()
 	}
@@ -375,6 +385,8 @@ platform_poll_event :: proc(out: ^Event) -> bool {
 		return mac_poll_event(out)
 	} else when ODIN_OS == .Windows {
 		return win_poll_event(out)
+	} else when ODIN_OS == .Linux {
+		return linux_poll_event(out)
 	} else when IS_WEB_TARGET {
 		return web_poll_event(out)
 	}

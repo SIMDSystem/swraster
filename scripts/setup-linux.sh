@@ -1,0 +1,65 @@
+#!/bin/sh
+# Linux host bootstrap (x86-64; tested on Ubuntu 22.04 under WSL2/WSLg): vendors
+# the toolchains the linux-* lanes need under tools/ (gitignored, like the
+# other hosts) and installs Rust per-user via rustup. Run at the repo root:
+#
+#   sh scripts/setup-linux.sh
+#   make            # = make linux-all -> build/linux/<lang>/bin/raster
+#
+# Needs only the distro's X11 development headers (libx11-dev) and python3;
+# no system C/C++ compiler is used (zig builds everything). Idempotent.
+set -e
+
+ZIG_VERSION=0.16.0
+ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+ODIN_RELEASE=dev-2026-09
+EIGEN_VERSION=5.0.1
+
+cd "$(dirname "$0")/.."
+mkdir -p tools/dl
+DL=tools/dl
+
+fetch() { # fetch <url> <out>
+	[ -s "$2" ] || { echo "  downloading $(basename "$2")..."; curl -sSL -o "$2" "$1"; }
+}
+
+# --- X11 headers (the only system dependency) -------------------------------
+[ -f /usr/include/X11/Xlib.h ] || { echo "Error: X11 headers missing (Debian/Ubuntu: sudo apt install libx11-dev)"; exit 1; }
+
+# --- zig (exact version the other hosts vendor, so codegen matches) ---------
+ZIG_DIR=tools/zig-toolchain/zig-x86_64-linux-$ZIG_VERSION
+if [ ! -x "$ZIG_DIR/zig" ]; then
+	echo "zig $ZIG_VERSION"
+	fetch "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" "$DL/zig-linux.tar.xz"
+	echo "$ZIG_SHA256  $DL/zig-linux.tar.xz" | sha256sum -c - >/dev/null
+	mkdir -p tools/zig-toolchain
+	tar xJf "$DL/zig-linux.tar.xz" -C tools/zig-toolchain
+fi
+"$ZIG_DIR/zig" version
+
+# --- odin (nightly release; tools/odin is the Windows one) -------------------
+if [ ! -x tools/odin-linux/odin ]; then
+	echo "odin $ODIN_RELEASE"
+	fetch "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-linux-amd64-$ODIN_RELEASE.tar.gz" "$DL/odin-linux.tar.gz"
+	rm -rf tools/odin-linux && mkdir -p tools/odin-linux
+	tar xzf "$DL/odin-linux.tar.gz" -C tools/odin-linux --strip-components=1
+fi
+tools/odin-linux/odin version
+
+# --- eigen (header-only; shared with the Windows host) -----------------------
+if [ ! -f tools/eigen/Eigen/Dense ]; then
+	echo "eigen $EIGEN_VERSION"
+	fetch "https://gitlab.com/libeigen/eigen/-/archive/$EIGEN_VERSION/eigen-$EIGEN_VERSION.tar.gz" "$DL/eigen.tar.gz"
+	rm -rf tools/eigen "tools/eigen-$EIGEN_VERSION"
+	tar xzf "$DL/eigen.tar.gz" -C tools && mv "tools/eigen-$EIGEN_VERSION" tools/eigen
+fi
+
+# --- Rust (stable; the Linux lane links through zig cc) ----------------------
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+	echo "rustup"
+	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+fi
+"$HOME/.cargo/bin/rustc" -vV | sed -n '1p;/^host/p'
+
+echo
+echo "Linux toolchain ready. Next: make   (or make linux-cpp | linux-zig | linux-odin | linux-rust)"

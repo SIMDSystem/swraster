@@ -22,6 +22,13 @@ when ODIN_OS == .Darwin {
 		@(private="file")
 		GetModuleFileNameA :: proc "system" (module: rawptr, buf: [^]u8, cap: u32) -> u32 ---
 	}
+} else when ODIN_OS == .Linux {
+	// /proc/self/exe.
+	foreign import libc_exe "system:c"
+	foreign libc_exe {
+		@(private="file")
+		readlink :: proc "c" (path: cstring, buf: [^]u8, size: c.size_t) -> c.ssize_t ---
+	}
 }
 
 Worker_Ctx :: struct {
@@ -38,6 +45,10 @@ executable_path :: proc(buf: []u8) -> string {
 	} else when ODIN_OS == .Windows {
 		n := GetModuleFileNameA(nil, &buf[0], u32(len(buf)))
 		if n == 0 || int(n) >= len(buf) do return ""
+		return string(buf[:n])
+	} else when ODIN_OS == .Linux {
+		n := readlink("/proc/self/exe", &buf[0], c.size_t(len(buf) - 1))
+		if n <= 0 do return ""
 		return string(buf[:n])
 	} else {
 		return ""

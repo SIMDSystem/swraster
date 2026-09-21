@@ -33,6 +33,7 @@ const ShadowDepth = config.ShadowDepth;
 
 const is_mac = builtin.target.os.tag == .macos;
 const is_win = builtin.target.os.tag == .windows;
+const is_linux = builtin.target.os.tag == .linux;
 const is_web = builtin.target.os.tag == .emscripten;
 
 // Default panic/log pull in std.Io.Threaded + WasmAllocator, which don't
@@ -69,6 +70,8 @@ pub const std_options: std.Options = .{
 extern fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
 // Windows: ANSI, matching the libc fopen the loader opens paths with.
 extern "kernel32" fn GetModuleFileNameA(?*anyopaque, [*]u8, u32) callconv(.c) u32;
+// Linux: /proc/self/exe.
+extern fn readlink([*:0]const u8, [*]u8, usize) isize;
 
 fn tryLoad(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ?*Surface {
     const path = std.fmt.allocPrintSentinel(alloc, fmt, args, 0) catch return null;
@@ -86,6 +89,10 @@ fn executablePath(buf: []u8) ?[]const u8 {
         const n = GetModuleFileNameA(null, buf.ptr, @intCast(buf.len));
         if (n == 0 or n >= buf.len) return null;
         return buf[0..n];
+    } else if (is_linux) {
+        const n = readlink("/proc/self/exe", buf.ptr, buf.len - 1);
+        if (n <= 0) return null;
+        return buf[0..@intCast(n)];
     } else {
         return null;
     }
