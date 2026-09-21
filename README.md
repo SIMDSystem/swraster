@@ -48,6 +48,17 @@ build/{apple,windows,linux,web}/<lang>/  build output (gitignored)
 
 Build hosts are **macOS on Apple Silicon** (every lane), **Windows x64** (the Windows and web lanes; see [Windows (native host)](#windows-native-host)) and **Linux x86-64** (the Linux lanes; see [Linux](#linux)).
 
+### Why every Windows and Linux lane uses Zig build tooling
+
+This is purely a build expediency, not a design dependency: the other ports need *a* C/C++ compiler and linker for Windows and Linux, and the Zig download happens to be the most convenient one. Any equivalent toolchain (LLVM-mingw, MSVC, gcc/clang) could take its place with Makefile changes only; nothing in the C++, Odin or Rust source depends on Zig.
+
+The Zig toolchain is therefore used in two unrelated roles, and only the first involves the Zig language:
+
+1. **The Zig port** is written in Zig and compiled by it.
+2. **The C/C++ toolchain for the Windows and Linux builds of every port.** The Zig download bundles clang/LLVM together with the Windows (mingw-w64) and Linux (glibc) C runtimes and libc++, so `zig cc` / `zig c++` is a complete C/C++ compiler and linker for those targets with nothing else to install: no Visual Studio, no gcc, and it cross-compiles Windows from macOS. The build uses it to compile Jolt Physics and the `joltc` wrapper once per platform (shared by all four ports), to compile the C++ port, and to link the Odin and Rust ports.
+
+No Zig-language code ends up in the C++, Odin or Rust binaries: Odin and Rust compile their own code with their own compilers and only hand the finished objects to `zig cc` to link, so that all four ports share one C++ runtime and one build of the physics library. macOS-native and web builds of the other ports do not use Zig at all (Apple clang and Emscripten respectively).
+
 On macOS, paths assume Homebrew at `/opt/homebrew`. Zig is vendored in `tools/`, so it does not need installing. Everything else is per-target:
 
 | Dependency | Needed for | Install |
