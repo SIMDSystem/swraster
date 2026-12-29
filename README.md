@@ -195,7 +195,8 @@ Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), a `build/windo
 | `S` | toggle the stats / thread-profiler overlay |
 | `F` | keep recording profiler intervals while paused |
 | `T` | watchdog: auto-pause + freeze on a long frame (overlay on) |
-| `Q` | toggle the 4-wide quad pixel path |
+| `I` | switch the raster back end between int16 fixed point and float32 (C++ port; `--float32` starts in float) |
+| `Q` | toggle the 4-wide quad pixel path (float32 back end) |
 | `B` | toggle the hard raster barrier (strict per-pass profiling) |
 | `-` / `=` | decrease / increase active worker count |
 | `[` / `]` | decrease / increase the T&L-preferred worker subset |

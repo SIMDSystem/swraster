@@ -1,6 +1,7 @@
 #include "draw.h"
 
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
@@ -96,7 +97,7 @@ void draw_pixel(uint8_t* pixels, int pitch, int x, int y, uint32_t color, int w,
     row[x] = color;
 }
 
-void draw_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_line_depth(uint8_t* pixels, int pitch, const DepthView& depth,
                      int x0, int y0, float z0, int x1, int y1, float z1,
                      uint32_t color, int w, int h) {
     // Pre-clip to screen rect; NDC z is linear in screen space.
@@ -124,9 +125,9 @@ void draw_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
     float z = z0, dz = (steps > 0) ? (z1 - z0) / steps : 0;
     while (true) {
         int idx = y0 * w + x0;
-        if (z < depth_buffer[idx]) {
+        if (depth.passes(idx, z)) {
             draw_pixel(pixels, pitch, x0, y0, color, w, h);
-            depth_buffer[idx] = z;
+            depth.write(idx, z);
         }
         if (x0 == x1 && y0 == y1) break;
         e2 = 2 * err;
@@ -136,7 +137,7 @@ void draw_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
     }
 }
 
-void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, const DepthView& depth,
                                   int x0, int y0, float z0, const Vector3f& p0_eye_in, float inv_w0,
                                   int x1, int y1, float z1, const Vector3f& p1_eye_in, float inv_w1,
                                   int w, int h, PixelFormat* format,
@@ -186,7 +187,7 @@ void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffe
 
     while (true) {
         size_t idx = (size_t)y0 * w + x0;
-        if (z < depth_buffer[idx]) {
+        if (depth.passes(idx, z)) {
             float t      = step * inv_steps;
             float a      = 1.0f - t;
             float inv_w  = inv_w0 * a + inv_w1 * t;
@@ -210,7 +211,7 @@ void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffe
             float illum = fminf(1.0f, 0.35f + direct * visibility);
             Pixel32* row_pixels = (Pixel32*)(pixels + y0 * pitch);
             row_pixels[x0] = pack_rgb_fast(format, (uint8_t)(255.0f * illum), (uint8_t)(255.0f * illum), 0);
-            depth_buffer[idx] = z;
+            depth.write(idx, z);
         }
         if (x0 == x1 && y0 == y1) break;
         e2 = 2 * err;
@@ -221,7 +222,7 @@ void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffe
     }
 }
 
-void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_spotlight_luminaire(uint8_t* pixels, int pitch, const DepthView& depth,
                               int screen_width, int screen_height, PixelFormat* format,
                               const Matrix4f& projection, const Vector3f& light_pos) {
     float lx, ly, lz;
@@ -250,7 +251,7 @@ void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
             size_t idx = (size_t)y * screen_width + x;
             // Strict in-front test, no bias: any positive NDC bias bled the
             // glare through occluding geometry.
-            if (lz >= depth_buffer[idx]) continue;
+            if (!depth.passes(idx, lz)) continue;
             float dx = (float)x + 0.5f - lx;
             float d2 = dx * dx + dy * dy;
             if (d2 > disk_radius * disk_radius) continue;
@@ -265,6 +266,111 @@ std::atomic<bool> g_quad_path_enabled{true};
 
 // Main strip-clipped barycentric rasterizer; flat single function to keep the
 // inner loop predictable to the optimizer.
+// Mip level + anisotropic tap axis for the part of a triangle inside one tile.
+// Shared by the float and fixed-point back ends so both sample identically.
+TextureFootprint select_texture_footprint(const PackedTexture& texture, const RasterTriangleSetup& setup,
+                                          const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
+                                          int x_min, int x_max, int y_min, int y_max) {
+    TextureFootprint fp;
+    float A0 = setup.A0, B0 = setup.B0;
+    float A1 = setup.A1, B1 = setup.B1;
+    float A2 = setup.A2, B2 = setup.B2;
+    float u0_w = setup.u0_w, u1_w = setup.u1_w, u2_w = setup.u2_w;
+    float v0_w = setup.v0_w, v1_w = setup.v1_w, v2_w = setup.v2_w;
+    const PackedTextureLevel& base = texture.levels[0];
+    int mip_level = 0;
+    // Perspective-correct texture footprint, evaluated in tile-local space.
+    // The true u,v fields are hyperbolic: u(x,y) = Un(x,y)/Wd(x,y), where the
+    // premultiplied numerator Un = sum((u_i/w_i) * w_edge_i) and denominator
+    // Wd = sum((1/w_i) * w_edge_i) are both linear in screen (x,y), so their
+    // gradients are triangle constants. The Jacobian is evaluated by the
+    // quotient rule at the center of this tile's covered span, so a large
+    // receding triangle gets a sharper LOD in its near tiles and a coarser
+    // one in its far tiles instead of one whole-triangle footprint.
+    float iw0 = v0.inv_w, iw1 = v1.inv_w, iw2 = v2.inv_w;
+    float un_dx = u0_w * A0 + u1_w * A1 + u2_w * A2;
+    float un_dy = u0_w * B0 + u1_w * B1 + u2_w * B2;
+    float vn_dx = v0_w * A0 + v1_w * A1 + v2_w * A2;
+    float vn_dy = v0_w * B0 + v1_w * B1 + v2_w * B2;
+    float wd_dx = iw0  * A0 + iw1  * A1 + iw2  * A2;
+    float wd_dy = iw0  * B0 + iw1  * B1 + iw2  * B2;
+    float xc = 0.5f * (float)(x_min + x_max);
+    float yc = 0.5f * (float)(y_min + y_max);
+    float wc0 = A0 * xc + B0 * yc + setup.K0;
+    float wc1 = A1 * xc + B1 * yc + setup.K1;
+    float wc2 = A2 * xc + B2 * yc + setup.K2;
+    float wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
+    float major = 1.0f;
+    float minor = 1.0f;
+    float major_vec_u = 0.0f;
+    float major_vec_v = 0.0f;
+    if (fabsf(wd_c) > 0.000001f) {
+        float inv_wd_c = 1.0f / wd_c;
+        float uc = (u0_w * wc0 + u1_w * wc1 + u2_w * wc2) * inv_wd_c;
+        float vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
+        // Quotient rule d(N/D) = (N' - (N/D) D')/D, scaled to texel space.
+        float du_dx = (un_dx - uc * wd_dx) * inv_wd_c * base.w;
+        float du_dy = (un_dy - uc * wd_dy) * inv_wd_c * base.w;
+        float dv_dx = (vn_dx - vc * wd_dx) * inv_wd_c * base.h;
+        float dv_dy = (vn_dy - vc * wd_dy) * inv_wd_c * base.h;
+        // Cap the texel rates so squaring them twice below stays finite: a
+        // grazing triangle with 1/w near 0 at the tile center reaches +inf
+        // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+        constexpr float max_rate = 1.0e6f;
+        du_dx = fminf(fmaxf(du_dx, -max_rate), max_rate);
+        du_dy = fminf(fmaxf(du_dy, -max_rate), max_rate);
+        dv_dx = fminf(fmaxf(dv_dx, -max_rate), max_rate);
+        dv_dy = fminf(fmaxf(dv_dy, -max_rate), max_rate);
+
+        float a = du_dx * du_dx + du_dy * du_dy;
+        float b = du_dx * dv_dx + du_dy * dv_dy;
+        float c = dv_dx * dv_dx + dv_dy * dv_dy;
+        float trace        = a + c;
+        float disc         = sqrtf(fmaxf(0.0f, (a - c) * (a - c) + 4.0f * b * b));
+        float lambda_major = fmaxf(0.0f, 0.5f * (trace + disc));
+        float lambda_minor = fmaxf(0.0f, 0.5f * (trace - disc));
+        major = sqrtf(lambda_major);
+        minor = sqrtf(lambda_minor);
+
+        if (fabsf(b) > 0.000001f) {
+            major_vec_u = b;
+            major_vec_v = lambda_major - a;
+        } else if (a >= c) {
+            major_vec_u = 1.0f;
+            major_vec_v = 0.0f;
+        } else {
+            major_vec_u = 0.0f;
+            major_vec_v = 1.0f;
+        }
+        float vec_len = sqrtf(major_vec_u * major_vec_u + major_vec_v * major_vec_v);
+        if (vec_len > 0.000001f) {
+            major_vec_u /= vec_len;
+            major_vec_v /= vec_len;
+        }
+    }
+
+    float lod_footprint = major;
+    if (major > 1.0f && minor > 0.0f) {
+        float aniso = major / fmaxf(minor, 0.0001f);
+        if (aniso > 1.5f) {
+            float filtered_major = fminf(major, fmaxf(minor, 1.0f) * 4.0f);
+            lod_footprint = fmaxf(minor, 1.0f);
+            fp.taps   = std::min(4, std::max(2, (int)ceilf(filtered_major / lod_footprint)));
+            fp.axis_u = major_vec_u * filtered_major / (float)base.w;
+            fp.axis_v = major_vec_v * filtered_major / (float)base.h;
+        }
+    }
+    if (lod_footprint > 1.0f) {
+        // floor(log2(f) + 0.5) is the exponent of f * sqrt(2). Finite: see max_rate.
+        float scaled = lod_footprint * 1.41421356f;
+        uint32_t bits;
+        memcpy(&bits, &scaled, sizeof(bits));
+        mip_level = std::min((int)(bits >> 23) - 127, (int)texture.levels.size() - 1);
+    }
+    fp.level = &texture.levels[mip_level];
+    return fp;
+}
+
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
                                      float* normal_buffer, float* linear_z,
                                      int screen_width, int screen_height,
@@ -331,97 +437,11 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     float aniso_axis_v = 0.0f;
     int   aniso_taps   = 1;
     if (has_texture) {
-        const PackedTextureLevel& base = texture->levels[0];
-        int mip_level = 0;
-        // Perspective-correct texture footprint, evaluated in tile-local space.
-        // The true u,v fields are hyperbolic: u(x,y) = Un(x,y)/Wd(x,y), where the
-        // premultiplied numerator Un = sum((u_i/w_i) * w_edge_i) and denominator
-        // Wd = sum((1/w_i) * w_edge_i) are both linear in screen (x,y), so their
-        // gradients are triangle constants. The Jacobian is evaluated by the
-        // quotient rule at the center of this tile's covered span, so a large
-        // receding triangle gets a sharper LOD in its near tiles and a coarser
-        // one in its far tiles instead of one whole-triangle footprint.
-        float iw0 = v0.inv_w, iw1 = v1.inv_w, iw2 = v2.inv_w;
-        float un_dx = u0_w * A0 + u1_w * A1 + u2_w * A2;
-        float un_dy = u0_w * B0 + u1_w * B1 + u2_w * B2;
-        float vn_dx = v0_w * A0 + v1_w * A1 + v2_w * A2;
-        float vn_dy = v0_w * B0 + v1_w * B1 + v2_w * B2;
-        float wd_dx = iw0  * A0 + iw1  * A1 + iw2  * A2;
-        float wd_dy = iw0  * B0 + iw1  * B1 + iw2  * B2;
-        float xc = 0.5f * (float)(x_min + x_max);
-        float yc = 0.5f * (float)(y_min + y_max);
-        float wc0 = A0 * xc + B0 * yc + setup->K0;
-        float wc1 = A1 * xc + B1 * yc + setup->K1;
-        float wc2 = A2 * xc + B2 * yc + setup->K2;
-        float wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
-        float major = 1.0f;
-        float minor = 1.0f;
-        float major_vec_u = 0.0f;
-        float major_vec_v = 0.0f;
-        if (fabsf(wd_c) > 0.000001f) {
-            float inv_wd_c = 1.0f / wd_c;
-            float uc = (u0_w * wc0 + u1_w * wc1 + u2_w * wc2) * inv_wd_c;
-            float vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
-            // Quotient rule d(N/D) = (N' - (N/D) D')/D, scaled to texel space.
-            float du_dx = (un_dx - uc * wd_dx) * inv_wd_c * base.w;
-            float du_dy = (un_dy - uc * wd_dy) * inv_wd_c * base.w;
-            float dv_dx = (vn_dx - vc * wd_dx) * inv_wd_c * base.h;
-            float dv_dy = (vn_dy - vc * wd_dy) * inv_wd_c * base.h;
-            // Cap the texel rates so squaring them twice below stays finite: a
-            // grazing triangle with 1/w near 0 at the tile center reaches +inf
-            // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
-            constexpr float max_rate = 1.0e6f;
-            du_dx = fminf(fmaxf(du_dx, -max_rate), max_rate);
-            du_dy = fminf(fmaxf(du_dy, -max_rate), max_rate);
-            dv_dx = fminf(fmaxf(dv_dx, -max_rate), max_rate);
-            dv_dy = fminf(fmaxf(dv_dy, -max_rate), max_rate);
-
-            float a = du_dx * du_dx + du_dy * du_dy;
-            float b = du_dx * dv_dx + du_dy * dv_dy;
-            float c = dv_dx * dv_dx + dv_dy * dv_dy;
-            float trace        = a + c;
-            float disc         = sqrtf(fmaxf(0.0f, (a - c) * (a - c) + 4.0f * b * b));
-            float lambda_major = fmaxf(0.0f, 0.5f * (trace + disc));
-            float lambda_minor = fmaxf(0.0f, 0.5f * (trace - disc));
-            major = sqrtf(lambda_major);
-            minor = sqrtf(lambda_minor);
-
-            if (fabsf(b) > 0.000001f) {
-                major_vec_u = b;
-                major_vec_v = lambda_major - a;
-            } else if (a >= c) {
-                major_vec_u = 1.0f;
-                major_vec_v = 0.0f;
-            } else {
-                major_vec_u = 0.0f;
-                major_vec_v = 1.0f;
-            }
-            float vec_len = sqrtf(major_vec_u * major_vec_u + major_vec_v * major_vec_v);
-            if (vec_len > 0.000001f) {
-                major_vec_u /= vec_len;
-                major_vec_v /= vec_len;
-            }
-        }
-
-        float lod_footprint = major;
-        if (major > 1.0f && minor > 0.0f) {
-            float aniso = major / fmaxf(minor, 0.0001f);
-            if (aniso > 1.5f) {
-                float filtered_major = fminf(major, fmaxf(minor, 1.0f) * 4.0f);
-                lod_footprint = fmaxf(minor, 1.0f);
-                aniso_taps   = std::min(4, std::max(2, (int)ceilf(filtered_major / lod_footprint)));
-                aniso_axis_u = major_vec_u * filtered_major / (float)base.w;
-                aniso_axis_v = major_vec_v * filtered_major / (float)base.h;
-            }
-        }
-        if (lod_footprint > 1.0f) {
-            // Clamp in float, then convert: out-of-range (int) is INT_MIN on x86
-            // but saturates on ARM, so an int-side clamp alone is not portable.
-            float max_level = (float)((int)texture->levels.size() - 1);
-            mip_level = (int)fminf(log2f(lod_footprint) + 0.5f, max_level);
-        }
-        const PackedTextureLevel& level = texture->levels[mip_level];
-        tex_level = &level;
+        TextureFootprint fp = select_texture_footprint(*texture, *setup, v0, v1, v2, x_min, x_max, y_min, y_max);
+        tex_level    = fp.level;
+        aniso_axis_u = fp.axis_u;
+        aniso_axis_v = fp.axis_v;
+        aniso_taps   = fp.taps;
     }
     // Shared Lit back-end for one pixel; called per-pixel (scalar) and per-lane
     // (quad) so both paths produce identical output.

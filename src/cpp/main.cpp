@@ -127,6 +127,9 @@ int main(int argc, char** argv) {
     // ----- 1. Threadperf config / log -----
     init_thread_counts();
     ThreadPerfSearch thread_perf = make_thread_perf_search(argc, argv);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--float32") == 0) raster_fixed_point.store(false);
+    }
     active_tl_job_thread_count     = NUM_TL_THREADS;
     active_raster_job_thread_count = NUM_RASTER_THREADS;
     if (thread_perf.enabled && !thread_perf.variants.empty()) {
@@ -327,6 +330,8 @@ int main(int argc, char** argv) {
     std::vector<float> depth_buffer((size_t)screen_width * (size_t)screen_height);
     std::vector<float> normal_buffer((size_t)screen_width * (size_t)screen_height * 3);
     std::vector<float> linear_z_buffer((size_t)screen_width * (size_t)screen_height);
+    std::vector<uint16_t> fixed_depth_buffer((size_t)screen_width * (size_t)screen_height, FIXED_DEPTH_SKY);
+    std::vector<int16_t> fixed_normal_buffer((size_t)screen_width * (size_t)screen_height * 3);
     std::vector<ShadowDepth> shadow_depth_buffers[2];
     shadow_depth_buffers[0].resize(SHADOW_MAP_SIZE * SHADOW_MAP_SIZE);
     shadow_depth_buffers[1].resize(SHADOW_MAP_SIZE * SHADOW_MAP_SIZE);
@@ -390,6 +395,8 @@ int main(int argc, char** argv) {
     ctx.depth_buffer          = &depth_buffer;
     ctx.normal_buffer         = &normal_buffer;
     ctx.linear_z_buffer       = &linear_z_buffer;
+    ctx.fixed_depth_buffer    = &fixed_depth_buffer;
+    ctx.fixed_normal_buffer   = &fixed_normal_buffer;
 
     ctx.tl_shared              = &tl_shared;
     ctx.tl_thread_outputs      = &tl_thread_outputs;

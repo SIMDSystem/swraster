@@ -16,6 +16,9 @@ struct PackedTextureLevel {
     int                   w   = 0;
     int                   h   = 0;
     std::vector<uint32_t> rgb; // canonical 0x00RRGGBB
+    // Same texels with column 0 repeated at the end of each row (stride w + 1), so
+    // the fixed-point sampler reads a wrapped pair with one unaligned 64-bit load.
+    std::vector<uint32_t> rgb_wrap;
 };
 
 struct PackedTexture {

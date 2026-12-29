@@ -90,6 +90,9 @@ struct RendererContext {
     std::vector<float>*       normal_buffer        = nullptr;
     // Linear eye depth (= 1/inv_w); SSAO reads it directly, no NDC->eye step.
     std::vector<float>*       linear_z_buffer      = nullptr;
+    // Fixed-point path: 16-bit linear depth and Q15 normal planes (raster_fixed.h).
+    std::vector<uint16_t>*    fixed_depth_buffer   = nullptr;
+    std::vector<int16_t>*     fixed_normal_buffer  = nullptr;
 
     // ----- T&L worker IO -----
     TLSharedData*                tl_shared            = nullptr;

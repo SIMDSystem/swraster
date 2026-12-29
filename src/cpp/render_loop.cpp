@@ -392,6 +392,10 @@ void run_render_loop(RendererContext& ctx) {
                         bool was = g_quad_path_enabled.load(std::memory_order_relaxed);
                         g_quad_path_enabled.store(!was, std::memory_order_relaxed);
                     }
+                    if (event.key == 'i' || event.key == 'I') {
+                        bool was = raster_fixed_point.load(std::memory_order_relaxed);
+                        raster_fixed_point.store(!was, std::memory_order_relaxed);
+                    }
                     if (event.key == 'b' || event.key == 'B') {
                         bool was = raster_hard_barrier.load(std::memory_order_relaxed);
                         raster_hard_barrier.store(!was, std::memory_order_relaxed);
@@ -736,6 +740,14 @@ void run_render_loop(RendererContext& ctx) {
             rs.cone_buf_read           = &ctx.cone_buffers         [raster_buf_idx];
             rs.depth_write_enabled     = true;
             rs.frame_index             = (uint32_t)frame_num;
+            rs.fixed_point             = raster_fixed_point.load(std::memory_order_relaxed);
+            rs.fixed.pixels            = pixels;
+            rs.fixed.pitch             = pitch;
+            rs.fixed.depth             = ctx.fixed_depth_buffer->data();
+            rs.fixed.normal            = ctx.fixed_normal_buffer->data();
+            rs.fixed.width             = ctx.screen_width;
+            rs.fixed.height            = ctx.screen_height;
+            rs.fixed.format            = fb->format;
         }
 
         // Freeze the profiler snapshot on pause (unless 'F' overrides).
@@ -806,8 +818,18 @@ void run_render_loop(RendererContext& ctx) {
         wait_for_main_thread_predicate([] {
             return raster_pass.load(std::memory_order_acquire) >= RASTER_PASS_COUNT;
         });
+        DepthView depth_view;
+        if (do_raster && ctx.raster_shared[raster_buf_idx].fixed_point) {
+            const Matrix4f& p = ctx.projection_buffers[raster_buf_idx];
+            depth_view.linear = ctx.fixed_depth_buffer->data();
+            depth_view.p22    = p(2, 2);
+            depth_view.p23    = p(2, 3);
+            depth_view.scale  = FIXED_DEPTH_SCALE;
+        } else {
+            depth_view.ndc = ctx.depth_buffer->data();
+        }
         if (do_raster && ctx.raster_shared[raster_buf_idx].use_spotlight) {
-            draw_spotlight_luminaire(pixels, pitch, ctx.depth_buffer->data(),
+            draw_spotlight_luminaire(pixels, pitch, depth_view,
                                      ctx.screen_width, ctx.screen_height, fb->format,
                                      ctx.projection_buffers[raster_buf_idx],
                                      ctx.raster_shared[raster_buf_idx].light_pos);
@@ -856,7 +878,7 @@ void run_render_loop(RendererContext& ctx) {
                 if (visible[a] && visible[b2]) {
                     if (do_raster) {
                         const RasterSharedData& rs = ctx.raster_shared[raster_buf_idx];
-                        draw_lit_shadowed_line_depth(pixels, pitch, ctx.depth_buffer->data(),
+                        draw_lit_shadowed_line_depth(pixels, pitch, depth_view,
                                                      sx[a], sy[a], sz[a], eye_corners[a], invw[a],
                                                      sx[b2], sy[b2], sz[b2], eye_corners[b2], invw[b2],
                                                      ctx.screen_width, ctx.screen_height, fb->format,
@@ -866,7 +888,7 @@ void run_render_loop(RendererContext& ctx) {
                                                      ctx.shadow_matrix_buffers[raster_buf_idx]);
                     } else {
                         uint32_t wire_color = pack_rgb_fast(fb->format, 255, 255, 0);
-                        draw_line_depth(pixels, pitch, ctx.depth_buffer->data(),
+                        draw_line_depth(pixels, pitch, depth_view,
                                         sx[a], sy[a], sz[a], sx[b2], sy[b2], sz[b2],
                                         wire_color, ctx.screen_width, ctx.screen_height);
                     }
@@ -878,7 +900,8 @@ void run_render_loop(RendererContext& ctx) {
         ctx.fps_counter->draw(pixels, pitch, fb->w, fb->format);
         {
             char label[32];
-            snprintf(label, sizeof(label), "CPP %d/%d", pool_active, k_eff);
+            const bool fixed = do_raster && ctx.raster_shared[raster_buf_idx].fixed_point;
+            snprintf(label, sizeof(label), "CPP %d/%d %s", pool_active, k_eff, fixed ? "I16" : "F32");
             draw_text(pixels, pitch, 20, 20, label, 255, 255, 255, fb->format);
         }
 

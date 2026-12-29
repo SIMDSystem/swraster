@@ -89,7 +89,7 @@ CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -march=native -mtune=native -fl
 LDFLAGS = -flto=thin -O3 -march=native -fomit-frame-pointer
 TARGET = $(CPP_BUILD_DIR)/bin/raster
 APP_NAME = $(CPP_BUILD_DIR)/Raster.app
-SRC_NAMES = main.cpp geometry.cpp platform.cpp pixel.cpp texture.cpp clip.cpp shadow.cpp draw.cpp threading.cpp physics_setup.cpp physics_pipeline.cpp scene.cpp tl_worker.cpp raster_worker.cpp pool_worker.cpp render_loop.cpp thread_profiler.cpp
+SRC_NAMES = main.cpp geometry.cpp platform.cpp pixel.cpp texture.cpp clip.cpp shadow.cpp draw.cpp threading.cpp physics_setup.cpp physics_pipeline.cpp scene.cpp tl_worker.cpp raster_worker.cpp raster_fixed.cpp ssao_fixed.cpp pool_worker.cpp render_loop.cpp thread_profiler.cpp
 SOURCES = $(addprefix $(SRC_DIR)/,$(SRC_NAMES))
 NATIVE_SOURCES = $(SOURCES) $(SRC_DIR)/platform_mac.mm
 NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework CoreGraphics -framework IOSurface
@@ -622,7 +622,11 @@ WIN_ZIG_TGT  = -target x86_64-windows-gnu -mcpu=$(subst -,_,$(WIN_MARCH))
 WIN_CXX      = $(ZIG) c++ $(WIN_ZIG_TGT)
 WIN_AR       = $(ZIG) ar
 WIN_INC      = -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR)
-WIN_DEFS     = -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM -D_USE_MATH_DEFINES
+# HWY_DISABLE_PCLMUL_AES: x86-64-v3 has AVX2 + FMA but not AES, and Highway will
+# not select its AVX2 target without AES unless told it is unused. Without this
+# the SIMD paths silently compile for SSSE3 (8 int16 lanes, no FMA).
+HWY_X86_DEFS = -DHWY_DISABLE_PCLMUL_AES
+WIN_DEFS     = $(HWY_X86_DEFS) -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM -D_USE_MATH_DEFINES
 # Same optimization set as the macOS CXXFLAGS (-O3 + vectorize/unroll). The app
 # is a whole-program unity TU like the macOS clang-23 lane: ThinLTO through
 # zig's lld on COFF loses the mingw libm objects (undefined frexpf at link).
@@ -790,7 +794,7 @@ LINUX_ZIG_TGT  = -target x86_64-linux-gnu -mcpu=$(subst -,_,$(LINUX_MARCH))
 LINUX_CXX      = $(ZIG) c++ $(LINUX_ZIG_TGT)
 LINUX_AR       = $(ZIG) ar
 LINUX_INC      = -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -idirafter $(LINUX_SYS_INC)
-LINUX_DEFS     = -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
+LINUX_DEFS     = $(HWY_X86_DEFS) -DNDEBUG -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 LINUX_CXXFLAGS = -std=c++17 -O3 -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
   -Wno-nullability-completeness $(LINUX_INC) $(LINUX_DEFS)
 LINUX_LIBS     = -L$(LINUX_SYS_LIB) -lX11

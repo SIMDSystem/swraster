@@ -18,6 +18,7 @@
 #include "shadow.h"
 #include "texture.h"
 #include "keysort.h"
+#include "raster_fixed.h"
 
 struct CubeInstance;
 
@@ -171,4 +172,8 @@ struct RasterSharedData {
     uint32_t frame_index; // SSAO temporal jitter
     // Pre-T&L'd cone fan from the previous frame; !valid when spotlight is off.
     const LuminaireConeBuffer* cone_buf_read;
+    // int16 back end instead of float32 for every raster pass of this frame. Set
+    // once at publish: the two paths keep separate depth and normal buffers.
+    bool        fixed_point = false;
+    FixedTarget fixed;
 };

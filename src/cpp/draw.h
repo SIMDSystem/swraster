@@ -12,6 +12,22 @@
 
 struct LuminaireConeBuffer;
 
+// Depth buffer as seen by the overlays main draws after raster: NDC float from
+// the float32 path, or 16-bit linear eye depth from the fixed-point path.
+struct DepthView {
+    float*    ndc    = nullptr;
+    uint16_t* linear = nullptr;
+    float     p22 = 0.0f, p23 = 0.0f, scale = 0.0f;   // projection terms, steps per unit
+
+    // Eye depth in buffer steps from NDC z: z = -p22 + p23 / depth.
+    float steps(float z) const { return scale * p23 / (z + p22); }
+    bool  passes(size_t i, float z) const { return linear ? steps(z) < (float)linear[i] : z < ndc[i]; }
+    void  write(size_t i, float z) const {
+        if (linear) linear[i] = (uint16_t)fminf(steps(z), 65534.0f);
+        else        ndc[i] = z;
+    }
+};
+
 // Q-key A/B toggle: force the scalar path instead of the 4-wide quad path.
 extern std::atomic<bool> g_quad_path_enabled;
 
@@ -53,6 +69,16 @@ RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,
                                                 const VertexVaryings& v2,
                                                 int screen_width, int screen_height);
 
+// Texture level and anisotropic tap axis (in uv) chosen per triangle per tile.
+struct TextureFootprint {
+    const PackedTextureLevel* level = nullptr;
+    float axis_u = 0.0f, axis_v = 0.0f;
+    int   taps   = 1;
+};
+TextureFootprint select_texture_footprint(const PackedTexture& texture, const RasterTriangleSetup& setup,
+                                          const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
+                                          int x_min, int x_max, int y_min, int y_max);
+
 // Single-pixel utility used by debug overlays.
 void draw_pixel(uint8_t* pixels, int pitch, int x, int y, uint32_t color, int w, int h);
 
@@ -86,11 +112,11 @@ static inline bool clip_line_to_rect(float x0, float y0, float x1, float y1,
 }
 
 // Depth-tested Bresenham line drawers; each pre-clips to its drawable rect.
-void draw_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_line_depth(uint8_t* pixels, int pitch, const DepthView& depth,
                      int x0, int y0, float z0, int x1, int y1, float z1,
                      uint32_t color, int w, int h);
 
-void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, const DepthView& depth,
                                   int x0, int y0, float z0,
                                   const Eigen::Vector3f& p0_eye, float inv_w0,
                                   int x1, int y1, float z1,
@@ -103,7 +129,7 @@ void draw_lit_shadowed_line_depth(uint8_t* pixels, int pitch, float* depth_buffe
                                   const Eigen::Matrix4f& shadow_matrix);
 
 // Soft additive disk for the spotlight bulb; depth-tested, not depth-writing.
-void draw_spotlight_luminaire(uint8_t* pixels, int pitch, float* depth_buffer,
+void draw_spotlight_luminaire(uint8_t* pixels, int pitch, const DepthView& depth,
                               int screen_width, int screen_height, PixelFormat* format,
                               const Eigen::Matrix4f& projection,
                               const Eigen::Vector3f& light_pos);

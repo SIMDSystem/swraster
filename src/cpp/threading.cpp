@@ -29,6 +29,7 @@ std::atomic<int>       g_tl_workers{0};                // set in init_thread_cou
 std::atomic<int> raster_pass{RASTER_PASS_COUNT};
 std::atomic<int> raster_pass_tiles_done[RASTER_PASS_COUNT] = {};
 std::atomic<bool> raster_hard_barrier{false};
+std::atomic<bool>      raster_fixed_point{true};
 
 std::mutex              mtx_main;
 std::condition_variable cv_main;

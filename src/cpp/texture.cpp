@@ -92,5 +92,14 @@ std::unique_ptr<PackedTexture> make_packed_texture(Surface* src) {
         }
         tex->levels.push_back(std::move(next));
     }
+    for (PackedTextureLevel& level : tex->levels) {
+        level.rgb_wrap.resize((size_t)(level.w + 1) * level.h);
+        for (int y = 0; y < level.h; y++) {
+            const uint32_t* src = level.rgb.data() + (size_t)y * level.w;
+            uint32_t*       dst = level.rgb_wrap.data() + (size_t)y * (level.w + 1);
+            std::copy(src, src + level.w, dst);
+            dst[level.w] = src[0];
+        }
+    }
     return tex;
 }

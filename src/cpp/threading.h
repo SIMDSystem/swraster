@@ -53,6 +53,8 @@ extern std::atomic<int> raster_pass_tiles_done[RASTER_PASS_COUNT];
 // Color's tail, Luminaire into SSAO's); when true each pass drains fully before
 // the next, for strictly-ordered profiling.
 extern std::atomic<bool> raster_hard_barrier;
+// I-key toggle: int16 raster back end (true) or float32 (false); read once per frame.
+extern std::atomic<bool> raster_fixed_point;
 
 // ---------------------------------------------------------------------------
 // Main-thread wakeup

@@ -69,6 +69,12 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
             std::fill(pixel_buffer + (size_t)y * pixels_per_row + x_min,
                       pixel_buffer + (size_t)y * pixels_per_row + x_max + 1,
                       rs.clear_color);
+            if (rs.fixed_point) {
+                std::fill(rs.fixed.depth + (size_t)y * rs.screen_width + x_min,
+                          rs.fixed.depth + (size_t)y * rs.screen_width + x_max + 1,
+                          FIXED_DEPTH_SKY);
+                continue;
+            }
             std::fill(rs.depth_buffer + (size_t)y * rs.screen_width + x_min,
                       rs.depth_buffer + (size_t)y * rs.screen_width + x_max + 1,
                       1.0f);
@@ -77,7 +83,17 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                       LINEAR_Z_SKY);
         }
 
+        FixedLighting fixed_light;
+        if (rs.fixed_point) {
+            fixed_light = {rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight,
+                           rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size};
+        }
         auto draw_color_tri = [&](const RenderTriangle& tri, bool depth_write) {
+            if (rs.fixed_point) {
+                draw_triangle_fixed(rs.fixed, fixed_light, tri.v0, tri.v1, tri.v2, tri.rgb_setup, tri.texture,
+                                    x_min, x_max, y_min, y_max, depth_write);
+                return;
+            }
             draw_triangle_barycentric_strip(rs.pixels, rs.pitch,
                                             rs.depth_buffer, rs.normal_buffer, rs.linear_z,
                                             rs.screen_width, rs.screen_height,
@@ -130,7 +146,10 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
         Uint64 c0 = Platform::ThreadCpuNs();
         int x_min, x_max, y_min, y_max;
         cs_tile_rect(tile_col, strip_idx, x_min, x_max, y_min, y_max);
-        if (ENABLE_SSAO) {
+        if (ENABLE_SSAO && rs.fixed_point) {
+            apply_ssao_fixed(rs.fixed, x_min, x_max, y_min, y_max, rs.frame_index,
+                             rs.projection(0, 0), rs.projection(1, 1));
+        } else if (ENABLE_SSAO) {
             apply_ssao_strip(rs.pixels, rs.pitch, rs.linear_z, rs.normal_buffer,
                              rs.screen_width, rs.screen_height, rs.format,
                              x_min, x_max, y_min, y_max, rs.frame_index,
@@ -150,11 +169,16 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
         tile_span(rs.screen_width,  X,     tile_col, x_min, x_max);
         tile_span(rs.screen_height, R * 2, fstrip,   y_min, y_max);
         if (rs.use_spotlight && rs.cone_buf_read && rs.cone_buf_read->valid) {
-            draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer,
-                                      rs.screen_width, rs.screen_height,
-                                      rs.format, *rs.cone_buf_read,
-                                      rs.light_pos, rs.spot_dir, rs.spot_outer_cos,
-                                      x_min, x_max, y_min, y_max);
+            if (rs.fixed_point) {
+                draw_cone_fixed(rs.fixed, *rs.cone_buf_read, rs.light_pos, rs.spot_dir,
+                                x_min, x_max, y_min, y_max);
+            } else {
+                draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer,
+                                          rs.screen_width, rs.screen_height,
+                                          rs.format, *rs.cone_buf_read,
+                                          rs.light_pos, rs.spot_dir, rs.spot_outer_cos,
+                                          x_min, x_max, y_min, y_max);
+            }
         }
         Uint64 c1 = Platform::ThreadCpuNs();
         profiler_record_raster(*ctx.profiler, worker_id, t0, Platform::PerfCounter(),
@@ -330,6 +354,11 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                     if (shadow_vertex_from_varying(tri.v0, sv0) &&
                         shadow_vertex_from_varying(tri.v1, sv1) &&
                         shadow_vertex_from_varying(tri.v2, sv2)) {
+                        if (rs.fixed_point) {
+                            draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, sv0, sv1, sv2,
+                                                       x_min, x_max, y_min, y_max, tri.shadow_screendoor_mask);
+                            return;
+                        }
                         draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size,
                                                    sv0, sv1, sv2,
                                                    x_min, x_max, y_min, y_max,
