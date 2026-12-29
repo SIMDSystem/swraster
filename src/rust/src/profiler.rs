@@ -65,7 +65,8 @@ pub struct Profiler {
 
 #[inline]
 fn perf_ms(start: u64, end: u64) -> f64 {
-    end.saturating_sub(start) as f64 * 1.0e-6
+    // Signed: draw_lane passes intervals that began before the panel's left edge.
+    end.wrapping_sub(start) as i64 as f64 * 1.0e-6
 }
 
 impl Profiler {

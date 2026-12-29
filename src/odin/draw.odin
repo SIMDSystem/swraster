@@ -538,10 +538,14 @@ draw_triangle_barycentric_strip :: proc(
 			bw := f32(base.w); bh := f32(base.h)
 			uc := (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c
 			vc := (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c
-			du_dx := (un_dx - uc * wd_dx) * inv_wd_c * bw
-			du_dy := (un_dy - uc * wd_dy) * inv_wd_c * bw
-			dv_dx := (vn_dx - vc * wd_dx) * inv_wd_c * bh
-			dv_dy := (vn_dy - vc * wd_dy) * inv_wd_c * bh
+			// Cap the texel rates so squaring them twice below stays finite: a
+			// grazing triangle with 1/w near 0 at the tile center reaches +inf
+			// otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+			MAX_RATE :: f32(1.0e6)
+			du_dx := clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
+			du_dy := clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
+			dv_dx := clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
+			dv_dy := clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
 			a := du_dx * du_dx + du_dy * du_dy
 			b := du_dx * dv_dx + du_dy * dv_dy
 			c := dv_dx * dv_dx + dv_dy * dv_dy
@@ -575,10 +579,8 @@ draw_triangle_barycentric_strip :: proc(
 			}
 		}
 		if lod_footprint > 1.0 {
-			// Clamp in float, then convert. A grazing triangle whose tile centre
-			// lands near 1/w = 0 overflows the footprint to +inf, and i32(inf) is
-			// out of range (INT_MIN on x86, saturated on ARM): an int-side upper
-			// clamp alone indexes levels[INT_MIN] on x86.
+			// Clamp in float, then convert: an out-of-range i32() is INT_MIN on
+			// x86 but saturates on ARM, so an int-side clamp alone is not portable.
 			max_level := f32(len(texture.levels) - 1)
 			mip_level = i32(min(math.log2(lod_footprint) + 0.5, max_level))
 		}

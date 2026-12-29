@@ -367,6 +367,14 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
             float du_dy = (un_dy - uc * wd_dy) * inv_wd_c * base.w;
             float dv_dx = (vn_dx - vc * wd_dx) * inv_wd_c * base.h;
             float dv_dy = (vn_dy - vc * wd_dy) * inv_wd_c * base.h;
+            // Cap the texel rates so squaring them twice below stays finite: a
+            // grazing triangle with 1/w near 0 at the tile center reaches +inf
+            // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+            constexpr float max_rate = 1.0e6f;
+            du_dx = fminf(fmaxf(du_dx, -max_rate), max_rate);
+            du_dy = fminf(fmaxf(du_dy, -max_rate), max_rate);
+            dv_dx = fminf(fmaxf(dv_dx, -max_rate), max_rate);
+            dv_dy = fminf(fmaxf(dv_dy, -max_rate), max_rate);
 
             float a = du_dx * du_dx + du_dy * du_dy;
             float b = du_dx * dv_dx + du_dy * dv_dy;
@@ -407,10 +415,8 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
             }
         }
         if (lod_footprint > 1.0f) {
-            // Clamp in float, then convert. A grazing triangle whose tile centre
-            // lands near 1/w = 0 overflows the footprint to +inf, and (int)inf is
-            // INT_MIN on x86 (cvttss2si's integer indefinite) but saturates on
-            // ARM: an int-side upper clamp alone reads levels[INT_MIN] on x86.
+            // Clamp in float, then convert: out-of-range (int) is INT_MIN on x86
+            // but saturates on ARM, so an int-side clamp alone is not portable.
             float max_level = (float)((int)texture->levels.size() - 1);
             mip_level = (int)fminf(log2f(lod_footprint) + 0.5f, max_level);
         }

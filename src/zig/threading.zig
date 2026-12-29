@@ -96,7 +96,8 @@ pub fn initThreadCounts() void {
 var inv_freq_ms: f64 = 0.0;
 pub fn perfMs(start: u64, end: u64) f64 {
     if (inv_freq_ms == 0.0) inv_freq_ms = 1000.0 / @as(f64, @floatFromInt(platform.perfFrequency()));
-    return @as(f64, @floatFromInt(end - start)) * inv_freq_ms;
+    // Signed: the profiler passes intervals that began before its left edge.
+    return @as(f64, @floatFromInt(@as(i64, @bitCast(end -% start)))) * inv_freq_ms;
 }
 
 pub fn processCpuMs() f64 {

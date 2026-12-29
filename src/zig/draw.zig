@@ -702,10 +702,15 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
             const bh: f32 = @floatFromInt(base.h);
             const uc = (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c;
             const vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
-            const du_dx = (un_dx - uc * wd_dx) * inv_wd_c * bw;
-            const du_dy = (un_dy - uc * wd_dy) * inv_wd_c * bw;
-            const dv_dx = (vn_dx - vc * wd_dx) * inv_wd_c * bh;
-            const dv_dy = (vn_dy - vc * wd_dy) * inv_wd_c * bh;
+            // Cap the texel rates so squaring them twice below stays finite: a
+            // grazing triangle with 1/w near 0 at the tile center reaches +inf
+            // otherwise, which .optimized float mode lets LLVM assume away. Far
+            // beyond the coarsest mip, so the LOD is unchanged.
+            const max_rate: f32 = 1.0e6;
+            const du_dx = std.math.clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -max_rate, max_rate);
+            const du_dy = std.math.clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -max_rate, max_rate);
+            const dv_dx = std.math.clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -max_rate, max_rate);
+            const dv_dy = std.math.clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -max_rate, max_rate);
 
             const a = du_dx * du_dx + du_dy * du_dy;
             const b = du_dx * dv_dx + du_dy * dv_dy;
@@ -746,10 +751,8 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
             }
         }
         if (lod_footprint > 1.0) {
-            // Clamp in float, then convert. A grazing triangle whose tile centre
-            // lands near 1/w = 0 overflows the footprint to +inf, and
-            // @intFromFloat(inf) is illegal behavior (INT_MIN on x86, saturated on
-            // ARM): an int-side upper clamp alone indexes levels[INT_MIN] on x86.
+            // Clamp in float, then convert: out-of-range @intFromFloat is illegal
+            // behavior (INT_MIN on x86, saturated on ARM).
             const max_level: f32 = @floatFromInt(texture.?.levels.len - 1);
             mip_level = @intFromFloat(@min(std.math.log2(lod_footprint) + 0.5, max_level));
         }

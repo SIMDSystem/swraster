@@ -72,7 +72,8 @@ void init_thread_counts() {
 // ---- Perf timing ----
 double perf_ms(Uint64 start, Uint64 end) {
     static const double inv_freq_ms = 1000.0 / (double)Platform::PerfFrequency();
-    return (double)(end - start) * inv_freq_ms;
+    // Signed: the profiler passes intervals that began before its left edge.
+    return (double)(int64_t)(end - start) * inv_freq_ms;
 }
 
 double process_cpu_ms() {

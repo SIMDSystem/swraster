@@ -179,7 +179,8 @@ perf_ms :: proc(start, end: u64) -> f64 {
 	if inv_freq_ms == 0.0 {
 		inv_freq_ms = 1000.0 / f64(perf_frequency())
 	}
-	return f64(end - start) * inv_freq_ms
+	// Signed: the profiler passes intervals that began before its left edge.
+	return f64(i64(end - start)) * inv_freq_ms
 }
 
 process_cpu_ms :: proc() -> f64 {

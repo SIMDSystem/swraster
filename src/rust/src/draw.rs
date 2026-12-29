@@ -1507,10 +1507,14 @@ pub unsafe fn draw_triangle_barycentric_strip(
                 let bh = base.h as f32;
                 let uc = (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c;
                 let vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
-                let du_dx = (un_dx - uc * wd_dx) * inv_wd_c * bw;
-                let du_dy = (un_dy - uc * wd_dy) * inv_wd_c * bw;
-                let dv_dx = (vn_dx - vc * wd_dx) * inv_wd_c * bh;
-                let dv_dy = (vn_dy - vc * wd_dy) * inv_wd_c * bh;
+                // Cap the texel rates so squaring them twice below stays finite: a
+                // grazing triangle with 1/w near 0 at the tile center reaches +inf
+                // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+                const MAX_RATE: f32 = 1.0e6;
+                let du_dx = ((un_dx - uc * wd_dx) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
+                let du_dy = ((un_dy - uc * wd_dy) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
+                let dv_dx = ((vn_dx - vc * wd_dx) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
+                let dv_dy = ((vn_dy - vc * wd_dy) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
 
                 let a = du_dx * du_dx + du_dy * du_dy;
                 let b = du_dx * dv_dx + du_dy * dv_dy;
@@ -1552,9 +1556,8 @@ pub unsafe fn draw_triangle_barycentric_strip(
                 }
             }
             if lod_footprint > 1.0 {
-                // Clamp in float, then convert, as the other ports must: a grazing
-                // triangle overflows the footprint to +inf. (`as i32` saturates, so
-                // Rust was safe either way; C++/Zig/Odin read levels[INT_MIN] on x86.)
+                // Clamp in float, then convert, as the other ports must (`as i32`
+                // saturates; the same cast in C++/Zig/Odin is INT_MIN on x86).
                 let max_level = (t.levels.len() - 1) as f32;
                 mip_level = (lod_footprint.log2() + 0.5).min(max_level) as i32;
             }
