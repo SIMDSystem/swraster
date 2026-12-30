@@ -10,6 +10,7 @@ Shadow_Vertex :: struct {
 	unused:  f32, // four floats, so SIMD moves one whole
 }
 
+@(fast_math=FAST_MATH)
 shadow_vertex_from_homogeneous :: #force_inline proc(v: Vec4) -> (sv: Shadow_Vertex, ok: bool) {
 	if v.w == 0.0 do return
 	inv_q := 1.0 / v.w
@@ -51,6 +52,7 @@ sample_shadow_compare_bilinear :: proc(shadow_depth: []Shadow_Depth, shadow_size
 	return cx0 + (cx1 - cx0) * ty
 }
 
+@(fast_math=FAST_MATH)
 sample_shadow_compare_bilinear_2x2 :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, s, t, r: f32) -> f32 {
 	if len(shadow_depth) == 0 || shadow_size <= 0 do return 1.0
 	if r < 0.0 || r > 1.0 do return 1.0
@@ -101,6 +103,7 @@ sample_shadow_compare_bilinear_2x2 :: proc(shadow_depth: []Shadow_Depth, shadow_
 	return (rc0 * rw0 + rc1 + rc2 * rw2) * 0.25
 }
 
+@(fast_math=FAST_MATH)
 sample_shadow_pcf :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, shadow: Vec4) -> f32 {
 	if len(shadow_depth) == 0 || shadow_size <= 0 || shadow.w == 0.0 do return 1.0
 	inv_w := 1.0 / shadow.w
@@ -115,6 +118,7 @@ draw_shadow_triangle :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, v0,
 	draw_shadow_triangle_strip(shadow_depth, shadow_size, v0, v1, v2, 0, shadow_size - 1, 0, shadow_size - 1, -1)
 }
 
+@(fast_math=FAST_MATH)
 draw_shadow_triangle_strip :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, v0, v1, v2: ^Shadow_Vertex, x_tile_min, x_tile_max, y_strip_min, y_strip_max, screendoor_mask: i32) {
 	x_min := i32(fast_floor(min(v0.x, min(v1.x, v2.x))))
 	x_max := i32(fast_ceil(max(v0.x, max(v1.x, v2.x))))
@@ -208,6 +212,7 @@ draw_shadow_line :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, v0, v1:
 	}
 }
 
+@(fast_math=FAST_MATH)
 draw_shadow_line_strip :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, v0, v1: ^Shadow_Vertex, x_tile_min, x_tile_max, y_strip_min, y_strip_max: i32) {
 	clip_xmin := f32(max(x_tile_min, 0))
 	clip_ymin := f32(max(y_strip_min, 0))

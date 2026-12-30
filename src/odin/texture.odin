@@ -41,6 +41,7 @@ previous_power_of_two :: proc(v: i32) -> i32 {
 	return p
 }
 
+@(fast_math=FAST_MATH)
 make_packed_texture :: proc(src: ^Surface, allocator := context.allocator) -> ^Packed_Texture {
 	if src == nil do return nil
 	if src.pixels == nil || src.format == nil do return nil
@@ -151,6 +152,7 @@ unpack_rgb_f32 :: proc(c: u32) -> simd.f32x4 {
 }
 
 // Match clang's default -ffp-contract=on: native FMA, plain mul+add on wasm.
+@(fast_math=FAST_MATH)
 tex_mul_add_f32x4 :: proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return a * b + c
@@ -162,6 +164,7 @@ tex_mul_add_f32x4 :: proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 // One bilinear tap as an *unrounded* RGB vector (lanes 0-2). Shared by the point
 // and anisotropic samplers so the aniso path can accumulate taps in-register
 // instead of round-tripping each tap through an integer pack.
+@(fast_math=FAST_MATH)
 sample_texture_bilinear_rgb :: proc(level: ^Packed_Texture_Level, u, v: f32) -> simd.f32x4 {
 	fx := u * f32(level.w) - 0.5
 	fy := v * f32(level.h) - 0.5
@@ -196,6 +199,7 @@ sample_texture_bilinear_rgb :: proc(level: ^Packed_Texture_Level, u, v: f32) -> 
 }
 
 // Round an unrounded RGB vector (lanes 0-2) to a packed 0x00RRGGBB pixel.
+@(fast_math=FAST_MATH)
 pack_texture_rgb :: proc(acc: simd.f32x4) -> u32 {
 	rounded := acc + simd.f32x4{0.5, 0.5, 0.5, 0}
 	r := u32(simd.extract(rounded, 0))
@@ -208,6 +212,7 @@ sample_texture_bilinear :: proc(level: ^Packed_Texture_Level, u, v: f32) -> u32 
 	return pack_texture_rgb(sample_texture_bilinear_rgb(level, u, v))
 }
 
+@(fast_math=FAST_MATH)
 sample_texture_anisotropic :: proc(level: ^Packed_Texture_Level, u, v, axis_u, axis_v: f32, taps: i32) -> u32 {
 	if taps <= 1 do return sample_texture_bilinear(level, u, v)
 	acc := simd.f32x4(0)

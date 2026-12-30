@@ -67,6 +67,7 @@ noise_turn :: #force_inline proc(n: V) -> V {
 	return transmute(V)(simd.shr_masked(nu * VU(K), VU(10)) | simd.shl_masked(high, VU(6)))
 }
 
+@(fast_math=FAST_MATH)
 apply_ssao_fixed :: proc(target: ^Fixed_Target, x_tile_min, x_tile_max, y_tile_min, y_tile_max: i32, frame_index: u32, proj00, proj11: f32) {
 	width, height := target.width, target.height
 	focal_x, focal_y := 0.5 * f32(width) * proj00, 0.5 * f32(height) * proj11
@@ -175,6 +176,7 @@ apply_ssao_fixed :: proc(target: ^Fixed_Target, x_tile_min, x_tile_max, y_tile_m
 			dark := adds(occluded, occluded)
 			dark = adds(dark, shr16(dark, 2))
 			ao := simd.select(skip, one, simd.max(one - dark, V(2621))) // 0.08
+			@(fast_math=FAST_MATH)
 			shade :: #force_inline proc(p: [^]u32, a: V) {
 				scale :: #force_inline proc(c: V32, a: V) -> V32 {
 					return transmute(V32)shr16(mulq15(shl16(transmute(V)c, 7), a) + V(64), 7)

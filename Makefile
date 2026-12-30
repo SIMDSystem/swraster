@@ -216,10 +216,9 @@ ODIN_OBJ_DIR = $(ODIN_BUILD_DIR)/obj
 ODIN_OBJ_WEB_DIR = $(WEB_BUILD_DIR)/odin/obj
 ODIN_NATIVE_OBJ = $(ODIN_OBJ_DIR)/swraster_native.o
 ODIN_NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework IOSurface -framework Foundation -lobjc -lc++ -pthread
-# -build-mode:llvm-ir takes a directory for -out (Odin dev-2026-09; earlier
-# releases ignored -out and wrote <basename>.ll into the CWD) and names the file
-# itself (currently a bare `.ll`), so the IR rules emit into a scratch ir/ dir
-# and mv whatever .ll appears into place.
+# -build-mode:llvm-ir takes a directory for -out and names the file itself
+# (`main.ll` in dev-2026-12a, a bare `.ll` before), so the IR rules emit into a
+# scratch ir/ dir and mv whatever .ll appears into place.
 ODIN_WEB_BC = $(ODIN_OBJ_WEB_DIR)/swraster_web.ll
 ODIN_WEB_OPT ?= -o:speed -no-bounds-check
 ODIN_WEB_OBJ = $(ODIN_OBJ_WEB_DIR)/swraster_web.o
@@ -721,7 +720,7 @@ windows-cpp: $(WIN_CPP_BIN)
 WIN_ZIG_BIN = $(WIN_ZIG_DIR)/bin/raster.exe
 WIN_ZIG_BC  = $(WIN_ZIG_DIR)/obj/swraster_win.bc
 WIN_ZIG_OBJ = $(WIN_ZIG_DIR)/obj/swraster_win.o
-WIN_ZIG_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-w64-windows-gnu -march=$(WIN_MARCH),$(WIN_CXX))
+WIN_IR_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-w64-windows-gnu -march=$(WIN_MARCH),$(WIN_CXX))
 $(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(WIN_ZIG_DIR)/obj $(WIN_ZIG_DIR)/bin
@@ -732,7 +731,7 @@ $(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) 
 		-femit-llvm-bc=$(abspath $(WIN_ZIG_BC)) \
 		--cache-dir $(abspath $(ZIG_CACHE))/local --global-cache-dir $(abspath $(ZIG_CACHE))/global
 	@echo "Lowering Zig IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
-	$(WIN_ZIG_LOWER) -O3 -w -c $(WIN_ZIG_BC) -o $(WIN_ZIG_OBJ)
+	$(WIN_IR_LOWER) -O3 -w -c $(WIN_ZIG_BC) -o $(WIN_ZIG_OBJ)
 	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O3 -o $@ \
 	  $(WIN_ZIG_OBJ) $(WIN_ICON_OBJ) $(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS) -lntdll
 	@echo "  -> $(WIN_ZIG_BIN)"
@@ -740,21 +739,25 @@ $(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) 
 windows-zig: $(WIN_ZIG_BIN)
 
 # --- Odin Windows build -----------------------------------------------------
-# Odin can't cross-link to Windows from macOS, so we emit a COFF object for
-# windows_amd64 and link it ourselves with zig (mingw): crt2.o bridges
-# mainCRTStartup -> the C `main` Odin emits. -lbcrypt/-lntdll satisfy the Odin
-# runtime's BCryptGenRandom and Rtl* (wait-on-address) references.
+# Same split as the Zig lane: Odin emits LLVM IR for windows_amd64, clang lowers
+# it, and zig (mingw) links. -municode picks the crt startup that calls the
+# `wmain` Odin emits. -lbcrypt/-lntdll satisfy the Odin runtime's
+# BCryptGenRandom and Rtl* (wait-on-address) references.
 WIN_ODIN_BIN = $(WIN_ODIN_DIR)/bin/raster.exe
-WIN_ODIN_OBJ = $(WIN_ODIN_DIR)/obj/swraster_win.obj
+WIN_ODIN_LL  = $(WIN_ODIN_DIR)/obj/swraster_win.ll
+WIN_ODIN_OBJ = $(WIN_ODIN_DIR)/obj/swraster_win.o
 WIN_ODIN_MARCH ?= -microarch:x86-64-v3
 $(WIN_ODIN_BIN): $(ODIN_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
-	@mkdir -p $(WIN_ODIN_DIR)/obj $(WIN_ODIN_DIR)/bin
-	@echo "Emitting Odin Windows object ($(ODIN_OPT) $(WIN_ODIN_MARCH))..."
-	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:obj -target:windows_amd64 \
-		$(ODIN_OPT) $(WIN_ODIN_MARCH) -out:$(WIN_ODIN_OBJ)
+	@mkdir -p $(WIN_ODIN_DIR)/obj/ir $(WIN_ODIN_DIR)/bin
+	@echo "Emitting Odin LLVM IR for Windows ($(ODIN_OPT) $(WIN_ODIN_MARCH))..."
+	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:llvm-ir -target:windows_amd64 \
+		$(ODIN_OPT) $(WIN_ODIN_MARCH) -out:$(WIN_ODIN_DIR)/obj/ir
+	@mv -f "$$(find $(WIN_ODIN_DIR)/obj/ir -name '*.ll' | head -n 1)" $(WIN_ODIN_LL)
+	@echo "Lowering Odin IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
+	$(WIN_IR_LOWER) -O3 -w -c $(WIN_ODIN_LL) -o $(WIN_ODIN_OBJ)
 	@echo "Linking Odin raster.exe for Windows ($(WIN_MARCH))..."
-	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O2 -o $@ \
+	$(WIN_CXX) -municode -mwindows -Wl,--subsystem,windows -O2 -o $@ \
 		$(WIN_ODIN_OBJ) $(ODIN_SRC_DIR)/win_fltused.c $(WIN_ICON_OBJ) \
 		$(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS) -lbcrypt -lntdll
 	@echo "  -> $(WIN_ODIN_BIN)"
@@ -854,7 +857,7 @@ linux-cpp: $(LINUX_CPP_BIN)
 LINUX_ZIG_BIN = $(LINUX_ZIG_DIR)/bin/raster
 LINUX_ZIG_BC  = $(LINUX_ZIG_DIR)/obj/swraster_linux.bc
 LINUX_ZIG_OBJ = $(LINUX_ZIG_DIR)/obj/swraster_linux.o
-LINUX_ZIG_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-linux-gnu -march=$(LINUX_MARCH),$(LINUX_CXX))
+LINUX_IR_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-linux-gnu -march=$(LINUX_MARCH),$(LINUX_CXX))
 $(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(LINUX_ZIG_DIR)/obj $(LINUX_ZIG_DIR)/bin
@@ -865,24 +868,27 @@ $(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
 		-femit-llvm-bc=$(abspath $(LINUX_ZIG_BC)) \
 		--cache-dir $(abspath $(ZIG_CACHE))/local --global-cache-dir $(abspath $(ZIG_CACHE))/global
 	@echo "Lowering Zig IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
-	$(LINUX_ZIG_LOWER) -O3 -w -c $(LINUX_ZIG_BC) -o $(LINUX_ZIG_OBJ)
+	$(LINUX_IR_LOWER) -O3 -w -c $(LINUX_ZIG_BC) -o $(LINUX_ZIG_OBJ)
 	$(LINUX_CXX) -O3 -o $@ $(LINUX_ZIG_OBJ) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lm -lpthread
 	@echo "  -> $(LINUX_ZIG_BIN)"
 
 linux-zig: $(LINUX_ZIG_BIN)
 
 # --- Odin Linux build --------------------------------------------------------
-# Emit an object and link with zig (as the Windows lane does) so Odin's runtime,
-# the zig-built Jolt/joltc archives and libc++ come from one toolchain.
+# Emit IR, lower it with clang and link with zig, as the Windows lane does.
 LINUX_ODIN_BIN = $(LINUX_ODIN_DIR)/bin/raster
+LINUX_ODIN_LL  = $(LINUX_ODIN_DIR)/obj/swraster_linux.ll
 LINUX_ODIN_OBJ = $(LINUX_ODIN_DIR)/obj/swraster_linux.o
 LINUX_ODIN_MARCH ?= -microarch:x86-64-v3
 $(LINUX_ODIN_BIN): $(ODIN_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
 	@command -v $(ODIN) >/dev/null 2>&1 || [ -x $(ODIN) ] || { echo "Error: odin not found at $(ODIN)."; exit 1; }
-	@mkdir -p $(LINUX_ODIN_DIR)/obj $(LINUX_ODIN_DIR)/bin
-	@echo "Emitting Odin Linux object ($(ODIN_OPT) $(LINUX_ODIN_MARCH))..."
-	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:obj -target:linux_amd64 \
-		$(ODIN_OPT) $(LINUX_ODIN_MARCH) -out:$(LINUX_ODIN_OBJ)
+	@mkdir -p $(LINUX_ODIN_DIR)/obj/ir $(LINUX_ODIN_DIR)/bin
+	@echo "Emitting Odin LLVM IR for Linux ($(ODIN_OPT) $(LINUX_ODIN_MARCH))..."
+	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:llvm-ir -target:linux_amd64 \
+		$(ODIN_OPT) $(LINUX_ODIN_MARCH) -out:$(LINUX_ODIN_DIR)/obj/ir
+	@mv -f "$$(find $(LINUX_ODIN_DIR)/obj/ir -name '*.ll' | head -n 1)" $(LINUX_ODIN_LL)
+	@echo "Lowering Odin IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
+	$(LINUX_IR_LOWER) -O3 -w -c $(LINUX_ODIN_LL) -o $(LINUX_ODIN_OBJ)
 	@echo "Linking Odin raster for Linux ($(LINUX_MARCH))..."
 	$(LINUX_CXX) -O3 -o $@ $(LINUX_ODIN_OBJ) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lm -lpthread
 	@echo "  -> $(LINUX_ODIN_BIN)"

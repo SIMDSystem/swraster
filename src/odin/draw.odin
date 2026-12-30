@@ -9,6 +9,7 @@ import "core:sync"
 
 // FMA helpers: Odin has no fast-math mode, so fuse interpolation chains explicitly.
 // wasm has no FMA instruction (fused_mul_add -> fmaf libcall), so use plain mul+add there.
+@(fast_math=FAST_MATH)
 fma4 :: #force_inline proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return a * b + c
@@ -17,6 +18,7 @@ fma4 :: #force_inline proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	}
 }
 
+@(fast_math=FAST_MATH)
 fma1 :: #force_inline proc(a, b, c: f32) -> f32 {
 	when IS_WASM {
 		return a * b + c
@@ -31,12 +33,14 @@ fma1 :: #force_inline proc(a, b, c: f32) -> f32 {
 // by clang-23 -mcpu=apple-m4) to emit frsqrte + a Newton step; wasm has no rsqrt
 // op and takes the exact divide. Mirrors the C++ fast_rsqrt split intent without
 // a slower hand-rolled bit-trick.
+@(fast_math=FAST_MATH)
 fast_rsqrt :: #force_inline proc(x: f32) -> f32 {
 	return 1.0 / math.sqrt(x)
 }
 
 // a0*w0 + a1*w1 + a2*w2 as mul + 2 fused ops.
 @(private="file")
+@(fast_math=FAST_MATH)
 interp3 :: #force_inline proc(a0: f32, w0: simd.f32x4, a1: f32, w1: simd.f32x4, a2: f32, w2: simd.f32x4) -> simd.f32x4 {
 	return fma4(simd.f32x4(a2), w2, fma4(simd.f32x4(a1), w1, simd.f32x4(a0) * w0))
 }
@@ -44,6 +48,7 @@ interp3 :: #force_inline proc(a0: f32, w0: simd.f32x4, a1: f32, w1: simd.f32x4, 
 // wasm uses compare+select, not simd.min/max: it lowers to single-op pmin/pmax
 // (NaN-correct min/max is ~10 ops) and measures faster in practice; it also
 // sidesteps an Odin wasm simd.min/max codegen bug. Lanes are never NaN.
+@(fast_math=FAST_MATH)
 min4 :: #force_inline proc(a, b: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return simd.select(simd.lanes_lt(a, b), a, b)
@@ -52,6 +57,7 @@ min4 :: #force_inline proc(a, b: simd.f32x4) -> simd.f32x4 {
 	}
 }
 
+@(fast_math=FAST_MATH)
 max4 :: #force_inline proc(a, b: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return simd.select(simd.lanes_gt(a, b), a, b)
@@ -61,11 +67,13 @@ max4 :: #force_inline proc(a, b: simd.f32x4) -> simd.f32x4 {
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 interp3s :: #force_inline proc(a0, w0, a1, w1, a2, w2: f32) -> f32 {
 	return fma1(a2, w2, fma1(a1, w1, a0 * w0))
 }
 
 // math.floor is branchy software; the simd unit lowers to one hardware rounding op.
+@(fast_math=FAST_MATH)
 fast_floor :: #force_inline proc(x: f32) -> f32 {
 	return simd.extract(simd.floor(simd.f32x4(x)), 0)
 }
@@ -110,6 +118,7 @@ draw_pixel :: proc(pixels: [^]u8, pitch, x, y: i32, color: u32, w, h: i32) {
 	row[x] = color
 }
 
+@(fast_math=FAST_MATH)
 clip_line_to_rect :: #force_inline proc(x0, y0, x1, y1, xmin, ymin, xmax, ymax: f32) -> (t_a, t_b: f32, ok: bool) {
 	dx := x1 - x0; dy := y1 - y0
 	t0: f32 = 0.0; t1: f32 = 1.0
@@ -141,8 +150,10 @@ Depth_View :: struct {
 }
 // Eye depth in buffer steps from NDC z: z = -p22 + p23 / depth.
 @(private="file")
+@(fast_math=FAST_MATH)
 depth_view_steps :: #force_inline proc(d: ^Depth_View, z: f32) -> f32 { return d.scale * d.p23 / (z + d.p22) }
 @(private="file")
+@(fast_math=FAST_MATH)
 depth_view_passes :: #force_inline proc(d: ^Depth_View, i: i32, z: f32) -> bool {
 	return d.linear != nil ? depth_view_steps(d, z) < f32(d.linear[i]) : z < d.ndc[i]
 }
@@ -155,6 +166,7 @@ depth_view_write :: #force_inline proc(d: ^Depth_View, i: i32, z: f32) {
 	}
 }
 
+@(fast_math=FAST_MATH)
 draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth: ^Depth_View, x0_in, y0_in: i32, z0_in: f32, x1_in, y1_in: i32, z1_in: f32, color: u32, w, h: i32) {
 	x0, y0, z0 := x0_in, y0_in, z0_in
 	x1, y1, z1 := x1_in, y1_in, z1_in
@@ -186,6 +198,7 @@ draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth: ^Depth_View, x0_in, y0
 	}
 }
 
+@(fast_math=FAST_MATH)
 draw_lit_shadowed_line_depth :: proc(
 	pixels: [^]u8, pitch: i32, depth: ^Depth_View,
 	x0_in, y0_in: i32, z0_in: f32, p0_eye_in: Vec3, inv_w0_in: f32,
@@ -260,6 +273,7 @@ draw_lit_shadowed_line_depth :: proc(
 	}
 }
 
+@(fast_math=FAST_MATH)
 draw_spotlight_luminaire :: proc(pixels: [^]u8, pitch: i32, depth: ^Depth_View, screen_width, screen_height: i32, format: ^Pixel_Format, projection: ^Mat4, light_pos: Vec3) {
 	lx, ly, lz, light_ok := project_eye_point(projection, light_pos, screen_width, screen_height)
 	if !light_ok do return
@@ -316,6 +330,7 @@ Lit_Ctx :: struct {
 	perspective_correct_normals: bool,
 }
 
+@(fast_math=FAST_MATH)
 shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, row_depth: [^]f32, x, y: i32, z, inv_w: f32, f: Lit_Frag) {
 	u := f.u - fast_floor(f.u)
 	v := f.v - fast_floor(f.v)
@@ -423,6 +438,7 @@ Texture_Footprint :: struct {
 
 // Mip level + anisotropic tap axis for the part of a triangle inside one tile.
 // Shared by the float and fixed-point back ends so both sample identically.
+@(fast_math=FAST_MATH)
 select_texture_footprint :: proc(texture: ^Packed_Texture, setup: ^Raster_Triangle_Setup, v0, v1, v2: ^Vertex_Varyings, x_min, x_max, y_min, y_max: i32) -> Texture_Footprint {
 	fp := Texture_Footprint{taps = 1}
 	A0, B0 := setup.A0, setup.B0
@@ -506,6 +522,7 @@ select_texture_footprint :: proc(texture: ^Packed_Texture, setup: ^Raster_Triang
 	return fp
 }
 
+@(fast_math=FAST_MATH)
 draw_triangle_barycentric_strip :: proc(
 	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, normal_buffer, linear_z: [^]f32,
 	screen_width: i32,
@@ -622,6 +639,7 @@ draw_triangle_barycentric_strip :: proc(
 					inside := simd.lanes_ge(mn, vzero) | simd.lanes_le(mx, vzero)
 					qmask := inside & simd.lanes_lt(zv, dbuf)
 					if simd.reduce_or(qmask) != 0 {
+						@(fast_math=FAST_MATH)
 						rsqrt_v :: #force_inline proc(x: simd.f32x4) -> simd.f32x4 {
 							return simd.f32x4(1.0) / simd.sqrt(x)
 						}
@@ -854,6 +872,7 @@ draw_triangle_barycentric_strip :: proc(
 	}
 }
 
+@(fast_math=FAST_MATH)
 build_luminaire_cone_tl :: proc(out: ^Luminaire_Cone_Buffer, projection: ^Mat4, light_pos, spot_dir: Vec3, spot_outer_cos: f32, screen_width, screen_height: i32) {
 	clear(&out.vertices)
 	out.tris.count = 0
@@ -945,6 +964,7 @@ ssao_kernel_z4 := [2]simd.f32x4{
 	{0.0370444469, 0.0680896118, 0.388046622, 0.632461667},
 }
 
+@(fast_math=FAST_MATH)
 apply_ssao_strip :: proc(
 	pixels: [^]u8, pitch: i32, linear_z, normal_buffer: [^]f32,
 	screen_width, screen_height: i32, format: ^Pixel_Format,

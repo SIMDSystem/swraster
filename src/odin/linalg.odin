@@ -8,8 +8,13 @@ import simd "core:simd"
 
 IS_WASM :: ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 || ODIN_OS == .JS
 
+// Float relaxations for the hot maths, as Zig's @setFloatMode(.optimized): fused
+// multiply-adds and reordering. NaN and infinity keep their meaning.
+FAST_MATH :: intrinsics.Fast_Math_Flags{.Allow_Reassoc, .No_Signed_Zeros, .Allow_Reciprocal, .Allow_Contract}
+
 // Fused multiply-add: plain mul+add on wasm (no FMA libcalls), real FMA natively.
 @(private="file")
+@(fast_math=FAST_MATH)
 mul_add_f32x4 :: #force_inline proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return a * b + c
@@ -25,6 +30,7 @@ vec3_array :: #force_inline proc(v: Vec3) -> [3]f32 { return {v.x, v.y, v.z} }
 vec3_from_array :: #force_inline proc(a: [3]f32) -> Vec3 { return {a[0], a[1], a[2]} }
 
 @(private)
+@(fast_math=FAST_MATH)
 vec3_dot_array :: #force_inline proc(a, b: [3]f32) -> f32 {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -37,24 +43,30 @@ vec3_init :: #force_inline proc(x, y, z: f32) -> Vec3 { return {x, y, z} }
 vec3_zero :: #force_inline proc() -> Vec3 { return {} }
 vec3_constant :: #force_inline proc(s: f32) -> Vec3 { return {s, s, s} }
 
+@(fast_math=FAST_MATH)
 vec3_add :: #force_inline proc(a, b: Vec3) -> Vec3 {
 	return {a.x + b.x, a.y + b.y, a.z + b.z}
 }
 
+@(fast_math=FAST_MATH)
 vec3_sub :: #force_inline proc(a, b: Vec3) -> Vec3 {
 	return {a.x - b.x, a.y - b.y, a.z - b.z}
 }
 
+@(fast_math=FAST_MATH)
 vec3_scale :: #force_inline proc(a: Vec3, s: f32) -> Vec3 {
 	return {a.x * s, a.y * s, a.z * s}
 }
 
+@(fast_math=FAST_MATH)
 vec3_neg :: #force_inline proc(a: Vec3) -> Vec3 { return {-a.x, -a.y, -a.z} }
 
+@(fast_math=FAST_MATH)
 vec3_dot :: #force_inline proc(a, b: Vec3) -> f32 {
 	return a.x * b.x + a.y * b.y + a.z * b.z
 }
 
+@(fast_math=FAST_MATH)
 vec3_cross :: #force_inline proc(a, b: Vec3) -> Vec3 {
 	return {
 		a.y * b.z - a.z * b.y,
@@ -63,6 +75,7 @@ vec3_cross :: #force_inline proc(a, b: Vec3) -> Vec3 {
 	}
 }
 
+@(fast_math=FAST_MATH)
 vec3_squared_norm :: #force_inline proc(a: Vec3) -> f32 {
 	av := vec3_array(a)
 	return av[0] * av[0] + av[1] * av[1] + av[2] * av[2]
@@ -70,6 +83,7 @@ vec3_squared_norm :: #force_inline proc(a: Vec3) -> f32 {
 
 vec3_norm :: #force_inline proc(a: Vec3) -> f32 { return math.sqrt(vec3_squared_norm(a)) }
 
+@(fast_math=FAST_MATH)
 vec3_normalized :: #force_inline proc(a: Vec3) -> Vec3 {
 	n := vec3_norm(a)
 	if n <= 1e-20 do return a
@@ -89,14 +103,17 @@ vec4_init :: #force_inline proc(x, y, z, w: f32) -> Vec4 { return {x, y, z, w} }
 vec4_from_vec3 :: #force_inline proc(v: Vec3, w: f32) -> Vec4 { return {v.x, v.y, v.z, w} }
 vec4_head3 :: #force_inline proc(a: Vec4) -> Vec3 { return {a.x, a.y, a.z} }
 
+@(fast_math=FAST_MATH)
 vec4_add :: #force_inline proc(a, b: Vec4) -> Vec4 {
 	return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}
 }
 
+@(fast_math=FAST_MATH)
 vec4_sub :: #force_inline proc(a, b: Vec4) -> Vec4 {
 	return {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}
 }
 
+@(fast_math=FAST_MATH)
 vec4_scale :: #force_inline proc(a: Vec4, s: f32) -> Vec4 {
 	return {a.x * s, a.y * s, a.z * s, a.w * s}
 }
@@ -133,6 +150,7 @@ mat4_identity :: #force_inline proc() -> Mat4 {
 }
 
 // Row-major TRS from a translation + quaternion pose.
+@(fast_math=FAST_MATH)
 mat4_from_pose :: proc(tx, ty, tz, qx, qy, qz, qw: f32) -> Mat4 {
 	model := Mat4{}
 	model.m[0][0] = 1.0 - 2.0 * (qy * qy + qz * qz)
@@ -151,6 +169,7 @@ mat4_from_pose :: proc(tx, ty, tz, qx, qy, qz, qw: f32) -> Mat4 {
 	return model
 }
 
+@(fast_math=FAST_MATH)
 mat4_mul :: proc(a, b: Mat4) -> Mat4 {
 	b0 := simd.f32x4{b.m[0][0], b.m[0][1], b.m[0][2], b.m[0][3]}
 	b1 := simd.f32x4{b.m[1][0], b.m[1][1], b.m[1][2], b.m[1][3]}
@@ -175,6 +194,7 @@ mat4_mul :: proc(a, b: Mat4) -> Mat4 {
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 mat4_dot_row4 :: #force_inline proc(row: simd.f32x4, v: simd.f32x4) -> f32 {
 	return simd.reduce_add_ordered(row * v)
 }
@@ -200,6 +220,7 @@ mat4_block33 :: #force_inline proc(a: ^Mat4) -> Mat3 {
 }
 
 // General 4x4 inverse via cofactor expansion.
+@(fast_math=FAST_MATH)
 mat4_inverse :: proc(a: Mat4) -> Mat4 {
 	x := a.m
 	m := [16]f32{
@@ -245,6 +266,7 @@ Quat :: struct {
 }
 
 // Shortest-arc rotation mapping a onto b.
+@(fast_math=FAST_MATH)
 quat_from_two_vectors :: proc(a_in, b_in: Vec3) -> Quat {
 	a := vec3_normalized(a_in)
 	b := vec3_normalized(b_in)

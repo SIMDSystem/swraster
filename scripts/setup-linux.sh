@@ -16,7 +16,8 @@ ZIG_VERSION=0.18.0-dev.2038+a539e62dd
 ZIG_SHA256=9e2fa13d06ae1b3d8b96bbd35fdb56b9bcac554d3b0dfaa82c5305ede2e09e4e
 ZIG_FALLBACK_VERSION=0.16.0
 ZIG_FALLBACK_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
-ODIN_RELEASE=dev-2026-09
+ODIN_RELEASE=dev-2026-12a
+ODIN_ASSET=$ODIN_RELEASE-christmas # the name its downloads carry
 EIGEN_VERSION=5.0.1
 
 cd "$(dirname "$0")/.."
@@ -48,11 +49,11 @@ get_zig "$ZIG_VERSION" "$ZIG_SHA256" https://ziglang.org/builds || {
 "$ZIG_DIR/zig" version
 
 # --- odin (nightly release; tools/odin is the Windows one) -------------------
-if [ ! -x tools/odin-linux/odin ]; then
+if ! tools/odin-linux/odin version 2>/dev/null | grep -q "${ODIN_RELEASE%[a-z]}"; then # missing or older
 	echo "odin $ODIN_RELEASE"
-	fetch "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-linux-amd64-$ODIN_RELEASE.tar.gz" "$DL/odin-linux.tar.gz"
+	fetch "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-linux-amd64-$ODIN_ASSET.tar.gz" "$DL/odin-linux-$ODIN_RELEASE.tar.gz"
 	rm -rf tools/odin-linux && mkdir -p tools/odin-linux
-	tar xzf "$DL/odin-linux.tar.gz" -C tools/odin-linux --strip-components=1
+	tar xzf "$DL/odin-linux-$ODIN_RELEASE.tar.gz" -C tools/odin-linux --strip-components=1
 fi
 tools/odin-linux/odin version
 

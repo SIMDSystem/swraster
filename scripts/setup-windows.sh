@@ -19,7 +19,8 @@ ZIG_VERSION=0.18.0-dev.2038+a539e62dd
 ZIG_SHA256=d21f32230b7c45851cea551061900820b9f5d9dff00dcd638b7e48883cf564dd
 ZIG_FALLBACK_VERSION=0.16.0
 ZIG_FALLBACK_SHA256=68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
-ODIN_RELEASE=dev-2026-09
+ODIN_RELEASE=dev-2026-12a
+ODIN_ASSET=$ODIN_RELEASE-christmas # the name its downloads carry
 EIGEN_VERSION=5.0.1
 MAKE_VERSION=4.4.1
 CMAKE_VERSION=4.4.3
@@ -52,11 +53,11 @@ get_zig "$ZIG_VERSION" "$ZIG_SHA256" https://ziglang.org/builds || {
 "$ZIG_DIR/zig.exe" version
 
 # --- odin (nightly release; the Windows zip nests everything under dist/) ---
-if [ ! -x tools/odin/odin.exe ]; then
+if ! tools/odin/odin.exe version 2>/dev/null | grep -q "${ODIN_RELEASE%[a-z]}"; then # missing or older
 	echo "odin $ODIN_RELEASE"
-	fetch "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-windows-amd64-$ODIN_RELEASE.zip" "$DL/odin.zip"
+	fetch "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-windows-amd64-$ODIN_ASSET.zip" "$DL/odin-$ODIN_RELEASE.zip"
 	rm -rf tools/odin && mkdir -p tools/odin
-	unzip -qo "$DL/odin.zip" -d tools/odin
+	unzip -qo "$DL/odin-$ODIN_RELEASE.zip" -d tools/odin
 	if [ -d tools/odin/dist ]; then mv tools/odin/dist/* tools/odin/ && rmdir tools/odin/dist; fi
 fi
 tools/odin/odin.exe version

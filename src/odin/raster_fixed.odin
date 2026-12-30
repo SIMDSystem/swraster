@@ -114,11 +114,13 @@ convert_u16 :: #force_inline proc(a: F4) -> [4]i16 {
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 rsqrt4 :: #force_inline proc(x: F4) -> F4 {
 	e := simd.approx_recip_sqrt(x)
 	return e * (F4(1.5) - F4(0.5) * x * e * e)
 }
 @(private="file")
+@(fast_math=FAST_MATH)
 dot4 :: #force_inline proc(ax, ay, az, bx, by, bz: F4) -> F4 {
 	return fma4(az, bz, fma4(ay, by, ax * bx))
 }
@@ -131,6 +133,7 @@ Edge_Setup :: struct {
 	a, b, c: [3]i64,
 	area:    i64,
 }
+@(fast_math=FAST_MATH)
 build_edges :: proc(v0, v1, v2: ^$Vertex) -> (e: Edge_Setup, ok: bool) {
 	x := [3]i64{i64(round_int(v0.x * SUBPIXEL)), i64(round_int(v1.x * SUBPIXEL)), i64(round_int(v2.x * SUBPIXEL))}
 	y := [3]i64{i64(round_int(v0.y * SUBPIXEL)), i64(round_int(v1.y * SUBPIXEL)), i64(round_int(v2.y * SUBPIXEL))}
@@ -245,6 +248,7 @@ Rgb16 :: struct { r, g, b: V }
 lerp16 :: #force_inline proc(a, b, t: V) -> V { return a + mulq15(b - a, t) }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 sample_bilinear :: #force_inline proc(level: ^Packed_Texture_Level, u, v: V, base_u, base_v: i32, live: u32) -> Rgb16 {
 	top, bot: [4]V32 = ---, --- // one 64-bit texel pair per lane
 	tx := transmute([LANES]i16)(shr16(u, 8) + set16(base_u))
@@ -259,6 +263,7 @@ sample_bilinear :: #force_inline proc(level: ^Packed_Texture_Level, u, v: V, bas
 	}
 	// Red and blue, then green, as Q8.7 int16 pairs.
 	rb7 :: #force_inline proc(c: V32) -> V { return shl16(transmute(V)(c & V32(0x00ff00ff)), 7) }
+	@(fast_math=FAST_MATH)
 	ga7 :: #force_inline proc(c: V32) -> V { return transmute(V)simd.shr_masked(transmute(VU)(c & V32(0xff00ff00)), VU(1)) }
 	fu, fv := shl16(u & V(0xff), 7), shl16(v & V(0xff), 7)
 	rb, ga: [2]V = ---, ---
@@ -328,6 +333,7 @@ Handoff :: struct {
 // Coordinates are rebased to the first point's texel, so 8.8 spans any texture
 // size and any amount of wrapping.
 @(private="file")
+@(fast_math=FAST_MATH)
 rebase :: #force_inline proc(a: F4) -> (offset: F4, base: i32) {
 	f := fast_floor(simd.extract(a, 0))
 	return (a - F4(f)) * F4(TEXEL), i32(f)
@@ -335,6 +341,7 @@ rebase :: #force_inline proc(a: F4) -> (offset: F4, base: i32) {
 
 // `at` holds the vertex attributes at the points (perspective already divided out).
 @(private="file")
+@(fast_math=FAST_MATH)
 convert_points :: proc(dr: ^Fixed_Draw, at: ^Attrs, out: ^Handoff) {
 	half, one, tiny := F4(0.5), F4(1), F4(1e-12)
 	convert_pair(at[.R] * F4(Q15), at[.G] * F4(Q15), 0, Q15, &out.c[.R])
@@ -537,9 +544,11 @@ Block_Corners :: struct {
 	ox, oy:    f32, // block origin relative to v0
 	cx, cy, w: F4,  // corner offsets, and 1 / (1/w) at each corner
 }
+@(fast_math=FAST_MATH)
 corner_plane :: #force_inline proc(c: ^Block_Corners, base, dx, dy: f32) -> F4 {
 	return fma4(F4(dx), c.cx, fma4(F4(dy), c.cy, F4(base + dx * c.ox + dy * c.oy)))
 }
+@(fast_math=FAST_MATH)
 corner_attr :: #force_inline proc(c: ^Block_Corners, k: Attr) -> F4 {
 	return corner_plane(c, c.planes.base[k], c.planes.dx[k], c.planes.dy[k]) * c.w
 }
@@ -547,6 +556,7 @@ corner_attr :: #force_inline proc(c: ^Block_Corners, k: Attr) -> F4 {
 // Calls `shade` for every vector with visible pixels; `first` is true on the
 // first one of each block, when the block's corner values are still to be made.
 @(private="file")
+@(fast_math=FAST_MATH)
 walk_blocks :: #force_inline proc(
 	target: ^Fixed_Target, edges: ^Edge_Setup, v0, v1, v2: ^Vertex_Varyings, setup: ^Raster_Triangle_Setup,
 	x_min, x_max, y_min, y_max, x_tile_max: i32,
@@ -631,6 +641,7 @@ Lit_Block :: struct {
 	sf: Interpolants(Block_Value),
 }
 @(private="file")
+@(fast_math=FAST_MATH)
 shade_lit_block :: #force_inline proc(s: ^Lit_Block, lerp: ^Block_Lerp, corners: ^Block_Corners, px: ^Pixel_Vector, first: bool) {
 	if first {
 		at: Attrs = ---
@@ -642,6 +653,7 @@ shade_lit_block :: #force_inline proc(s: ^Lit_Block, lerp: ^Block_Lerp, corners:
 }
 
 // Lit triangle, clipped to an inclusive tile rect at least 8 pixels wide.
+@(fast_math=FAST_MATH)
 draw_triangle_fixed :: proc(
 	target: ^Fixed_Target, light: ^Fixed_Lighting, v0, v1, v2: ^Vertex_Varyings,
 	setup: ^Raster_Triangle_Setup, texture: ^Packed_Texture,
@@ -732,6 +744,7 @@ Cone_Block :: struct {
 	glow:            Block_Value,
 }
 @(private="file")
+@(fast_math=FAST_MATH)
 shade_cone_block :: #force_inline proc(s: ^Cone_Block, lerp: ^Block_Lerp, corners: ^Block_Corners, px: ^Pixel_Vector, first: bool) {
 	if first {
 		// Brightness is smooth, so the whole falloff is evaluated at the corners
@@ -752,6 +765,7 @@ shade_cone_block :: #force_inline proc(s: ^Cone_Block, lerp: ^Block_Lerp, corner
 	// Same add on every channel: replicate to bytes, saturate.
 	v := shr16(simd.max(block_at(lerp, &s.glow), V(0)), 5) & px.live
 	v |= shl16(v, 8)
+	@(fast_math=FAST_MATH)
 	add_to :: #force_inline proc(p: [^]u32, twice: V, keep: V32) {
 		Bytes :: #simd[LANES * 2]u8
 		vstore(p, simd.saturating_add(vload(Bytes, p), transmute(Bytes)(transmute(V32)twice & keep)))
@@ -800,6 +814,7 @@ stipple_holes :: #force_inline proc(mask, x, y: i32) -> V {
 }
 
 // Twin of draw_shadow_triangle_strip; both write the same 16-bit shadow map.
+@(fast_math=FAST_MATH)
 draw_shadow_triangle_fixed :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, v0, v1, v2: ^Shadow_Vertex, x_tile_min, x_tile_max, y_tile_min, y_tile_max, screendoor_mask: i32) {
 	x_min := max(i32(fast_floor(min(v0.x, v1.x, v2.x))), x_tile_min)
 	x_max := min(i32(fast_ceil(max(v0.x, v1.x, v2.x))), x_tile_max)

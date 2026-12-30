@@ -60,7 +60,7 @@ The Zig toolchain is therefore used in two unrelated roles, and only the first i
 
 The Zig source builds with both the 0.16.0 release and the 0.18 nightly. The setup scripts vendor the nightly pinned in the Makefile (`ZIG_VERSIONS`) and fall back to 0.16.0 if it is no longer hosted; the Makefile uses whichever is in `tools/`, and `make ZIG=/path/to/zig` overrides it.
 
-No Zig-language code ends up in the C++, Odin or Rust binaries: Odin and Rust compile their own code with their own compilers and only hand the finished objects to `zig cc` to link, so that all four ports share one C++ runtime and one build of the physics library. macOS-native and web builds of the other ports do not use Zig at all (Apple clang and Emscripten respectively).
+No Zig-language code ends up in the C++, Odin or Rust binaries: Rust compiles its own code and Odin emits LLVM IR for clang to compile (emsdk's, or the one bundled in Zig), and `zig cc` only links the results, so that all four ports share one C++ runtime and one build of the physics library. macOS-native and web builds of the other ports do not use Zig at all (Apple clang and Emscripten respectively).
 
 On macOS, paths assume Homebrew at `/opt/homebrew`. Zig is vendored in `tools/`, so it does not need installing. Everything else is per-target:
 
@@ -70,7 +70,7 @@ On macOS, paths assume Homebrew at `/opt/homebrew`. Zig is vendored in `tools/`,
 | **Eigen** (headers) | C++ port | `brew install eigen` |
 | **CMake** | building Jolt Physics | `brew install cmake` |
 | Submodules: JoltPhysics, highway | all ports | `git submodule update --init` (see below) |
-| **Odin** | Odin port | `brew install odin` |
+| **Odin** (`dev-2026-12a` or newer) | Odin port | `brew install odin` |
 | **Rust** (rustup/cargo) | Rust port | https://rustup.rs |
 | **Emscripten SDK** | *all* web builds **and** the default native build* | https://emscripten.org (`emsdk install latest && emsdk activate latest`, then `source emsdk_env.sh`) |
 | **LLVM** (`llvm-windres`) | embedding the icon in Windows builds | `brew install llvm` |

@@ -8,53 +8,41 @@ import "base:intrinsics"
 import "core:c"
 import "core:mem"
 import "core:sys/posix"
+import CF "core:sys/darwin/CoreFoundation"
 import NS "core:sys/darwin/Foundation"
+import AK "vendor:darwin/AppKit"
 
 @(private="file")
 msg_send :: intrinsics.objc_send
 
 foreign import libSystem "system:System"
 
-CFTypeRef       :: rawptr
-CFAllocatorRef  :: rawptr
-CFDictionaryRef :: rawptr
-CFStringRef     :: rawptr
-CFNumberRef     :: rawptr
-IOSurfaceRef    :: rawptr
+IOSurfaceRef :: rawptr
 
 foreign libSystem {
-	kCFAllocatorDefault: CFAllocatorRef
-	kCFTypeDictionaryKeyCallBacks: rawptr
-	kCFTypeDictionaryValueCallBacks: rawptr
-	kIOSurfaceWidth: CFStringRef
-	kIOSurfaceHeight: CFStringRef
-	kIOSurfaceBytesPerElement: CFStringRef
-	kIOSurfaceBytesPerRow: CFStringRef
-	kIOSurfacePixelFormat: CFStringRef
+	kIOSurfaceWidth: CF.StringRef
+	kIOSurfaceHeight: CF.StringRef
+	kIOSurfaceBytesPerElement: CF.StringRef
+	kIOSurfaceBytesPerRow: CF.StringRef
+	kIOSurfacePixelFormat: CF.StringRef
 	kCAFilterNearest: rawptr
 	kCAGravityResize: rawptr
-	CFDictionaryCreate :: proc(allocator: CFAllocatorRef, keys: [^]CFStringRef, values: [^]rawptr, num: int, kcb, vcb: rawptr) -> CFDictionaryRef ---
-	CFNumberCreate :: proc(allocator: CFAllocatorRef, theType: c.int, valuePtr: rawptr) -> CFNumberRef ---
-	CFRelease :: proc(cf: CFTypeRef) ---
-	IOSurfaceCreate :: proc(props: CFDictionaryRef) -> IOSurfaceRef ---
+	IOSurfaceCreate :: proc(props: CF.DictionaryRef) -> IOSurfaceRef ---
 	IOSurfaceGetBaseAddress :: proc(s: IOSurfaceRef) -> rawptr ---
 	IOSurfaceGetBytesPerRow :: proc(s: IOSurfaceRef) -> uint ---
 	IOSurfaceGetAllocSize :: proc(s: IOSurfaceRef) -> uint ---
 	IOSurfaceLock :: proc(s: IOSurfaceRef, options: u32, seed: ^u32) -> c.int ---
 	IOSurfaceUnlock :: proc(s: IOSurfaceRef, options: u32, seed: ^u32) -> c.int ---
-	IOSurfaceAlignProperty :: proc(property: CFStringRef, value: uint) -> uint ---
+	IOSurfaceAlignProperty :: proc(property: CF.StringRef, value: uint) -> uint ---
 }
-
-kCFNumberSInt32Type: c.int : 3
-kCFNumberSInt64Type: c.int : 4
 
 NUM_SURFACES :: 3
 
-mac_window: ^NS.Window
-mac_view: ^NS.View
+mac_window: ^AK.Window
+mac_view: ^AK.View
 mac_quit_requested: bool
-mac_app: ^NS.Application
-mac_window_delegate: ^NS.WindowDelegate
+mac_app: ^AK.Application
+mac_window_delegate: ^AK.WindowDelegate
 
 mac_fb_format: Pixel_Format
 mac_fb: Surface
@@ -85,33 +73,33 @@ bind_render_surface :: proc(idx: int) {
 	mac_fb.pitch = c.int(IOSurfaceGetBytesPerRow(s))
 }
 
-make_number :: proc($T: typeid, ty: c.int, value: T) -> CFNumberRef {
+make_number :: proc($T: typeid, ty: CF.NumberType, value: T) -> CF.NumberRef {
 	v := value
-	return CFNumberCreate(kCFAllocatorDefault, ty, &v)
+	return CF.NumberCreate(CF.kAllocatorDefault, ty, &v)
 }
 
 create_surfaces :: proc(w, h: i32) -> bool {
 	bpr := IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, uint(w) * 4)
 	fmt: u32 = (u32('B') << 24) | (u32('G') << 16) | (u32('R') << 8) | u32('A')
 
-	n_w := make_number(i32, kCFNumberSInt32Type, w)
-	n_h := make_number(i32, kCFNumberSInt32Type, h)
-	n_bpe := make_number(i32, kCFNumberSInt32Type, i32(4))
-	n_bpr := make_number(i64, kCFNumberSInt64Type, i64(bpr))
-	n_fmt := make_number(u32, kCFNumberSInt32Type, fmt)
+	n_w := make_number(i32, .SInt32Type, w)
+	n_h := make_number(i32, .SInt32Type, h)
+	n_bpe := make_number(i32, .SInt32Type, i32(4))
+	n_bpr := make_number(i64, .SInt64Type, i64(bpr))
+	n_fmt := make_number(u32, .SInt32Type, fmt)
 	defer {
-		CFRelease(n_w)
-		CFRelease(n_h)
-		CFRelease(n_bpe)
-		CFRelease(n_bpr)
-		CFRelease(n_fmt)
+		CF.Release(n_w)
+		CF.Release(n_h)
+		CF.Release(n_bpe)
+		CF.Release(n_bpr)
+		CF.Release(n_fmt)
 	}
 
-	keys := [5]CFStringRef{kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfacePixelFormat}
+	keys := [5]rawptr{kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfacePixelFormat}
 	vals := [5]rawptr{n_w, n_h, n_bpe, n_bpr, n_fmt}
-	props := CFDictionaryCreate(kCFAllocatorDefault, &keys[0], &vals[0], 5, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks)
+	props := CF.DictionaryCreate(CF.kAllocatorDefault, &keys[0], &vals[0], 5, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	if props == nil do return false
-	defer CFRelease(props)
+	defer CF.Release(props)
 
 	for i in 0 ..< NUM_SURFACES {
 		mac_surfaces[i] = IOSurfaceCreate(props)
@@ -149,22 +137,22 @@ mac_init :: proc(w, h: i32, title: cstring) -> bool {
 	}
 	if !create_surfaces(w, h) do return false
 
-	mac_app = NS.Application_sharedApplication()
-	NS.Application_setActivationPolicy(mac_app, .Regular)
+	mac_app = AK.Application_sharedApplication()
+	AK.Application_setActivationPolicy(mac_app, .Regular)
 
 	rect := NS.Rect{{0, 0}, {NS.Float(w), NS.Float(h)}}
-	style := NS.WindowStyleMask{.Titled, .Closable, .Miniaturizable}
-	win := NS.Window_alloc()
-	mac_window = NS.Window_initWithContentRect(win, rect, style, .Buffered, NS.NO)
+	style := AK.WindowStyleMask{.Titled, .Closable, .Miniaturizable}
+	win := msg_send(^AK.Window, AK.Window, "alloc")
+	mac_window = AK.Window_initWithContentRect(win, rect, style, .Buffered, NS.NO)
 	if mac_window == nil do return false
-	title_str := NS.String_alloc()
-	title_str = NS.String_initWithCString(title_str, title, .UTF8)
-	NS.Window_setTitle(mac_window, title_str)
-	NS.Window_center(mac_window)
+	title_str := msg_send(^NS.String, NS.String, "alloc")
+	title_str = NS.String_initWithCString_encoding(title_str, title, NS.UTF8StringEncoding)
+	AK.Window_setTitle(mac_window, title_str)
+	AK.Window_center(mac_window)
 
-	mac_window_delegate = NS.window_delegate_register_and_alloc(
-		NS.WindowDelegateTemplate{
-			windowShouldClose = proc(_: ^NS.Window) -> NS.BOOL {
+	mac_window_delegate = AK.window_delegate_register_and_alloc(
+		AK.WindowDelegateTemplate{
+			windowShouldClose = proc(_: ^AK.Window) -> NS.BOOL {
 				request_quit()
 				return NS.NO
 			},
@@ -172,34 +160,34 @@ mac_init :: proc(w, h: i32, title: cstring) -> bool {
 		"SwrWindowDelegate",
 		nil,
 	)
-	NS.Window_setDelegate(mac_window, mac_window_delegate)
+	AK.Window_setDelegate(mac_window, mac_window_delegate)
 
-	view := NS.View_alloc()
-	mac_view = NS.View_initWithFrame(view, rect)
-	NS.View_setWantsLayer(mac_view, NS.YES)
-	layer := NS.View_layer(mac_view)
+	view := msg_send(^AK.View, AK.View, "alloc")
+	mac_view = AK.View_initWithFrame(view, rect)
+	AK.View_setWantsLayer(mac_view, NS.YES)
+	layer := AK.View_layer(mac_view)
 	msg_send(nil, layer, "setOpaque:", NS.BOOL(NS.YES))
 	msg_send(nil, layer, "setMagnificationFilter:", kCAFilterNearest)
 	msg_send(nil, layer, "setContentsGravity:", kCAGravityResize)
-	NS.Window_setContentView(mac_window, mac_view)
+	AK.Window_setContentView(mac_window, mac_view)
 
-	NS.Window_makeKeyAndOrderFront(mac_window, nil)
-	NS.Application_activateIgnoringOtherApps(mac_app, NS.YES)
-	NS.Application_finishLaunching(mac_app)
+	AK.Window_makeKeyAndOrderFront(mac_window, nil)
+	AK.Application_activateIgnoringOtherApps(mac_app, NS.YES)
+	AK.Application_finishLaunching(mac_app)
 	return true
 }
 
 mac_shutdown :: proc() {
 	if mac_window != nil {
-		NS.Window_setDelegate(mac_window, nil)
-		NS.Window_close(mac_window)
+		AK.Window_setDelegate(mac_window, nil)
+		AK.Window_close(mac_window)
 		mac_window = nil
 	}
 	mac_view = nil
 	mac_window_delegate = nil
 	for i in 0 ..< NUM_SURFACES {
 		if mac_surfaces[i] != nil {
-			CFRelease(mac_surfaces[i])
+			CF.Release(mac_surfaces[i])
 			mac_surfaces[i] = nil
 		}
 	}
@@ -217,8 +205,8 @@ mac_present :: proc() {
 
 	msg_send(nil, TransactionClass, "begin")
 	msg_send(nil, TransactionClass, "setDisableActions:", NS.BOOL(NS.YES))
-	layer := NS.View_layer(mac_view)
-	NS.Layer_setContents(layer, done)
+	layer := AK.View_layer(mac_view)
+	msg_send(nil, layer, "setContents:", done)
 	msg_send(nil, TransactionClass, "commit")
 
 	mac_render_index = (mac_render_index + 1) % NUM_SURFACES
@@ -237,8 +225,8 @@ view_frame :: proc() -> NS.Rect {
 	return msg_send(NS.Rect, mac_view, "frame")
 }
 
-fill_mouse_in_view :: proc(e: ^NS.Event, out: ^Event, down: bool) -> bool {
-	p := NS.Event_locationInWindow(e)
+fill_mouse_in_view :: proc(e: ^AK.Event, out: ^Event, down: bool) -> bool {
+	p := AK.Event_locationInWindow(e)
 	if !point_in_rect(p, view_frame()) do return false
 	out.type = .MouseButton
 	out.button = 1
@@ -255,19 +243,19 @@ mac_poll_event :: proc(out: ^Event) -> bool {
 	}
 	distant_past := NS.Date_distantPast()
 	for {
-		e := NS.Application_nextEventMatchingMask(
+		e := AK.Application_nextEventMatchingMask(
 			mac_app,
-			NS.EventMaskAny,
+			AK.EventMaskAny,
 			distant_past,
 			NS.DefaultRunLoopMode,
 			NS.YES,
 		)
 		if e == nil do return false
-		etype := NS.Event_type(e)
+		etype := AK.Event_type(e)
 		#partial switch etype {
 		case .KeyDown:
-			if NS.Event_isARepeat(e) == NS.YES do continue
-			chars := NS.Event_characters(e)
+			if AK.Event_isARepeat(e) == NS.YES do continue
+			chars := AK.Event_characters(e)
 			if chars != nil && NS.String_length(chars) > 0 {
 				ch := NS.String_characterAtIndex(chars, 0)
 				if ch < 128 {
@@ -279,29 +267,29 @@ mac_poll_event :: proc(out: ^Event) -> bool {
 			continue
 		case .LeftMouseDown:
 			if fill_mouse_in_view(e, out, true) do return true
-			NS.Application_sendEvent(mac_app, e)
+			AK.Application_sendEvent(mac_app, e)
 			continue
 		case .LeftMouseUp:
 			if fill_mouse_in_view(e, out, false) do return true
-			NS.Application_sendEvent(mac_app, e)
+			AK.Application_sendEvent(mac_app, e)
 			continue
 		case .LeftMouseDragged:
-			p := NS.Event_locationInWindow(e)
+			p := AK.Event_locationInWindow(e)
 			if point_in_rect(p, view_frame()) {
 				out.type = .MouseMotion
-				out.xrel = i32(NS.Event_deltaX(e))
-				out.yrel = i32(NS.Event_deltaY(e))
+				out.xrel = i32(AK.Event_deltaX(e))
+				out.yrel = i32(AK.Event_deltaY(e))
 				return true
 			}
-			NS.Application_sendEvent(mac_app, e)
+			AK.Application_sendEvent(mac_app, e)
 			continue
 		case .ScrollWheel:
 			out.type = .MouseWheel
-			out.wheel_y = i32(NS.Event_scrollingDeltaY(e))
+			out.wheel_y = i32(AK.Event_scrollingDeltaY(e))
 			if out.wheel_y != 0 do return true
 			continue
 		case:
-			NS.Application_sendEvent(mac_app, e)
+			AK.Application_sendEvent(mac_app, e)
 			continue
 		}
 	}

@@ -51,6 +51,7 @@ when HAS_AVX2 {
 	}
 }
 
+@(fast_math=FAST_MATH)
 round_int :: #force_inline proc(f: f32) -> i32 { return i32(f + (f < 0.0 ? -0.5 : 0.5)) }
 set16     :: #force_inline proc(v: i32) -> V { return V(i16(v)) }
 shl16     :: #force_inline proc(v: V, $n: u16) -> V { return simd.shl_masked(v, VU(n)) }

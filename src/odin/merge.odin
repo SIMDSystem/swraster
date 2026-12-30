@@ -66,7 +66,8 @@ tri_ref_greater :: proc(a, b: Tri_Ref) -> bool {
 }
 
 sort_tri_refs :: proc(items: ^Tri_Ref_List, ascending: bool) {
-	slice.sort_by(items[:], ascending ? tri_ref_less : tri_ref_greater)
+	if ascending do slice.sort_by(items[:], tri_ref_less)
+	else do slice.sort_by(items[:], tri_ref_greater)
 }
 
 merge_sorted_runs_tri_ref :: proc(items: ^Tri_Ref_List, mid: int, scratch: ^Tri_Ref_List, count: int = -1) {
