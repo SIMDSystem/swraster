@@ -14,15 +14,14 @@ const draw = @import("draw.zig");
 const threading = @import("threading.zig");
 const profiler = @import("thread_profiler.zig");
 const renderer_context = @import("renderer_context.zig");
-const scene = @import("scene.zig");
 const geom = @import("geometry.zig");
 const merge = @import("merge.zig");
+const tl_simd = @import("tl_simd.zig");
 
 const Vec3 = la.Vec3;
 const Vec4 = la.Vec4;
 const Mat4 = la.Mat4;
-const Vertex3D = geom.Vertex3D;
-const VertexVaryings = clip.VertexVaryings;
+const TriangleIndices = geom.TriangleIndices;
 const ClipVertex = clip.ClipVertex;
 const ShadowVertex = shadow.ShadowVertex;
 const TriRef = buffers.TriRef;
@@ -30,113 +29,65 @@ const TrianglePool = buffers.TrianglePool;
 const TriRefList = buffers.TriRefList;
 const TLSharedData = buffers.TLSharedData;
 const RendererContext = renderer_context.RendererContext;
-const OccluderEye = cull.OccluderEye;
 const TLJobTag = profiler.TLJobTag;
 
-// Inclusive tile-bin footprint of a triangle, or null when fully off screen.
-const TileRange = struct {
-    first_col: i32,
-    last_col: i32,
-    first_strip: i32,
-    last_strip: i32,
+// Files each finished triangle under the tiles it touches, or in the global list when
+// it spans more than 4.
+const TriangleSink = struct {
+    worker_id: i32,
+    bins: []TriRefList,
+    global: *TriRefList,
+    sort_bias: f32 = 0.0,
 
-    fn binCount(self: TileRange) i32 {
-        return (self.last_col - self.first_col + 1) * (self.last_strip - self.first_strip + 1);
-    }
-};
-
-fn screenTileRange(x0: f32, x1: f32, x2: f32, y0: f32, y1: f32, y2: f32, width: i32, height: i32) ?TileRange {
-    var x_min: i32 = @intFromFloat(@floor(@min(x0, @min(x1, x2))));
-    var x_max: i32 = @intFromFloat(@ceil(@max(x0, @max(x1, x2))));
-    var y_min: i32 = @intFromFloat(@floor(@min(y0, @min(y1, y2))));
-    var y_max: i32 = @intFromFloat(@ceil(@max(y0, @max(y1, y2))));
-    if (x_max < 0 or x_min >= width or y_max < 0 or y_min >= height) return null;
-    if (x_min < 0) x_min = 0;
-    if (x_max >= width) x_max = width - 1;
-    if (y_min < 0) y_min = 0;
-    if (y_max >= height) y_max = height - 1;
-    var range = TileRange{
-        .first_col = config.tileColumnForX(width, x_min),
-        .last_col = config.tileColumnForX(width, x_max),
-        .first_strip = @divTrunc(y_min * config.NUM_STRIPS, height),
-        .last_strip = @divTrunc(y_max * config.NUM_STRIPS, height),
-    };
-    if (range.first_strip < 0) range.first_strip = 0;
-    if (range.last_strip >= config.NUM_STRIPS) range.last_strip = config.NUM_STRIPS - 1;
-    if (range.first_col > range.last_col or range.first_strip > range.last_strip) return null;
-    return range;
-}
-
-// File a triangle under each tile it touches, or in the global list when it
-// spans more than 4.
-fn binTriangle(ref: TriRef, v0: anytype, v1: anytype, v2: anytype, width: i32, height: i32, bins: []TriRefList, global: *TriRefList) void {
-    const NS = config.NUM_STRIPS;
-    if (screenTileRange(v0.x, v1.x, v2.x, v0.y, v1.y, v2.y, width, height)) |rg| {
-        if (rg.binCount() <= 4) {
-            var cc = rg.first_col;
-            while (cc <= rg.last_col) : (cc += 1) {
-                var s = rg.first_strip;
-                while (s <= rg.last_strip) : (s += 1) bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, ref) catch @panic("OOM");
-            }
+    pub inline fn emit(self: TriangleSink, index: usize, mean_z: f32, t: tl_simd.TileRange) void {
+        const ref = TriRef.init(mean_z + self.sort_bias, self.worker_id, index);
+        if ((t.last_col - t.first_col + 1) * (t.last_strip - t.first_strip + 1) > 4) {
+            self.global.append(std.heap.c_allocator, ref) catch @panic("OOM");
             return;
         }
-    }
-    global.append(std.heap.c_allocator, ref) catch @panic("OOM");
-}
-
-fn computeVertexColor(v: *const Vertex3D, tl_shared: *const TLSharedData, base_color: Vec3) Vec3 {
-    var N = v.normal;
-    const N_len = N.norm();
-    if (N_len < 0.0001) return Vec3.init(0.1, 0.1, 0.1);
-    N = N.scale(1.0 / N_len);
-
-    var L = tl_shared.light_dir;
-    var light_scale: f32 = 1.0;
-    if (tl_shared.use_spotlight) {
-        L = tl_shared.light_pos.sub(v.position.head3());
-        const l_len2 = L.squaredNorm();
-        if (l_len2 > 0.000001) {
-            L = L.scale(1.0 / @sqrt(l_len2));
-            const cone_cos = L.neg().dot(tl_shared.spot_dir);
-            light_scale = @min(1.0, @max(0.0, (cone_cos - tl_shared.spot_outer_cos) / (tl_shared.spot_inner_cos - tl_shared.spot_outer_cos)));
-            light_scale *= 3.5 / (1.0 + 0.004 * l_len2);
-        } else {
-            light_scale = 0.0;
+        var cc = t.first_col;
+        while (cc <= t.last_col) : (cc += 1) {
+            var s = t.first_strip;
+            while (s <= t.last_strip) : (s += 1) self.bins[@intCast(cc * config.NUM_STRIPS + s)].append(std.heap.c_allocator, ref) catch @panic("OOM");
         }
     }
-    const N_dot_L = N.dot(L);
-    const clamped = @max(0.0, N_dot_L) * 0.8 * light_scale;
-    const ambient = Vec3.init(0.35, 0.35, 0.35);
-    const illumination = Vec3.constant(clamped).add(ambient);
-    return illumination.cwiseProduct(base_color);
-}
-
-// Where one worker's finished triangles go this frame.
-const Sink = struct {
-    worker_id: i32,
-    pool: *TrianglePool,
-    output: *buffers.TLThreadOutput,
 };
 
-fn addTriangle(tl_shared: *const TLSharedData, sink: Sink, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, inst_texture: anytype, inst_type: scene.InstanceType, ground_sort_bias: f32, debug_unlit_red: bool) void {
-    const setup = draw.buildRasterTriangleSetup(v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height);
-    if (!setup.valid) return;
-    const ref = TriRef.init((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, sink.pool.rgb.items.len);
-    sink.pool.rgb.append(std.heap.c_allocator, .{ .v0 = v0.*, .v1 = v1.*, .v2 = v2.*, .rgb_setup = setup, .texture = inst_texture, .debug_unlit_red = debug_unlit_red }) catch @panic("OOM");
-    const out = sink.output;
-    const transparent = inst_type == .torus;
-    binTriangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, if (transparent) out.trans_bins else out.opaque_bins, if (transparent) &out.trans else &out.opaque_list);
+// Mesh triangles `list` as indices into the pool, whose copy of the mesh starts at `base`.
+fn gatherTriangles(out: *std.ArrayList(TriangleIndices), mesh: *const geom.Mesh, list: []const u32, base: u32) void {
+    out.clearRetainingCapacity();
+    out.ensureTotalCapacity(std.heap.c_allocator, list.len) catch @panic("OOM");
+    for (list) |t| {
+        const tri = mesh.triangles[t];
+        out.appendAssumeCapacity(.{ base + tri[0], base + tri[1], base + tri[2] });
+    }
 }
 
-fn emitShadowTriangle(tl_shared: *const TLSharedData, sink: Sink, a: ClipVertex, b: ClipVertex, c: ClipVertex, screendoor_mask: i32) void {
-    var tri: buffers.ShadowTriangle = undefined;
-    if (!shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(a.position), &tri.v0) or
-        !shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(b.position), &tri.v1) or
-        !shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(c.position), &tri.v2)) return;
-    tri.screendoor_mask = screendoor_mask;
-    const ref = TriRef.init((tri.v0.z + tri.v1.z + tri.v2.z) * (1.0 / 3.0), sink.worker_id, sink.pool.shadow.items.len);
-    sink.pool.shadow.append(std.heap.c_allocator, tri) catch @panic("OOM");
-    binTriangle(ref, tri.v0, tri.v1, tri.v2, config.SHADOW_MAP_SIZE, config.SHADOW_MAP_SIZE, sink.output.shadow_bins, &sink.output.shadow);
+// Triangles straddling a near plane become one or two with new vertices.
+fn addClippedShadowTriangle(tl_shared: *const TLSharedData, in: *const [3]ClipVertex, pool: *TrianglePool, out: *std.ArrayList(TriangleIndices)) void {
+    var clipped: [4]ClipVertex = undefined;
+    const count: usize = @intCast(clip.clipTriangleNear(in, &clipped, &tl_shared.shadow_view_matrix, tl_shared.shadow_near));
+    if (count < 3) return;
+    const first: u32 = @intCast(pool.shadow_vertices.count);
+    for (clipped[0..count]) |v| {
+        var projected = ShadowVertex{};
+        _ = shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(v.position), &projected);
+        pool.shadow_vertices.append(projected);
+    }
+    for (2..count) |k| out.append(std.heap.c_allocator, .{ first, first + @as(u32, @intCast(k)) - 1, first + @as(u32, @intCast(k)) }) catch @panic("OOM");
+}
+
+fn addClippedTriangle(tl_shared: *const TLSharedData, in: *const [3]ClipVertex, pool: *TrianglePool, out: *std.ArrayList(TriangleIndices)) void {
+    var clipped: [4]ClipVertex = undefined;
+    const identity = Mat4.identity();
+    const count: usize = @intCast(clip.clipTriangleNear(in, &clipped, &identity, config.NEAR_PLANE));
+    if (count < 3) return;
+    const first: u32 = @intCast(pool.vertices.count);
+    for (clipped[0..count]) |*v| pool.vertices.append(clip.projectClipVertex(v, &tl_shared.projection, &tl_shared.shadow_matrix, tl_shared.screen_width, tl_shared.screen_height));
+    for (2..count) |k| {
+        if (clip.isBackFaceClipVertices(&clipped[0], &clipped[k - 1], &clipped[k])) continue;
+        out.append(std.heap.c_allocator, .{ first, first + @as(u32, @intCast(k)) - 1, first + @as(u32, @intCast(k)) }) catch @panic("OOM");
+    }
 }
 
 pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererContext, current_frame: i32) void {
@@ -144,7 +95,6 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     const tl_shared = ctx.tl_shared;
     const tl_buf_idx: usize = @intCast(@mod(current_frame, 2));
     const pool = &ctx.triangle_pools[tl_buf_idx][@intCast(worker_id)];
-    const sink = Sink{ .worker_id = worker_id, .pool = pool, .output = output };
 
     const work_start_ts = platform.perfCounter();
     const work_start_cpu_ns = platform.threadCpuNs();
@@ -152,8 +102,10 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     output.opaque_list.clearRetainingCapacity();
     output.trans.clearRetainingCapacity();
     output.shadow.clearRetainingCapacity();
-    pool.rgb.clearRetainingCapacity();
-    pool.shadow.clearRetainingCapacity();
+    pool.vertices.count = 0;
+    pool.shadow_vertices.count = 0;
+    pool.rgb.count = 0;
+    pool.shadow.count = 0;
     for (output.opaque_bins, output.trans_bins, output.shadow_bins) |*ob, *tb, *sb| {
         ob.clearRetainingCapacity();
         tb.clearRetainingCapacity();
@@ -165,10 +117,6 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     const start_idx = worker_id * instances_per_thread;
     const end_idx = @min(start_idx + instances_per_thread, num_instances);
 
-    // Per-worker scratch; transformVertices fully overwrites both, so no clear.
-    const eye_space_vertices = &output.eye_scratch;
-    const clip_space_vertices = &output.clip_scratch;
-
     const pose_snapshot = tl_shared.pose_snapshot.?;
 
     var i = start_idx;
@@ -178,8 +126,6 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
         const inst = tl_shared.instances.?.items[instance_idx];
 
         const mesh = &tl_shared.meshes[@intCast(@intFromEnum(inst.type))];
-        const src_vertices = mesh.vertices;
-        const src_faces = mesh.faces;
         const src_bound_radius = mesh.bound_radius;
 
         const pose = pose_snapshot.poses.items[instance_idx];
@@ -215,188 +161,79 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
 
         var small_ball_camera_occluded = false;
         if (inst.type == .smallball and tl_shared.occluders_eye != null and (camera_visible or shadow_visible)) {
-            const occluders = tl_shared.occluders_eye.?;
-            var cam_occ = !camera_visible;
-            var shd_occ = !shadow_visible;
-            for (occluders.items) |occ| {
-                if (!cam_occ and cull.pointOccludedBySphere(Vec3.zero(), center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)) {
-                    cam_occ = true;
-                }
-                if (!shd_occ) {
-                    const shadow_occluded = if (tl_shared.use_spotlight)
-                        cull.pointOccludedBySphere(tl_shared.light_pos, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-                    else
-                        cull.directionalOccludedBySphere(tl_shared.light_dir, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius);
-                    if (shadow_occluded) shd_occ = true;
-                }
-                if (cam_occ and shd_occ) break;
-            }
+            const occluders = tl_shared.occluders_eye.?.items;
+            const cam_occ = !camera_visible or tl_simd.occludedFromPoint(Vec3.zero(), center_eye3, src_bound_radius, occluders);
+            const shd_occ = !shadow_visible or if (tl_shared.use_spotlight)
+                tl_simd.occludedFromPoint(tl_shared.light_pos, center_eye3, src_bound_radius, occluders)
+            else
+                tl_simd.occludedFromDirection(tl_shared.light_dir, center_eye3, src_bound_radius, occluders);
             if (cam_occ) {
                 small_ball_camera_occluded = true;
                 if (!config.DEBUG_DRAW_CAMERA_OCCLUDED_RED) camera_visible = false;
             }
             if (shd_occ) shadow_visible = false;
         }
+        // Objects wholly in front of the near plane drop out; for the rest only
+        // triangles that straddle it reach the clipper.
+        if (center_eye.z - src_bound_radius > -config.NEAR_PLANE) camera_visible = false;
         if (!camera_visible and !shadow_visible) continue;
 
-        var needs_near_clip = false;
-        if (camera_visible and config.ENABLE_NEAR_CLIP) {
-            if (center_eye.z - src_bound_radius > -config.NEAR_PLANE) {
-                camera_visible = false;
-                if (!shadow_visible) continue;
-            } else {
-                needs_near_clip = (center_eye.z + src_bound_radius > -config.NEAR_PLANE);
-            }
-        }
+        // Transform each vertex once, then cull, set up and bin whole vectors of
+        // triangles that only refer to them.
+        // Untextured uses the instance tint, except the lamp housing, which carries
+        // per-face colour; textured uses the mesh's.
+        const tint: ?Vec3 = if (inst.texture == null and inst.type != .lamp) Vec3.init(inst.color_r, inst.color_g, inst.color_b) else null;
+        const first_vertex: u32 = @intCast(pool.vertices.count);
+        const first_shadow_vertex: u32 = @intCast(pool.shadow_vertices.count);
+        const varyings = if (camera_visible) pool.vertices.grow(mesh.vertex_count) else null;
+        const shadow_out = if (shadow_visible) pool.shadow_vertices.grow(mesh.vertex_count) else null;
+        const eye_vertices = output.eye_vertices.grow(mesh.vertex_count);
+        tl_simd.transformVertices(mesh, &mv, tl_shared, tint, eye_vertices, varyings, shadow_out);
+        if (camera_visible) pool.vertices.count += mesh.vertex_count;
+        if (shadow_visible) pool.shadow_vertices.count += mesh.vertex_count;
+        // The cone test excludes the ground: its huge triangles have all corners
+        // outside but their interiors carry the visible floor shadow.
+        const visible = &output.visible;
+        tl_simd.cullTriangles(mesh, eye_vertices, tl_shared, camera_visible, shadow_visible, tl_shared.use_spotlight and inst.type != .ground, visible);
 
-        clip.transformVertices(src_vertices, eye_space_vertices, &mv);
-
-        if (camera_visible and !needs_near_clip) {
-            clip_space_vertices.resize(std.heap.c_allocator, eye_space_vertices.items.len) catch @panic("OOM");
-            for (clip_space_vertices.items, eye_space_vertices.items) |*cv, ev| {
-                cv.* = ev;
-                cv.position = tl_shared.projection.mulVec4(ev.position);
-            }
-        }
-
-        for (src_faces.items) |face| {
-            const v0_eye = &eye_space_vertices.items[@intCast(face.v0)];
-            const v1_eye = &eye_space_vertices.items[@intCast(face.v1)];
-            const v2_eye = &eye_space_vertices.items[@intCast(face.v2)];
-            const base_color = if (inst.texture == null and inst.type != .lamp)
-                Vec3.init(inst.color_r, inst.color_g, inst.color_b)
-            else
-                Vec3.init(face.r, face.g, face.b);
-
-            const c0 = computeVertexColor(v0_eye, tl_shared, base_color);
-            const c1 = computeVertexColor(v1_eye, tl_shared, base_color);
-            const c2 = computeVertexColor(v2_eye, tl_shared, base_color);
-            const s0 = if (config.ENABLE_PHONG_SHADING) base_color else c0;
-            const s1 = if (config.ENABLE_PHONG_SHADING) base_color else c1;
-            const s2 = if (config.ENABLE_PHONG_SHADING) base_color else c2;
-            const face_normal = (v1_eye.position.head3().sub(v0_eye.position.head3())).cross(v2_eye.position.head3().sub(v0_eye.position.head3()));
-            const shadow_light_vec = if (tl_shared.use_spotlight)
-                tl_shared.light_pos.sub(v0_eye.position.head3().add(v1_eye.position.head3()).add(v2_eye.position.head3()).scale(1.0 / 3.0)).normalized()
-            else
-                tl_shared.light_dir;
-            const shadow_backface = face_normal.dot(shadow_light_vec) < 0.0;
-
-            var cone_culled = false;
-            if (tl_shared.use_spotlight and shadow_visible and shadow_backface and inst.type != .ground) {
-                const Lp = tl_shared.light_pos;
-                const D = tl_shared.spot_dir;
-                const co = tl_shared.spot_outer_cos;
-                const co2 = co * co;
-                const outside = struct {
-                    fn f(p: Vec3, L2: Vec3, D2: Vec3, co2_2: f32) bool {
-                        const to_v = p.sub(L2);
-                        const along = to_v.dot(D2);
-                        if (along <= 0.0) return true;
-                        return along * along < co2_2 * to_v.squaredNorm();
-                    }
-                }.f;
-                cone_culled = outside(v0_eye.position.head3(), Lp, D, co2) and
-                    outside(v1_eye.position.head3(), Lp, D, co2) and
-                    outside(v2_eye.position.head3(), Lp, D, co2);
-            }
-            if (shadow_visible and shadow_backface and !cone_culled) {
-                var shadow_in = [3]ClipVertex{
-                    .{ .position = v0_eye.position, .normal = v0_eye.normal, .r = s0.x, .g = s0.y, .b = s0.z, .a = face.a, .u = v0_eye.u, .v = v0_eye.v },
-                    .{ .position = v1_eye.position, .normal = v1_eye.normal, .r = s1.x, .g = s1.y, .b = s1.z, .a = face.a, .u = v1_eye.u, .v = v1_eye.v },
-                    .{ .position = v2_eye.position, .normal = v2_eye.normal, .r = s2.x, .g = s2.y, .b = s2.z, .a = face.a, .u = v2_eye.u, .v = v2_eye.v },
-                };
-                if (tl_shared.use_spotlight) {
-                    var shadow_clipped: [4]ClipVertex = undefined;
-                    const shadow_count = clip.clipTriangleNear(&shadow_in, &shadow_clipped, &tl_shared.shadow_view_matrix, tl_shared.shadow_near);
-                    if (shadow_count >= 3) {
-                        emitShadowTriangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
-                        if (shadow_count == 4) emitShadowTriangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
-                    }
-                } else {
-                    emitShadowTriangle(tl_shared, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
+        const triangles = &output.triangles;
+        if (shadow_visible) {
+            gatherTriangles(triangles, mesh, visible.shadow.items, first_shadow_vertex);
+            for (visible.shadow_clip.items) |t| {
+                var in = [_]ClipVertex{.{}} ** 3;
+                for (&in, mesh.triangles[t]) |*v, index| {
+                    const e = eye_vertices[index];
+                    v.position = Vec4.init(e.x, e.y, e.z, 1.0);
                 }
+                addClippedShadowTriangle(tl_shared, &in, pool, triangles);
             }
-
-            if (!camera_visible) continue;
-            const debug_unlit_red = config.DEBUG_DRAW_CAMERA_OCCLUDED_RED and inst.type == .smallball and small_ball_camera_occluded;
-            const ground_sort_bias: f32 = if (inst.type == .ground) 1.0e6 else 0.0;
-
-            if (!needs_near_clip) {
-                if (clip.isBackFace(v0_eye, v1_eye, v2_eye)) continue;
-
-                var v0 = clip.projectVertex(&clip_space_vertices.items[@intCast(face.v0)], tl_shared.screen_width, tl_shared.screen_height);
-                var v1 = clip.projectVertex(&clip_space_vertices.items[@intCast(face.v1)], tl_shared.screen_width, tl_shared.screen_height);
-                var v2 = clip.projectVertex(&clip_space_vertices.items[@intCast(face.v2)], tl_shared.screen_width, tl_shared.screen_height);
-
-                v0.r = s0.x;
-                v0.g = s0.y;
-                v0.b = s0.z;
-                v0.a = face.a;
-                v1.r = s1.x;
-                v1.g = s1.y;
-                v1.b = s1.z;
-                v1.a = face.a;
-                v2.r = s2.x;
-                v2.g = s2.y;
-                v2.b = s2.z;
-                v2.a = face.a;
-                v0.nx = v0_eye.normal.x;
-                v0.ny = v0_eye.normal.y;
-                v0.nz = v0_eye.normal.z;
-                v1.nx = v1_eye.normal.x;
-                v1.ny = v1_eye.normal.y;
-                v1.nz = v1_eye.normal.z;
-                v2.nx = v2_eye.normal.x;
-                v2.ny = v2_eye.normal.y;
-                v2.nz = v2_eye.normal.z;
-                v0.ex = v0_eye.position.x;
-                v0.ey = v0_eye.position.y;
-                v0.ez = v0_eye.position.z;
-                v1.ex = v1_eye.position.x;
-                v1.ey = v1_eye.position.y;
-                v1.ez = v1_eye.position.z;
-                v2.ex = v2_eye.position.x;
-                v2.ey = v2_eye.position.y;
-                v2.ez = v2_eye.position.z;
-                const sh0 = tl_shared.shadow_matrix.mulVec4(v0_eye.position);
-                const sh1 = tl_shared.shadow_matrix.mulVec4(v1_eye.position);
-                const sh2 = tl_shared.shadow_matrix.mulVec4(v2_eye.position);
-                v0.ss = sh0.x;
-                v0.st = sh0.y;
-                v0.sr = sh0.z;
-                v0.sq = sh0.w;
-                v1.ss = sh1.x;
-                v1.st = sh1.y;
-                v1.sr = sh1.z;
-                v1.sq = sh1.w;
-                v2.ss = sh2.x;
-                v2.st = sh2.y;
-                v2.sr = sh2.z;
-                v2.sq = sh2.w;
-                addTriangle(tl_shared, sink, &v0, &v1, &v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
-            } else {
-                var in = [3]ClipVertex{
-                    .{ .position = v0_eye.position, .normal = v0_eye.normal, .r = s0.x, .g = s0.y, .b = s0.z, .a = face.a, .u = v0_eye.u, .v = v0_eye.v },
-                    .{ .position = v1_eye.position, .normal = v1_eye.normal, .r = s1.x, .g = s1.y, .b = s1.z, .a = face.a, .u = v1_eye.u, .v = v1_eye.v },
-                    .{ .position = v2_eye.position, .normal = v2_eye.normal, .r = s2.x, .g = s2.y, .b = s2.z, .a = face.a, .u = v2_eye.u, .v = v2_eye.v },
-                };
-                var clipped: [4]ClipVertex = undefined;
-                const identity = Mat4.identity();
-                const clipped_count = clip.clipTriangleNear(&in, &clipped, &identity, config.NEAR_PLANE);
-                if (clipped_count < 3) continue;
-
-                const emit = struct {
-                    fn f(tls: *const TLSharedData, out: Sink, a: ClipVertex, b: ClipVertex, c: ClipVertex, tex2: anytype, itype: scene.InstanceType, gbias: f32, dred: bool) void {
-                        if (clip.isBackFaceClipVertices(&a, &b, &c)) return;
-                        const p0 = clip.projectClipVertex(&a, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
-                        const p1 = clip.projectClipVertex(&b, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
-                        const p2 = clip.projectClipVertex(&c, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
-                        addTriangle(tls, out, &p0, &p1, &p2, tex2, itype, gbias, dred);
-                    }
-                }.f;
-                emit(tl_shared, sink, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
-                if (clipped_count == 4) emit(tl_shared, sink, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
+            const sink = TriangleSink{ .worker_id = worker_id, .bins = output.shadow_bins, .global = &output.shadow };
+            tl_simd.setupShadowTriangles(triangles.items, pool.shadow_vertices.ptr(), inst.shadow_screendoor_mask, &pool.shadow, sink);
+        }
+        if (camera_visible) {
+            gatherTriangles(triangles, mesh, visible.camera.items, first_vertex);
+            for (visible.camera_clip.items) |t| {
+                var in: [3]ClipVertex = undefined;
+                for (&in, mesh.triangles[t]) |*v, index| {
+                    const p = pool.vertices.ptr()[first_vertex + index];
+                    v.* = .{ .position = Vec4.init(p.ex, p.ey, p.ez, 1.0), .normal = Vec3.init(p.nx, p.ny, p.nz), .r = p.r, .g = p.g, .b = p.b, .a = p.a, .u = p.u, .v = p.v };
+                }
+                addClippedTriangle(tl_shared, &in, pool, triangles);
             }
+            const transparent = inst.type == .torus;
+            const sink = TriangleSink{
+                .worker_id = worker_id,
+                .bins = if (transparent) output.trans_bins else output.opaque_bins,
+                .global = if (transparent) &output.trans else &output.opaque_list,
+                // Bias ground sort_z so it draws last; early-Z then skips its
+                // shadow/lighting/texture work for any pixel already covered.
+                .sort_bias = if (inst.type == .ground) 1.0e6 else 0.0,
+            };
+            tl_simd.setupTriangles(triangles.items, pool.vertices.ptr(), .{
+                .texture = inst.texture,
+                .is_opaque = mesh.is_opaque,
+                .debug_unlit_red = config.DEBUG_DRAW_CAMERA_OCCLUDED_RED and inst.type == .smallball and small_ball_camera_occluded,
+            }, tl_shared.screen_width, tl_shared.screen_height, &pool.rgb, sink);
         }
     }
 
@@ -434,7 +271,7 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
                 const cone_cpu_ns = if (cone_end_cpu_ns > cone_start_cpu_ns) cone_end_cpu_ns - cone_start_cpu_ns else 0;
                 profiler.profilerRecordTl(ctx.profiler, worker_id, cone_start_ts, cone_end_ts, cone_cpu_ns, @intFromEnum(TLJobTag.Spotlight));
             } else {
-                cone_buf.valid = false;
+                cone_buf.tris.count = 0;
             }
         }
     }

@@ -33,6 +33,61 @@ pub const Face = struct {
 pub const RenderVertexList = std.ArrayList(Vertex3D);
 pub const FaceList = std.ArrayList(Face);
 
+pub const TriangleIndices = [3]u32;
+
+// A mesh as the T&L workers read it: one stream per attribute, padded so SIMD loads
+// never run off the end. Face colours live on the vertices.
+pub const Mesh = struct {
+    pub const Stream = enum { px, py, pz, nx, ny, nz, r, g, b, a, u, v };
+    const STREAM_COUNT = @typeInfo(Stream).@"enum".fields.len;
+
+    streams: []f32, // STREAM_COUNT runs of `stride`
+    triangles: []TriangleIndices,
+    vertex_count: usize,
+    stride: usize,
+    bound_radius: f32,
+    is_opaque: bool,
+
+    pub inline fn stream(self: *const Mesh, s: Stream) [*]const f32 {
+        return self.streams.ptr + @as(usize, @intFromEnum(s)) * self.stride;
+    }
+
+    pub fn build(alloc: std.mem.Allocator, vertices: []const Vertex3D, faces: []const Face) !Mesh {
+        // Keep only vertices a face uses, split where faces of different colour share one.
+        const Key = struct { vertex: i32, color: [4]u32 };
+        const Used = struct { vertex: *const Vertex3D, face: *const Face };
+        var index_of: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+        defer index_of.deinit(alloc);
+        var used: std.ArrayList(Used) = .empty;
+        defer used.deinit(alloc);
+        const triangles = try alloc.alloc(TriangleIndices, faces.len);
+        var is_opaque = true;
+        for (triangles, faces) |*tri, *face| {
+            for (tri, [3]i32{ face.v0, face.v1, face.v2 }) |*index, corner| {
+                const entry = try index_of.getOrPut(alloc, .{ .vertex = corner, .color = @bitCast([4]f32{ face.r, face.g, face.b, face.a }) });
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = @intCast(used.items.len);
+                    try used.append(alloc, .{ .vertex = &vertices[@intCast(corner)], .face = face });
+                }
+                index.* = entry.value_ptr.*;
+            }
+            is_opaque = is_opaque and face.a >= 0.995;
+        }
+        const stride = std.mem.alignForward(usize, used.items.len, 8);
+        const streams = try alloc.alloc(f32, stride * STREAM_COUNT);
+        @memset(streams, 0.0);
+        for (used.items, 0..) |src, i| {
+            const v = src.vertex;
+            const f = src.face;
+            const attributes = [STREAM_COUNT]f32{ v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, f.r, f.g, f.b, f.a, v.u, v.v };
+            for (attributes, 0..) |value, k| streams[k * stride + i] = value;
+        }
+        var max_r2: f32 = 0.0;
+        for (vertices) |v| max_r2 = @max(max_r2, v.position.head3().squaredNorm());
+        return .{ .streams = streams, .triangles = triangles, .vertex_count = used.items.len, .stride = stride, .bound_radius = @sqrt(max_r2), .is_opaque = is_opaque };
+    }
+};
+
 // Utah Teapot Bezier patch control points (32 patches, 4x4 control points each).
 pub const teapot_data = [32][4][4][3]f32{
     .{ .{ .{ 1.4, 2.25, 0.0 }, .{ 1.3375, 2.38125, 0.0 }, .{ 1.4375, 2.38125, 0.0 }, .{ 1.5, 2.25, 0.0 } }, .{ .{ 1.4, 2.25, 0.784 }, .{ 1.3375, 2.38125, 0.749 }, .{ 1.4375, 2.38125, 0.805 }, .{ 1.5, 2.25, 0.84 } }, .{ .{ 0.784, 2.25, 1.4 }, .{ 0.749, 2.38125, 1.3375 }, .{ 0.805, 2.38125, 1.4375 }, .{ 0.84, 2.25, 1.5 } }, .{ .{ 0.0, 2.25, 1.4 }, .{ 0.0, 2.38125, 1.3375 }, .{ 0.0, 2.38125, 1.4375 }, .{ 0.0, 2.25, 1.5 } } },

@@ -2,126 +2,38 @@
 
 package main
 
-import "core:math"
 import "core:sync"
-tl_screen_tile_range :: proc(x0, x1, x2, y0, y1, y2: f32, width, height: i32) -> (first_col, last_col, first_strip, last_strip: i32, ok: bool) {
-	x_min := i32(fast_floor(min(x0, min(x1, x2))))
-	x_max := i32(fast_ceil(max(x0, max(x1, x2))))
-	y_min := i32(fast_floor(min(y0, min(y1, y2))))
-	y_max := i32(fast_ceil(max(y0, max(y1, y2))))
-	if x_max < 0 || x_min >= width || y_max < 0 || y_min >= height do return
-	if x_min < 0 do x_min = 0
-	if x_max >= width do x_max = width - 1
-	if y_min < 0 do y_min = 0
-	if y_max >= height do y_max = height - 1
-	first_col = tile_column_for_x(width, x_min)
-	last_col = tile_column_for_x(width, x_max)
-	first_strip = (y_min * NUM_STRIPS) / height
-	last_strip = (y_max * NUM_STRIPS) / height
-	if first_strip < 0 do first_strip = 0
-	if last_strip >= NUM_STRIPS do last_strip = NUM_STRIPS - 1
-	ok = first_col <= last_col && first_strip <= last_strip
-	return
-}
-
-// File a triangle under each tile it touches, or in the global list when it
-// spans more than 4.
-tl_bin_triangle :: proc(ref: Tri_Ref, v0, v1, v2: ^$V, width, height: i32, bins: []Tri_Ref_List, global: ^Tri_Ref_List) {
-	first_col, last_col, first_strip, last_strip, in_range := tl_screen_tile_range(v0.x, v1.x, v2.x, v0.y, v1.y, v2.y, width, height)
-	if in_range && (last_col - first_col + 1) * (last_strip - first_strip + 1) <= 4 {
-		for cc in first_col ..= last_col {
-			for s in first_strip ..= last_strip {
-				append_tri_ref(&bins[cc * NUM_STRIPS + s], ref)
-			}
-		}
-	} else {
-		append_tri_ref(global, ref)
-	}
-}
-
-tl_compute_vertex_color :: proc(v: ^Vertex3D, tl_shared: ^TL_Shared_Data, base_color: Vec3) -> Vec3 {
-	N := v.normal
-	N_len := vec3_norm(N)
-	if N_len < 0.0001 do return Vec3{0.1, 0.1, 0.1}
-	N = vec3_scale(N, 1.0 / N_len)
-
-	L := tl_shared.light_dir
-	light_scale: f32 = 1.0
-	if tl_shared.use_spotlight {
-		L = vec3_sub(tl_shared.light_pos, vec4_head3(v.position))
-		l_len2 := vec3_squared_norm(L)
-		if l_len2 > 0.000001 {
-			L = vec3_scale(L, 1.0 / math.sqrt(l_len2))
-			cone_cos := vec3_dot(vec3_neg(L), tl_shared.spot_dir)
-			light_scale = min(1.0, max(0.0, (cone_cos - tl_shared.spot_outer_cos) / (tl_shared.spot_inner_cos - tl_shared.spot_outer_cos)))
-			light_scale *= 3.5 / (1.0 + 0.004 * l_len2)
+// Clip a triangle that straddles a near plane and append what is left, with new
+// vertices, to `triangles`.
+@(private="file")
+add_clipped :: proc(triangles: ^[dynamic]Triangle_Indices, tri: ^[3]Clip_Vertex, view: ^Mat4, near_plane: f32, tl: ^TL_Shared_Data, pool: ^Triangle_Pool, $shadow: bool) {
+	add_vertex :: proc(v: ^Clip_Vertex, tl: ^TL_Shared_Data, pool: ^Triangle_Pool) -> u32 {
+		when shadow {
+			out, _ := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl.shadow_matrix, v.position))
+			return frame_array_push(&pool.shadow_vertices, out)
 		} else {
-			light_scale = 0.0
+			return frame_array_push(&pool.vertices, project_clip_vertex(v, &tl.projection, &tl.shadow_matrix, tl.screen_width, tl.screen_height))
 		}
 	}
-	N_dot_L := vec3_dot(N, L)
-	clamped := max(0.0, N_dot_L) * 0.8 * light_scale
-	ambient := Vec3{0.35, 0.35, 0.35}
-	illumination := vec3_add(vec3_constant(clamped), ambient)
-	return vec3_cwise_product(illumination, base_color)
-}
-
-// Where one worker's finished triangles go this frame.
-TL_Sink :: struct {
-	worker_id: i32,
-	pool:      ^Triangle_Pool,
-	output:    ^TL_Thread_Output,
-}
-
-tl_add_triangle :: proc(
-	tl_shared: ^TL_Shared_Data, sink: TL_Sink,
-	v0, v1, v2: ^Vertex_Varyings, inst_texture: ^Packed_Texture, inst_type: Instance_Type,
-	ground_sort_bias: f32, debug_unlit_red: bool,
-) {
-	setup := build_raster_triangle_setup(v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height)
-	if !setup.valid do return
-	ref := make_tri_ref((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, len(sink.pool.rgb))
-	append(&sink.pool.rgb, Render_Triangle{v0 = v0^, v1 = v1^, v2 = v2^, rgb_setup = setup, texture = inst_texture, debug_unlit_red = debug_unlit_red})
-	out := sink.output
-	if inst_type == .Torus {
-		tl_bin_triangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, out.trans_bins, &out.trans)
-	} else {
-		tl_bin_triangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, out.opaque_bins, &out.opaque_list)
+	clipped: [4]Clip_Vertex
+	count := clip_triangle_near(tri, &clipped, view, near_plane)
+	for k in 2 ..< count {
+		a, b, c := &clipped[0], &clipped[k - 1], &clipped[k]
+		when !shadow do if is_back_face_clip_vertices(a, b, c) do continue
+		append(triangles, Triangle_Indices{add_vertex(a, tl, pool), add_vertex(b, tl, pool), add_vertex(c, tl, pool)})
 	}
 }
 
-tl_emit_shadow_triangle :: proc(tl_shared: ^TL_Shared_Data, sink: TL_Sink, a, b, c: Clip_Vertex, screendoor_mask: i32) {
-	v0, ok0 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, a.position))
-	v1, ok1 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, b.position))
-	v2, ok2 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, c.position))
-	if !ok0 || !ok1 || !ok2 do return
-	ref := make_tri_ref((v0.z + v1.z + v2.z) * (1.0 / 3.0), sink.worker_id, len(sink.pool.shadow))
-	append(&sink.pool.shadow, Shadow_Triangle{v0, v1, v2, screendoor_mask})
-	tl_bin_triangle(ref, &v0, &v1, &v2, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, sink.output.shadow_bins, &sink.output.shadow)
-}
-
+// Mesh triangles as indices into the pool, whose copy of the mesh starts at `base`.
 @(private="file")
-tl_outside_spot_cone :: proc(p, L2, D2: Vec3, co2_2: f32) -> bool {
-	to_v := vec3_sub(p, L2)
-	along := vec3_dot(to_v, D2)
-	if along <= 0.0 do return true
-	return along * along < co2_2 * vec3_squared_norm(to_v)
-}
-
-@(private="file")
-tl_emit_clipped :: proc(tls: ^TL_Shared_Data, sink: TL_Sink, a, b, c: Clip_Vertex, tex2: ^Packed_Texture, itype: Instance_Type, gbias: f32, dred: bool) {
-	al, bl, cl := a, b, c
-	if is_back_face_clip_vertices(&al, &bl, &cl) do return
-	p0 := project_clip_vertex(&al, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
-	p1 := project_clip_vertex(&bl, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
-	p2 := project_clip_vertex(&cl, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
-	tl_add_triangle(tls, sink, &p0, &p1, &p2, tex2, itype, gbias, dred)
+gather_triangles :: proc(triangles: ^[dynamic]Triangle_Indices, mesh: ^Mesh, list: []u32, base: u32) {
+	clear(triangles)
+	for t in list do append(triangles, mesh.triangles[t] + base)
 }
 
 tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Context, tl_buf_idx: i32) {
 	output := ctx.tl_thread_outputs[worker_id]
 	pool := &ctx.triangle_pools[tl_buf_idx][worker_id]
-	sink := TL_Sink{worker_id, pool, output}
 	tl_shared := ctx.tl_shared
 
 	work_start_ts := perf_counter()
@@ -130,8 +42,10 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 	clear_tri_ref_list(&output.opaque_list)
 	clear_tri_ref_list(&output.trans)
 	clear_tri_ref_list(&output.shadow)
-	clear(&pool.rgb)
-	clear(&pool.shadow)
+	pool.vertices.count = 0
+	pool.shadow_vertices.count = 0
+	pool.rgb.count = 0
+	pool.shadow.count = 0
 	for s in 0 ..< int(NUM_TILE_BINS) {
 		clear_tri_ref_list(&output.opaque_bins[s])
 		clear_tri_ref_list(&output.trans_bins[s])
@@ -143,28 +57,18 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 	start_idx := worker_id * instances_per_thread
 	end_idx := min(start_idx + instances_per_thread, num_instances)
 
-	eye_space_vertices := &output.eye_scratch
-	clip_space_vertices := &output.clip_scratch
 	pose_snapshot := tl_shared.pose_snapshot
-	NS := NUM_STRIPS
+	visible := &output.visible
+	triangles := &output.triangles
+	identity := mat4_identity()
 
 	for i in start_idx ..< end_idx {
 		depth_pair := tl_shared.sorted_instances[i]
 		instance_idx := depth_pair.index
 		inst := tl_shared.instances[instance_idx]
 
-		src_vertices: ^Render_Vertex_List
-		src_faces: ^Face_List
-		src_bound_radius: f32
-		switch inst.type {
-		case .Cube:      src_vertices = ctx.cube_vertices; src_faces = ctx.cube_faces; src_bound_radius = ctx.cube_bound_radius
-		case .Sphere:    src_vertices = ctx.sphere_vertices; src_faces = ctx.sphere_faces; src_bound_radius = ctx.sphere_bound_radius
-		case .Torus:     src_vertices = ctx.torus_vertices; src_faces = ctx.torus_faces; src_bound_radius = ctx.torus_bound_radius
-		case .Teapot:    src_vertices = ctx.teapot_vertices; src_faces = ctx.teapot_faces; src_bound_radius = ctx.teapot_bound_radius
-		case .Smallball: src_vertices = ctx.smallball_vertices; src_faces = ctx.smallball_faces; src_bound_radius = ctx.smallball_bound_radius
-		case .Ground:    src_vertices = ctx.ground_vertices; src_faces = ctx.ground_faces; src_bound_radius = ctx.ground_bound_radius
-		case .Lamp:      src_vertices = ctx.lamp_vertices; src_faces = ctx.lamp_faces; src_bound_radius = ctx.lamp_bound_radius
-		}
+		mesh := &tl_shared.meshes[inst.type]
+		src_bound_radius := mesh.bound_radius
 
 		pose := pose_snapshot.poses[instance_idx]
 		model := mat4_from_pose(pose.tx, pose.ty, pose.tz, pose.qx, pose.qy, pose.qz, pose.qw)
@@ -179,22 +83,11 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 
 		small_ball_camera_occluded := false
 		if inst.type == .Smallball && tl_shared.occluders_eye != nil && (camera_visible || shadow_visible) {
-			cam_occ := !camera_visible
+			occluders := tl_shared.occluders_eye[:]
+			cam_occ := !camera_visible || occluded_from_point(Vec3{}, center_eye3, src_bound_radius, occluders)
 			shd_occ := !shadow_visible
-			for occ in tl_shared.occluders_eye {
-				if !cam_occ && point_occluded_by_sphere(Vec3{}, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius) {
-					cam_occ = true
-				}
-				if !shd_occ {
-					shadow_occluded: bool
-					if tl_shared.use_spotlight {
-						shadow_occluded = point_occluded_by_sphere(tl_shared.light_pos, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-					} else {
-						shadow_occluded = directional_occluded_by_sphere(tl_shared.light_dir, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-					}
-					if shadow_occluded do shd_occ = true
-				}
-				if cam_occ && shd_occ do break
+			if !shd_occ {
+				shd_occ = tl_shared.use_spotlight ? occluded_from_point(tl_shared.light_pos, center_eye3, src_bound_radius, occluders) : occluded_from_direction(tl_shared.light_dir, center_eye3, src_bound_radius, occluders)
 			}
 			if cam_occ {
 				small_ball_camera_occluded = true
@@ -204,125 +97,60 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 		}
 		if !camera_visible && !shadow_visible do continue
 
-		needs_near_clip := false
-		if camera_visible && ENABLE_NEAR_CLIP {
-			if center_eye.z - src_bound_radius > -NEAR_PLANE {
-				camera_visible = false
-				if !shadow_visible do continue
-			} else {
-				needs_near_clip = (center_eye.z + src_bound_radius > -NEAR_PLANE)
-			}
-		}
+		// Objects wholly in front of the near plane drop out; for the rest only
+		// triangles that straddle it reach the clipper.
+		if camera_visible && center_eye.z - src_bound_radius > -NEAR_PLANE do camera_visible = false
+		if !camera_visible && !shadow_visible do continue
 
-		transform_vertices(src_vertices, eye_space_vertices, &mv)
+		// Transform each vertex once, then cull, set up and bin whole vectors of
+		// triangles that only refer to them.
+		// Untextured uses the instance tint, except the lamp housing, which carries
+		// per-face colour; textured uses the mesh's.
+		tint := Vec3{inst.color_r, inst.color_g, inst.color_b}
+		tinted := inst.texture == nil && inst.type != .Lamp
+		first_vertex := u32(pool.vertices.count)
+		first_shadow_vertex := u32(pool.shadow_vertices.count)
+		varyings := camera_visible ? frame_array_grow(&pool.vertices, mesh.vertex_count) : nil
+		shadow_out := shadow_visible ? frame_array_grow(&pool.shadow_vertices, mesh.vertex_count) : nil
+		if len(output.eye_vertices) < mesh.stride do resize(&output.eye_vertices, mesh.stride)
+		eye_vertices := raw_data(output.eye_vertices)
+		tl_transform_vertices(mesh, &mv, tl_shared, tinted ? &tint : nil, eye_vertices, varyings, shadow_out)
+		if camera_visible do pool.vertices.count += mesh.vertex_count
+		if shadow_visible do pool.shadow_vertices.count += mesh.vertex_count
+		// The cone test excludes the ground: its huge triangles have all corners
+		// outside but their interiors carry the visible floor shadow.
+		tl_cull_triangles(mesh, eye_vertices, tl_shared, camera_visible, shadow_visible, tl_shared.use_spotlight && inst.type != .Ground, visible)
 
-		if camera_visible && !needs_near_clip {
-			nv := len(eye_space_vertices)
-			resize_render_vertices(clip_space_vertices, nv)
-			for vi in 0 ..< nv {
-				clip_space_vertices[vi] = eye_space_vertices[vi]
-				clip_space_vertices[vi].position = mat4_mul_vec4(&tl_shared.projection, eye_space_vertices[vi].position)
-			}
-		}
-
-		for face in src_faces {
-			v0_eye := &eye_space_vertices[face.v0]
-			v1_eye := &eye_space_vertices[face.v1]
-			v2_eye := &eye_space_vertices[face.v2]
-			base_color: Vec3
-			if inst.texture == nil && inst.type != .Lamp {
-				base_color = Vec3{inst.color_r, inst.color_g, inst.color_b}
-			} else {
-				base_color = Vec3{face.r, face.g, face.b}
-			}
-
-			c0 := tl_compute_vertex_color(v0_eye, tl_shared, base_color)
-			c1 := tl_compute_vertex_color(v1_eye, tl_shared, base_color)
-			c2 := tl_compute_vertex_color(v2_eye, tl_shared, base_color)
-			s0 := ENABLE_PHONG_SHADING ? base_color : c0
-			s1 := ENABLE_PHONG_SHADING ? base_color : c1
-			s2 := ENABLE_PHONG_SHADING ? base_color : c2
-			face_normal := vec3_cross(
-				vec3_sub(vec4_head3(v1_eye.position), vec4_head3(v0_eye.position)),
-				vec3_sub(vec4_head3(v2_eye.position), vec4_head3(v0_eye.position)),
-			)
-			centroid := vec3_scale(vec3_add(vec3_add(vec4_head3(v0_eye.position), vec4_head3(v1_eye.position)), vec4_head3(v2_eye.position)), 1.0 / 3.0)
-			shadow_light_vec: Vec3
-			if tl_shared.use_spotlight {
-				shadow_light_vec = vec3_normalized(vec3_sub(tl_shared.light_pos, centroid))
-			} else {
-				shadow_light_vec = tl_shared.light_dir
-			}
-			shadow_backface := vec3_dot(face_normal, shadow_light_vec) < 0.0
-
-			cone_culled := false
-			if tl_shared.use_spotlight && shadow_visible && shadow_backface && inst.type != .Ground {
-				Lp := tl_shared.light_pos
-				D := tl_shared.spot_dir
-				co := tl_shared.spot_outer_cos
-				co2 := co * co
-				cone_culled = tl_outside_spot_cone(vec4_head3(v0_eye.position), Lp, D, co2) &&
-					tl_outside_spot_cone(vec4_head3(v1_eye.position), Lp, D, co2) &&
-					tl_outside_spot_cone(vec4_head3(v2_eye.position), Lp, D, co2)
-			}
-			if shadow_visible && shadow_backface && !cone_culled {
-				shadow_in := [3]Clip_Vertex{
-					{position = v0_eye.position, normal = v0_eye.normal, r = s0.x, g = s0.y, b = s0.z, a = face.a, u = v0_eye.u, v = v0_eye.v},
-					{position = v1_eye.position, normal = v1_eye.normal, r = s1.x, g = s1.y, b = s1.z, a = face.a, u = v1_eye.u, v = v1_eye.v},
-					{position = v2_eye.position, normal = v2_eye.normal, r = s2.x, g = s2.y, b = s2.z, a = face.a, u = v2_eye.u, v = v2_eye.v},
+		if shadow_visible {
+			gather_triangles(triangles, mesh, visible.shadow[:], first_shadow_vertex)
+			for t in visible.shadow_clip {
+				tri: [3]Clip_Vertex
+				for index, c in mesh.triangles[t] {
+					e := eye_vertices[index]
+					tri[c].position = {e.x, e.y, e.z, 1.0}
 				}
-				if tl_shared.use_spotlight {
-					shadow_clipped: [4]Clip_Vertex
-					shadow_count := clip_triangle_near(&shadow_in, &shadow_clipped, &tl_shared.shadow_view_matrix, tl_shared.shadow_near)
-					if shadow_count >= 3 {
-						tl_emit_shadow_triangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask)
-						if shadow_count == 4 do tl_emit_shadow_triangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask)
-					}
-				} else {
-					tl_emit_shadow_triangle(tl_shared, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask)
-				}
+				add_clipped(triangles, &tri, &tl_shared.shadow_view_matrix, tl_shared.shadow_near, tl_shared, pool, true)
 			}
-
-			if !camera_visible do continue
+			tl_setup_shadow_triangles(triangles[:], raw_data(pool.shadow_vertices.storage), inst.shadow_screendoor_mask, &pool.shadow,
+				Bin_Target{worker_id, 0.0, output.shadow_bins, &output.shadow})
+		}
+		if camera_visible {
+			gather_triangles(triangles, mesh, visible.camera[:], first_vertex)
+			for t in visible.camera_clip {
+				tri: [3]Clip_Vertex
+				for index, c in mesh.triangles[t] {
+					v := pool.vertices.storage[first_vertex + index]
+					tri[c] = {{v.ex, v.ey, v.ez, 1.0}, {v.nx, v.ny, v.nz}, v.r, v.g, v.b, v.a, v.u, v.v}
+				}
+				add_clipped(triangles, &tri, &identity, NEAR_PLANE, tl_shared, pool, false)
+			}
 			debug_unlit_red := DEBUG_DRAW_CAMERA_OCCLUDED_RED && inst.type == .Smallball && small_ball_camera_occluded
-			ground_sort_bias: f32 = inst.type == .Ground ? 1.0e6 : 0.0
-
-			if !needs_near_clip {
-				if is_back_face(v0_eye, v1_eye, v2_eye) do continue
-
-				v0 := project_vertex(&clip_space_vertices[face.v0], tl_shared.screen_width, tl_shared.screen_height)
-				v1 := project_vertex(&clip_space_vertices[face.v1], tl_shared.screen_width, tl_shared.screen_height)
-				v2 := project_vertex(&clip_space_vertices[face.v2], tl_shared.screen_width, tl_shared.screen_height)
-
-				v0.r, v0.g, v0.b, v0.a = s0.x, s0.y, s0.z, face.a
-				v1.r, v1.g, v1.b, v1.a = s1.x, s1.y, s1.z, face.a
-				v2.r, v2.g, v2.b, v2.a = s2.x, s2.y, s2.z, face.a
-				v0.nx, v0.ny, v0.nz = v0_eye.normal.x, v0_eye.normal.y, v0_eye.normal.z
-				v1.nx, v1.ny, v1.nz = v1_eye.normal.x, v1_eye.normal.y, v1_eye.normal.z
-				v2.nx, v2.ny, v2.nz = v2_eye.normal.x, v2_eye.normal.y, v2_eye.normal.z
-				v0.ex, v0.ey, v0.ez = v0_eye.position.x, v0_eye.position.y, v0_eye.position.z
-				v1.ex, v1.ey, v1.ez = v1_eye.position.x, v1_eye.position.y, v1_eye.position.z
-				v2.ex, v2.ey, v2.ez = v2_eye.position.x, v2_eye.position.y, v2_eye.position.z
-				sh0 := mat4_mul_vec4(&tl_shared.shadow_matrix, v0_eye.position)
-				sh1 := mat4_mul_vec4(&tl_shared.shadow_matrix, v1_eye.position)
-				sh2 := mat4_mul_vec4(&tl_shared.shadow_matrix, v2_eye.position)
-				v0.ss, v0.st, v0.sr, v0.sq = sh0.x, sh0.y, sh0.z, sh0.w
-				v1.ss, v1.st, v1.sr, v1.sq = sh1.x, sh1.y, sh1.z, sh1.w
-				v2.ss, v2.st, v2.sr, v2.sq = sh2.x, sh2.y, sh2.z, sh2.w
-				tl_add_triangle(tl_shared, sink, &v0, &v1, &v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
-			} else {
-				clip_in := [3]Clip_Vertex{
-					{position = v0_eye.position, normal = v0_eye.normal, r = s0.x, g = s0.y, b = s0.z, a = face.a, u = v0_eye.u, v = v0_eye.v},
-					{position = v1_eye.position, normal = v1_eye.normal, r = s1.x, g = s1.y, b = s1.z, a = face.a, u = v1_eye.u, v = v1_eye.v},
-					{position = v2_eye.position, normal = v2_eye.normal, r = s2.x, g = s2.y, b = s2.z, a = face.a, u = v2_eye.u, v = v2_eye.v},
-				}
-				clipped: [4]Clip_Vertex
-				identity := mat4_identity()
-				clipped_count := clip_triangle_near(&clip_in, &clipped, &identity, NEAR_PLANE)
-				if clipped_count < 3 do continue
-				tl_emit_clipped(tl_shared, sink, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
-				if clipped_count == 4 do tl_emit_clipped(tl_shared, sink, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
-			}
+			// Bias ground sort_z so it draws last; early-Z then skips its shadow,
+			// lighting and texture work for any pixel already covered.
+			target := Bin_Target{worker_id, inst.type == .Ground ? 1.0e6 : 0.0, output.opaque_bins, &output.opaque_list}
+			if inst.type == .Torus do target = {worker_id, 0.0, output.trans_bins, &output.trans}
+			tl_setup_triangles(triangles[:], raw_data(pool.vertices.storage), inst.texture, mesh.opaque, debug_unlit_red,
+				tl_shared.screen_width, tl_shared.screen_height, &pool.rgb, target)
 		}
 	}
 
@@ -362,7 +190,7 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 				cone_cpu_ns := cone_end_cpu_ns > cone_start_cpu_ns ? cone_end_cpu_ns - cone_start_cpu_ns : 0
 				profiler_record_tl(ctx.profiler, worker_id, cone_start_ts, cone_end_ts, cone_cpu_ns, u8(TL_Job_Tag.Spotlight))
 			} else {
-				tl_shared.cone_buf_write.valid = false
+				tl_shared.cone_buf_write.tris.count = 0
 			}
 		}
 	}

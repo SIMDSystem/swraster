@@ -3,27 +3,55 @@
 package main
 
 Tri_Ref_List :: [dynamic]Tri_Ref
-Render_Vertex_List :: [dynamic]Vertex3D
-Face_List :: [dynamic]Face
 
-Render_Triangle :: struct {
-	v0, v1, v2:                   Vertex_Varyings,
-	rgb_setup:                    Raster_Triangle_Setup,
-	texture:                      ^Packed_Texture,
-	debug_unlit_red:              bool,
+// Grow-only array filled in place through SIMD stores: elements past `count` are
+// garbage, and FRAME_ARRAY_SLACK of them are always writable.
+FRAME_ARRAY_SLACK :: 8
+Frame_Array :: struct($T: typeid) {
+	storage: [dynamic]T,
+	count:   int,
 }
 
-// One shadow-map triangle, already divided through to shadow-map pixels.
+// Room for `more` elements after `count`; the caller fills them and bumps count.
+frame_array_grow :: proc(a: ^Frame_Array($T), more: int) -> [^]T {
+	need := a.count + more + FRAME_ARRAY_SLACK
+	if len(a.storage) < need do non_zero_resize(&a.storage, max(need, len(a.storage) * 2))
+	return raw_data(a.storage)[a.count:]
+}
+frame_array_push :: proc(a: ^Frame_Array($T), v: T) -> (index: u32) {
+	frame_array_grow(a, 1)[0] = v
+	index = u32(a.count)
+	a.count += 1
+	return
+}
+frame_array_shrink :: proc(a: ^Frame_Array($T)) {
+	if len(a.storage) <= a.count * 4 + 4096 do return
+	non_zero_resize(&a.storage, a.count + FRAME_ARRAY_SLACK)
+	shrink(&a.storage)
+}
+
+// One triangle ready for rasterization. The indices point into the pool's `vertices`.
+Render_Triangle :: struct {
+	setup:           Raster_Triangle_Setup,
+	indices:         Triangle_Indices,
+	debug_unlit_red: b32,
+	texture:         ^Packed_Texture,
+}
+
+// One shadow-map triangle; the indices point into the pool's `shadow_vertices`.
 Shadow_Triangle :: struct {
-	v0, v1, v2:      Shadow_Vertex,
+	indices:         Triangle_Indices,
 	screendoor_mask: i32, // -1 = solid, 0..7 = 4x4 50% mask
 }
 
-// Triangles written once by one T&L worker and read in place by raster. Cache-line
-// aligned: every append writes the array lengths, which neighbours must not share.
+// Everything one T&L worker emits in a frame, read in place by raster: each vertex and
+// each triangle is written once. Cache-line aligned: every append writes the counts,
+// which neighbours must not share.
 Triangle_Pool :: struct #align(64) {
-	rgb:    [dynamic]Render_Triangle,
-	shadow: [dynamic]Shadow_Triangle,
+	vertices:        Frame_Array(Vertex_Varyings),
+	shadow_vertices: Frame_Array(Shadow_Vertex), // in shadow-map pixels
+	rgb:             Frame_Array(Render_Triangle),
+	shadow:          Frame_Array(Shadow_Triangle),
 }
 
 // What the bins, sorts and merges move instead of the triangle: sort key plus
@@ -60,13 +88,10 @@ Shadow_Box_Buffer :: struct {
 	visible:  [8]bool,
 }
 
-Luminaire_Cone_Tri :: struct {
-	v0, v1, v2: Vertex_Varyings,
-}
-
+// Pre-T&L'd spotlight cone fan. Empty when the spotlight is off.
 Luminaire_Cone_Buffer :: struct {
-	tris:  [dynamic]Luminaire_Cone_Tri,
-	valid: bool,
+	vertices: [dynamic]Vertex_Varyings,
+	tris:     Frame_Array(Render_Triangle),
 }
 
 Instance_Pose :: struct {
@@ -88,20 +113,7 @@ Instance_Depth :: struct {
 TL_Shared_Data :: struct {
 	instances:              ^[dynamic]Cube_Instance,
 	sorted_instances:       ^[dynamic]Instance_Depth,
-	cube_vertices:          ^Render_Vertex_List,
-	cube_faces:             ^[dynamic]Face,
-	sphere_vertices:        ^Render_Vertex_List,
-	sphere_faces:           ^[dynamic]Face,
-	torus_vertices:         ^Render_Vertex_List,
-	torus_faces:            ^[dynamic]Face,
-	teapot_vertices:        ^Render_Vertex_List,
-	teapot_faces:           ^[dynamic]Face,
-	smallball_vertices:     ^Render_Vertex_List,
-	smallball_faces:        ^[dynamic]Face,
-	ground_vertices:        ^Render_Vertex_List,
-	ground_faces:           ^[dynamic]Face,
-	lamp_vertices:          ^Render_Vertex_List,
-	lamp_faces:             ^[dynamic]Face,
+	meshes:                 ^[Instance_Type]Mesh,
 	opaque_triangles:       ^Tri_Ref_List,
 	trans_triangles:        ^Tri_Ref_List,
 	shadow_triangles:       ^Tri_Ref_List,
@@ -140,8 +152,10 @@ TL_Thread_Output :: struct {
 	trans_bins:    []Tri_Ref_List,
 	shadow_bins:   []Tri_Ref_List,
 	merge_scratch: Tri_Ref_List,
-	eye_scratch:   [dynamic]Vertex3D,
-	clip_scratch:  [dynamic]Vertex3D,
+	// Per-instance scratch.
+	eye_vertices:  [dynamic]Eye_Vertex,
+	visible:       Cull_Lists,
+	triangles:     [dynamic]Triangle_Indices,
 }
 
 Raster_Shared_Data :: struct {

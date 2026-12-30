@@ -11,7 +11,8 @@ pub inline fn mulAdd(comptime T: type, a: T, b: T, c: T) T {
     return @mulAdd(T, a, b, c);
 }
 
-pub const Vec3 = struct {
+// extern: SIMD code loads (Vec3, f32) pairs as four floats.
+pub const Vec3 = extern struct {
     x: f32 = 0,
     y: f32 = 0,
     z: f32 = 0,
@@ -105,23 +106,6 @@ pub const Vec4 = struct {
     }
 };
 
-pub const Mat3 = struct {
-    // row-major: m[row][col]
-    m: [3][3]f32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } },
-
-    pub inline fn mulVec3(a: Mat3, v: Vec3) Vec3 {
-        const vv: @Vector(3, f32) = .{ v.x, v.y, v.z };
-        const r0: @Vector(3, f32) = a.m[0];
-        const r1: @Vector(3, f32) = a.m[1];
-        const r2: @Vector(3, f32) = a.m[2];
-        return .{
-            .x = @reduce(.Add, r0 * vv),
-            .y = @reduce(.Add, r1 * vv),
-            .z = @reduce(.Add, r2 * vv),
-        };
-    }
-};
-
 pub const Mat4 = struct {
     // row-major: m[row][col]
     m: [4][4]f32 = [_][4]f32{[_]f32{0} ** 4} ** 4,
@@ -177,14 +161,6 @@ pub const Mat4 = struct {
             .w = @reduce(.Add, r3 * vv),
         };
     }
-    pub inline fn block33(a: *const Mat4) Mat3 {
-        return .{ .m = .{
-            .{ a.m[0][0], a.m[0][1], a.m[0][2] },
-            .{ a.m[1][0], a.m[1][1], a.m[1][2] },
-            .{ a.m[2][0], a.m[2][1], a.m[2][2] },
-        } };
-    }
-
     // General 4x4 inverse via cofactor expansion.
     pub fn inverse(a: Mat4) Mat4 {
         const x = a.m;

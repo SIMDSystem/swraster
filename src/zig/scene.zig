@@ -72,14 +72,6 @@ fn randUnit() f32 {
     return rng_state.random().float(f32);
 }
 
-pub fn computeBoundRadius(vertices: *const RenderVertexList) f32 {
-    var max_r2: f32 = 0.0;
-    for (vertices.items) |v| {
-        max_r2 = @max(max_r2, v.position.head3().squaredNorm());
-    }
-    return @sqrt(max_r2);
-}
-
 pub fn buildGroundGeometry(ground_half: f32, out_vertices: *RenderVertexList, out_faces: *std.ArrayList(Face)) void {
     out_vertices.clearRetainingCapacity();
     out_faces.clearRetainingCapacity();

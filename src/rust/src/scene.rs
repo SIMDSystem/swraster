@@ -91,14 +91,6 @@ impl Rng {
     }
 }
 
-pub fn compute_bound_radius(vertices: &RenderVertexList) -> f32 {
-    let mut max_r2 = 0.0f32;
-    for v in vertices.iter() {
-        max_r2 = max_r2.max(v.position.head3().squared_norm());
-    }
-    max_r2.sqrt()
-}
-
 pub fn build_ground_geometry(ground_half: f32) -> (RenderVertexList, Vec<Face>) {
     let mut vertices = RenderVertexList::new();
     let add_vertex = |verts: &mut RenderVertexList, x: f32, z: f32, u: f32, vv: f32| -> i32 {

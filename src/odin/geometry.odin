@@ -20,13 +20,63 @@ Face :: struct {
 	r, g, b, a: f32,
 }
 
-ensure_render_vertex_capacity :: proc(list: ^Render_Vertex_List, n: int) {
-	if cap(list^) < n do reserve(list, n)
+Triangle_Indices :: [3]u32
+
+Mesh_Stream :: enum { PX, PY, PZ, NX, NY, NZ, R, G, B, A, U, V }
+
+// A mesh as the T&L workers read it: one stream per attribute, padded so SIMD loads
+// never run off the end. Face colours live on the vertices.
+Mesh :: struct {
+	streams:      []f32, // len(Mesh_Stream) runs of `stride`
+	triangles:    []Triangle_Indices,
+	vertex_count: int,
+	stride:       int,
+	bound_radius: f32,
+	opaque:       bool,
 }
 
-resize_render_vertices :: proc(list: ^Render_Vertex_List, n: int) {
-	ensure_render_vertex_capacity(list, n)
-	resize(list, n)
+mesh_stream :: #force_inline proc(mesh: ^Mesh, s: Mesh_Stream) -> [^]f32 { return raw_data(mesh.streams)[int(s) * mesh.stride:] }
+
+build_mesh :: proc(vertices: []Vertex3D, faces: []Face) -> Mesh {
+	// Keep only vertices a face uses, split where faces of different colour share one.
+	Key :: struct {
+		vertex: i32,
+		color:  [4]f32,
+	}
+	index_of: map[Key]u32
+	used: [dynamic]Key
+	defer delete(index_of)
+	defer delete(used)
+
+	mesh := Mesh{triangles = make([]Triangle_Indices, len(faces)), opaque = true}
+	for face, f in faces {
+		for vertex, c in ([3]i32{face.v0, face.v1, face.v2}) {
+			key := Key{vertex, {face.r, face.g, face.b, face.a}}
+			index, found := index_of[key]
+			if !found {
+				index = u32(len(used))
+				index_of[key] = index
+				append(&used, key)
+			}
+			mesh.triangles[f][c] = index
+		}
+		if face.a < 0.995 do mesh.opaque = false
+	}
+	mesh.vertex_count = len(used)
+	mesh.stride = (mesh.vertex_count + 7) & ~int(7)
+	mesh.streams = make([]f32, mesh.stride * len(Mesh_Stream))
+	for key, i in used {
+		v := vertices[key.vertex]
+		attributes := [Mesh_Stream]f32{
+			.PX = v.position.x, .PY = v.position.y, .PZ = v.position.z,
+			.NX = v.normal.x, .NY = v.normal.y, .NZ = v.normal.z,
+			.R = key.color.r, .G = key.color.g, .B = key.color.b, .A = key.color.a,
+			.U = v.u, .V = v.v,
+		}
+		for value, s in attributes do mesh_stream(&mesh, s)[i] = value
+	}
+	for v in vertices do mesh.bound_radius = max(mesh.bound_radius, vec3_norm(vec4_head3(v.position)))
+	return mesh
 }
 
 @(rodata)

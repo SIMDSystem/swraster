@@ -8,10 +8,13 @@ use crate::render_config as config;
 type ShadowDepth = u16;
 
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct ShadowVertex {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    /// Makes it four floats, so SIMD moves one whole.
+    pub unused: f32,
 }
 
 #[inline]
@@ -24,6 +27,7 @@ pub fn shadow_vertex_from_homogeneous(v: Vec4) -> Option<ShadowVertex> {
         x: v.x * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
         y: v.y * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
         z: v.z * inv_q,
+        unused: 0.0,
     })
 }
 

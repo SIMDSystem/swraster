@@ -49,17 +49,19 @@ raster_cs_tile_rect :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) -> (
 
 raster_draw_color_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, depth_write: bool, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
-	tri := &rs.triangle_pools[tri_ref_worker(ref)].rgb[tri_ref_index(ref)]
+	pool := &rs.triangle_pools[tri_ref_worker(ref)]
+	tri := &pool.rgb.storage[tri_ref_index(ref)]
+	v0, v1, v2 := &pool.vertices.storage[tri.indices[0]], &pool.vertices.storage[tri.indices[1]], &pool.vertices.storage[tri.indices[2]]
 	if rs.fixed_point {
-		draw_triangle_fixed(&rs.fixed, &frame.fixed_light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tri.texture, x_min, x_max, y_min, y_max, depth_write)
+		draw_triangle_fixed(&rs.fixed, &frame.fixed_light, v0, v1, v2, &tri.setup, tri.texture, x_min, x_max, y_min, y_max, depth_write)
 		return
 	}
 	draw_triangle_barycentric_strip(
 		rs.pixels, rs.pitch, rs.depth_buffer, rs.normal_buffer, rs.linear_z,
-		rs.screen_width, rs.screen_height, &tri.v0, &tri.v1, &tri.v2, rs.format, tri.texture,
+		rs.screen_width, v0, v1, v2, &tri.setup, rs.format, tri.texture,
 		rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos,
 		rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write,
-		tri.debug_unlit_red ? .Debug_Unlit_Red : .Lit, &tri.rgb_setup,
+		tri.debug_unlit_red ? .Debug_Unlit_Red : .Lit,
 	)
 }
 
@@ -164,11 +166,11 @@ raster_do_lum_tile :: proc(frame: ^Raster_Frame, tile_col, fstrip: i32) {
 	rs := frame.rs
 	x_min, x_max := tile_span(rs.screen_width, frame.X, tile_col)
 	y_min, y_max := tile_span(rs.screen_height, frame.R * 2, fstrip)
-	if rs.use_spotlight && rs.cone_buf_read != nil && rs.cone_buf_read.valid {
+	if rs.use_spotlight && rs.cone_buf_read != nil {
 		if rs.fixed_point {
 			draw_cone_fixed(&rs.fixed, rs.cone_buf_read, rs.light_pos, rs.spot_dir, x_min, x_max, y_min, y_max)
 		} else {
-			draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer, rs.screen_width, rs.screen_height, rs.format, rs.cone_buf_read, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, x_min, x_max, y_min, y_max)
+			draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer, rs.screen_width, rs.format, rs.cone_buf_read, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, x_min, x_max, y_min, y_max)
 		}
 	}
 	c1 := thread_cpu_ns()
@@ -255,12 +257,14 @@ raster_ssao_drain :: proc(frame: ^Raster_Frame) {
 
 raster_draw_shadow_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
-	tri := &rs.triangle_pools[tri_ref_worker(ref)].shadow[tri_ref_index(ref)]
+	pool := &rs.triangle_pools[tri_ref_worker(ref)]
+	tri := &pool.shadow.storage[tri_ref_index(ref)]
+	v0, v1, v2 := &pool.shadow_vertices.storage[tri.indices[0]], &pool.shadow_vertices.storage[tri.indices[1]], &pool.shadow_vertices.storage[tri.indices[2]]
 	if rs.fixed_point {
-		draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
+		draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, v0, v1, v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
 		return
 	}
-	draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
+	draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size, v0, v1, v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
 }
 
 raster_do_shadow_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx, cols_total, strips_total: i32) {

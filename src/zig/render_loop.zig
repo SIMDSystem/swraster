@@ -156,8 +156,10 @@ fn periodicCapacityShrink(ctx: *RendererContext) void {
     const nb: usize = @intCast(config.NUM_TILE_BINS);
     for (0..2) |b| {
         for (ctx.triangle_pools[b]) |*pool| {
-            shrinkIfBloated(&pool.rgb);
-            shrinkIfBloated(&pool.shadow);
+            pool.vertices.shrinkIfBloated();
+            pool.shadow_vertices.shrinkIfBloated();
+            pool.rgb.shrinkIfBloated();
+            pool.shadow.shrinkIfBloated();
         }
         for (0..nb) |s| {
             shrinkIfBloated(&ctx.opaque_strip_buffers[b].bins[s]);

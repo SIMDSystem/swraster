@@ -842,7 +842,6 @@ const BlockWalker = struct {
 
 // Lit triangle, clipped to an inclusive tile rect at least 8 pixels wide.
 pub fn drawTriangleFixed(target: *const FixedTarget, light: *const FixedLighting, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, setup: *const RasterTriangleSetup, texture: ?*const tex.PackedTexture, tile: Rect, depth_write: bool) void {
-    if (!setup.valid) return;
     const r = tile.clipped(setup.x_min, setup.x_max, setup.y_min, setup.y_max) orelse return;
     const edges = EdgeSetup.init(v0, v1, v2) orelse return;
 
@@ -850,7 +849,7 @@ pub fn drawTriangleFixed(target: *const FixedTarget, light: *const FixedLighting
         .target = target,
         .light = light,
         .textured = texture != null and texture.?.levels.len != 0,
-        .blend = !setup.is_opaque,
+        .blend = setup.is_opaque == 0,
         .has_shadow = light.shadow_depth != null and light.shadow_size > 0,
         .depth_write = depth_write,
         .swap_rb = target.format.Rshift == 0, // web canvas order
@@ -939,16 +938,15 @@ fn drawLargeTriangle(dr: *const Draw, edges: *const EdgeSetup, v0: *const Vertex
 
 // Volumetric spotlight cone, added over the lit image; depth-tested, no depth write.
 pub fn drawConeFixed(target: *const FixedTarget, cone: *const buffers.LuminaireConeBuffer, light_pos: Vec3, spot_dir: Vec3, tile: Rect) void {
-    if (!cone.valid) return;
     const pos = splatVec3(light_pos);
     const axis = splatVec3(spot_dir.normalized());
     const keep: V32 = @splat(target.format.Rmask | target.format.Gmask | target.format.Bmask);
-    for (cone.tris.items) |*tri| {
-        const setup = draw.buildRasterTriangleSetup(&tri.v0, &tri.v1, &tri.v2, target.width, target.height);
-        if (!setup.valid) continue;
+    for (cone.tris.slice()) |*tri| {
+        const setup = &tri.setup;
+        const corner = tri.corners(cone.vertices.ptr());
         const r = tile.clipped(setup.x_min, setup.x_max, setup.y_min, setup.y_max) orelse continue;
-        const edges = EdgeSetup.init(&tri.v0, &tri.v1, &tri.v2) orelse continue;
-        var walk = BlockWalker.init(target, &edges, &tri.v0, &tri.v1, &tri.v2, &setup, r, tile.x_max);
+        const edges = EdgeSetup.init(corner[0], corner[1], corner[2]) orelse continue;
+        var walk = BlockWalker.init(target, &edges, corner[0], corner[1], corner[2], setup, r, tile.x_max);
         while (walk.nextBlock()) {
             var glow: BlockLerp.Value = undefined;
             var loaded = false;

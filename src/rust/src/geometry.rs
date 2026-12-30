@@ -8,9 +8,6 @@ use std::f32::consts::PI;
 pub struct Vertex3D {
     pub position: Vec4,
     pub normal: Vec3,
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
     pub u: f32,
     pub v: f32,
 }
@@ -20,9 +17,6 @@ impl Default for Vertex3D {
         Self {
             position: Vec4::new(0.0, 0.0, 0.0, 1.0),
             normal: Vec3::zero(),
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
             u: 0.0,
             v: 0.0,
         }
@@ -53,6 +47,70 @@ pub type FaceList = Vec<Face>;
 #[inline]
 fn face(v0: i32, v1: i32, v2: i32, r: f32, g: f32, b: f32, a: f32) -> Face {
     Face { v0, v1, v2, r, g, b, a }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct TriangleIndices {
+    pub v: [u32; 3],
+}
+
+/// One float per vertex each.
+#[derive(Clone, Copy)]
+pub enum Stream { Px, Py, Pz, Nx, Ny, Nz, R, G, B, A, U, V }
+const STREAM_COUNT: usize = Stream::V as usize + 1;
+
+/// A mesh as the T&L workers read it: one stream per attribute, padded so SIMD loads
+/// never run off the end. Face colours live on the vertices.
+pub struct Mesh {
+    /// STREAM_COUNT runs of `stride`.
+    streams: Vec<f32>,
+    pub triangles: Vec<TriangleIndices>,
+    pub vertex_count: usize,
+    pub stride: usize,
+    pub bound_radius: f32,
+    pub opaque: bool,
+}
+impl Mesh {
+    #[inline(always)]
+    pub fn stream(&self, s: Stream) -> *const f32 {
+        self.streams[s as usize * self.stride..].as_ptr()
+    }
+}
+
+pub fn build_mesh((vertices, faces): (RenderVertexList, FaceList)) -> Mesh {
+    // Keep only vertices a face uses, split where faces of different colour share one.
+    let mut index_of = HashMap::new();
+    let mut used: Vec<(&Vertex3D, &Face)> = Vec::new();
+    let mut triangles = Vec::with_capacity(faces.len());
+    for face in &faces {
+        let color = [face.r, face.g, face.b, face.a].map(f32::to_bits);
+        let v = [face.v0, face.v1, face.v2].map(|corner| {
+            *index_of.entry((corner, color)).or_insert_with(|| {
+                used.push((&vertices[corner as usize], face));
+                used.len() as u32 - 1
+            })
+        });
+        triangles.push(TriangleIndices { v });
+    }
+    let vertex_count = used.len();
+    let stride = vertex_count.next_multiple_of(8);
+    let mut streams = vec![0.0; stride * STREAM_COUNT];
+    for (i, (v, f)) in used.iter().enumerate() {
+        let (p, n) = (v.position, v.normal);
+        let attributes: [f32; STREAM_COUNT] = [p.x, p.y, p.z, n.x, n.y, n.z, f.r, f.g, f.b, f.a, v.u, v.v];
+        for (k, a) in attributes.into_iter().enumerate() {
+            streams[k * stride + i] = a;
+        }
+    }
+    Mesh {
+        streams,
+        triangles,
+        vertex_count,
+        stride,
+        bound_radius: vertices.iter().map(|v| v.position.head3().norm()).fold(0.0, f32::max),
+        opaque: faces.iter().all(|f| f.a >= 0.995),
+    }
 }
 
 // Utah Teapot Bezier patch control points (32 patches, 4x4 control points each).

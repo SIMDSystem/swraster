@@ -18,16 +18,7 @@ const physics_pipeline = @import("physics_pipeline.zig");
 const Vec3 = la.Vec3;
 const Mat4 = la.Mat4;
 const Surface = platform.Surface;
-const RenderVertexList = geom.RenderVertexList;
-const FaceList = geom.FaceList;
 const ShadowDepth = config.ShadowDepth;
-
-// One renderable mesh, indexed by @intFromEnum(scene.InstanceType): cube=0 .. lamp=6.
-pub const MeshRef = struct {
-    vertices: *const RenderVertexList,
-    faces: *const FaceList,
-    bound_radius: f32,
-};
 
 pub const RendererContext = struct {
     fb: *Surface,
@@ -35,7 +26,7 @@ pub const RendererContext = struct {
     screen_height: i32,
 
     // Indexed by @intFromEnum(scene.InstanceType).
-    meshes: [7]MeshRef,
+    meshes: *const [7]geom.Mesh,
 
     lamp_instance_index: i32,
 

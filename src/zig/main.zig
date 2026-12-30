@@ -27,8 +27,6 @@ const dbg = @import("dbg.zig");
 
 const Surface = platform.Surface;
 const PackedTexture = tex.PackedTexture;
-const RenderVertexList = geom.RenderVertexList;
-const FaceList = geom.FaceList;
 const ShadowDepth = config.ShadowDepth;
 
 const is_mac = builtin.target.os.tag == .macos;
@@ -180,43 +178,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (surface_tiles) |s| platform.freeSurface(s);
 
     // ----- 4. Geometry -----
-    var cube_vertices: RenderVertexList = .empty;
-    var sphere_vertices: RenderVertexList = .empty;
-    var torus_vertices: RenderVertexList = .empty;
-    var teapot_vertices: RenderVertexList = .empty;
-    var smallball_vertices: RenderVertexList = .empty;
-    var ground_vertices: RenderVertexList = .empty;
-    var lamp_vertices: RenderVertexList = .empty;
-    var cube_faces: FaceList = .empty;
-    var sphere_faces: FaceList = .empty;
-    var torus_faces: FaceList = .empty;
-    var teapot_faces: FaceList = .empty;
-    var smallball_faces: FaceList = .empty;
-    var ground_faces: FaceList = .empty;
-    var lamp_faces: FaceList = .empty;
-    geom.generateCube(&cube_vertices, &cube_faces);
-    geom.generateSphere(1.3, 16, 16, &sphere_vertices, &sphere_faces);
-    geom.generateTorus(1.0, 0.4, 32, 10, &torus_vertices, &torus_faces);
-    geom.generateTeapot(&teapot_vertices, &teapot_faces);
-    geom.generateSphere(0.3, 8, 6, &smallball_vertices, &smallball_faces);
-    geom.generateSpotlightHousing(0.5, 20, 12, 35.0, &lamp_vertices, &lamp_faces);
-
     const box_half: f32 = 6.0;
     const wall_thick: f32 = 1.0;
     const ground_y: f32 = -(@sqrt(3.0) * box_half + wall_thick + 0.5);
     const ground_half: f32 = 48.0;
-    scene.buildGroundGeometry(ground_half, &ground_vertices, &ground_faces);
 
     // Indexed by @intFromEnum(scene.InstanceType): cube=0 .. lamp=6.
-    const meshes = [7]renderer_context.MeshRef{
-        .{ .vertices = &cube_vertices, .faces = &cube_faces, .bound_radius = scene.computeBoundRadius(&cube_vertices) },
-        .{ .vertices = &sphere_vertices, .faces = &sphere_faces, .bound_radius = scene.computeBoundRadius(&sphere_vertices) },
-        .{ .vertices = &torus_vertices, .faces = &torus_faces, .bound_radius = scene.computeBoundRadius(&torus_vertices) },
-        .{ .vertices = &teapot_vertices, .faces = &teapot_faces, .bound_radius = scene.computeBoundRadius(&teapot_vertices) },
-        .{ .vertices = &smallball_vertices, .faces = &smallball_faces, .bound_radius = scene.computeBoundRadius(&smallball_vertices) },
-        .{ .vertices = &ground_vertices, .faces = &ground_faces, .bound_radius = scene.computeBoundRadius(&ground_vertices) },
-        .{ .vertices = &lamp_vertices, .faces = &lamp_faces, .bound_radius = scene.computeBoundRadius(&lamp_vertices) },
-    };
+    var meshes: [7]geom.Mesh = undefined;
+    for (&meshes, 0..) |*mesh, kind| {
+        var vertices: geom.RenderVertexList = .empty;
+        var faces: geom.FaceList = .empty;
+        defer vertices.deinit(std.heap.c_allocator);
+        defer faces.deinit(std.heap.c_allocator);
+        switch (@as(scene.InstanceType, @enumFromInt(kind))) {
+            .cube => geom.generateCube(&vertices, &faces),
+            .sphere => geom.generateSphere(1.3, 16, 16, &vertices, &faces),
+            .torus => geom.generateTorus(1.0, 0.4, 32, 10, &vertices, &faces),
+            .teapot => geom.generateTeapot(&vertices, &faces),
+            .smallball => geom.generateSphere(0.3, 8, 6, &vertices, &faces),
+            .ground => scene.buildGroundGeometry(ground_half, &vertices, &faces),
+            .lamp => geom.generateSpotlightHousing(0.5, 20, 12, 35.0, &vertices, &faces),
+        }
+        mesh.* = try geom.Mesh.build(alloc, vertices.items, faces.items);
+    }
 
     // ----- 5. Jolt physics + scene -----
     physics_setup.registerJoltCallbacks();
@@ -308,11 +292,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     var shadow_box_buffers: [2]buffers.ShadowBoxBuffer = .{ .{}, .{} };
-    var cone_buffers: [2]buffers.LuminaireConeBuffer = undefined;
-    for (0..2) |b| {
-        cone_buffers[b] = .{ .tris = .empty, .valid = false };
-        try cone_buffers[b].tris.ensureTotalCapacity(alloc, @intCast(config.LUMINAIRE_CONE_SEGMENTS));
-    }
+    var cone_buffers: [2]buffers.LuminaireConeBuffer = .{ .{}, .{} };
     var light_dir_buffers: [2]la.Vec3 = .{ .{}, .{} };
     var light_pos_buffers: [2]la.Vec3 = .{ .{}, .{} };
     var spot_dir_buffers: [2]la.Vec3 = .{ .{}, .{} };
@@ -330,8 +310,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         pools.* = try alloc.alloc(buffers.TrianglePool, @intCast(launched_tl_threads));
         for (pools.*) |*pool| {
             pool.* = .{};
-            try pool.rgb.ensureTotalCapacity(alloc, 4096);
-            try pool.shadow.ensureTotalCapacity(alloc, 4096);
+            _ = pool.vertices.grow(4096);
+            _ = pool.shadow_vertices.grow(4096);
+            _ = pool.rgb.grow(4096);
+            _ = pool.shadow.grow(4096);
         }
     }
     var tl_thread_outputs: std.ArrayList(buffers.TLThreadOutput) = .empty;
@@ -344,8 +326,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .trans_bins = try alloc.alloc(buffers.TriRefList, nb),
             .shadow_bins = try alloc.alloc(buffers.TriRefList, nb),
             .merge_scratch = .empty,
-            .eye_scratch = .empty,
-            .clip_scratch = .empty,
         };
         try out.opaque_list.ensureTotalCapacity(alloc, 1000);
         try out.trans.ensureTotalCapacity(alloc, 1000);
@@ -393,7 +373,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .screen_width = screen_width,
         .screen_height = screen_height,
 
-        .meshes = meshes,
+        .meshes = &meshes,
         .lamp_instance_index = lamp_instance_index,
 
         .instances = &instances,

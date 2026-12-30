@@ -83,73 +83,15 @@ Triangle_Shader :: enum {
 // Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf comparison.
 quad_path_enabled: b32
 
+// Per-triangle screen-space constants, built once on the T&L thread so raster threads
+// don't redo it per tile. Only drawable triangles get one.
 Raster_Triangle_Setup :: struct {
-	valid:                       bool,
-	x_min, x_max, y_min, y_max: i32,
+	x_min, x_max, y_min, y_max:  i32,
 	area:                        f32,
 	A0, B0, A1, B1, A2, B2:      f32,
 	K0, K1, K2:                  f32,
-	uw0, uw1, uw2:               f32,
-	v0_w, v1_w, v2_w:            f32,
-	nx0_w, nx1_w, nx2_w:         f32,
-	ny0_w, ny1_w, ny2_w:         f32,
-	nz0_w, nz1_w, nz2_w:         f32,
-	ex0_w, ex1_w, ex2_w:         f32,
-	ey0_w, ey1_w, ey2_w:         f32,
-	ez0_w, ez1_w, ez2_w:         f32,
-	ss0_w, ss1_w, ss2_w:         f32,
-	st0_w, st1_w, st2_w:         f32,
-	sr0_w, sr1_w, sr2_w:         f32,
-	sq0_w, sq1_w, sq2_w:         f32,
-	perspective_correct_normals: bool,
-	opaque:                      bool, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
-}
-
-build_raster_triangle_setup :: proc(v0, v1, v2: ^Vertex_Varyings, screen_width, screen_height: i32) -> Raster_Triangle_Setup {
-	setup := Raster_Triangle_Setup{}
-	setup.x_min = i32(min(v0.x, min(v1.x, v2.x)))
-	setup.x_max = i32(max(v0.x, max(v1.x, v2.x)))
-	setup.y_min = i32(min(v0.y, min(v1.y, v2.y)))
-	setup.y_max = i32(max(v0.y, max(v1.y, v2.y)))
-
-	if setup.x_min < 0 do setup.x_min = 0
-	if setup.x_max >= screen_width do setup.x_max = screen_width - 1
-	if setup.y_min < 0 do setup.y_min = 0
-	if setup.y_max >= screen_height do setup.y_max = screen_height - 1
-	if setup.x_min > setup.x_max || setup.y_min > setup.y_max do return setup
-
-	setup.area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x)
-	if math.abs(setup.area) < 0.0001 do return setup
-
-	setup.A0 = v2.y - v1.y; setup.B0 = v1.x - v2.x
-	setup.A1 = v0.y - v2.y; setup.B1 = v2.x - v0.x
-	setup.A2 = v1.y - v0.y; setup.B2 = v0.x - v1.x
-
-	setup.K0 = setup.A0 * (0.5 - v2.x) + setup.B0 * (0.5 - v2.y)
-	setup.K1 = setup.A1 * (0.5 - v0.x) + setup.B1 * (0.5 - v0.y)
-	setup.K2 = setup.A2 * (0.5 - v1.x) + setup.B2 * (0.5 - v1.y)
-
-	setup.uw0 = v0.u * v0.inv_w; setup.uw1 = v1.u * v1.inv_w; setup.uw2 = v2.u * v2.inv_w
-	setup.v0_w = v0.v * v0.inv_w; setup.v1_w = v1.v * v1.inv_w; setup.v2_w = v2.v * v2.inv_w
-	setup.nx0_w = v0.nx * v0.inv_w; setup.nx1_w = v1.nx * v1.inv_w; setup.nx2_w = v2.nx * v2.inv_w
-	setup.ny0_w = v0.ny * v0.inv_w; setup.ny1_w = v1.ny * v1.inv_w; setup.ny2_w = v2.ny * v2.inv_w
-	setup.nz0_w = v0.nz * v0.inv_w; setup.nz1_w = v1.nz * v1.inv_w; setup.nz2_w = v2.nz * v2.inv_w
-	setup.ex0_w = v0.ex * v0.inv_w; setup.ex1_w = v1.ex * v1.inv_w; setup.ex2_w = v2.ex * v2.inv_w
-	setup.ey0_w = v0.ey * v0.inv_w; setup.ey1_w = v1.ey * v1.inv_w; setup.ey2_w = v2.ey * v2.inv_w
-	setup.ez0_w = v0.ez * v0.inv_w; setup.ez1_w = v1.ez * v1.inv_w; setup.ez2_w = v2.ez * v2.inv_w
-	setup.ss0_w = v0.ss * v0.inv_w; setup.ss1_w = v1.ss * v1.inv_w; setup.ss2_w = v2.ss * v2.inv_w
-	setup.st0_w = v0.st * v0.inv_w; setup.st1_w = v1.st * v1.inv_w; setup.st2_w = v2.st * v2.inv_w
-	setup.sr0_w = v0.sr * v0.inv_w; setup.sr1_w = v1.sr * v1.inv_w; setup.sr2_w = v2.sr * v2.inv_w
-	setup.sq0_w = v0.sq * v0.inv_w; setup.sq1_w = v1.sq * v1.inv_w; setup.sq2_w = v2.sq * v2.inv_w
-
-	invw_min := min(v0.inv_w, min(v1.inv_w, v2.inv_w))
-	invw_max := max(v0.inv_w, max(v1.inv_w, v2.inv_w))
-	invw_rel_span := (invw_max - invw_min) / max(invw_max, 0.000001)
-	screen_extent := max(f32(setup.x_max - setup.x_min), f32(setup.y_max - setup.y_min))
-	setup.perspective_correct_normals = (invw_rel_span * screen_extent) > NORMAL_PERSPECTIVE_THRESHOLD
-	setup.opaque = v0.a >= 0.995 && v1.a >= 0.995 && v2.a >= 0.995
-	setup.valid = true
-	return setup
+	perspective_correct_normals: b32,
+	opaque:                      b32, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 }
 
 @(private="file")
@@ -486,8 +428,8 @@ select_texture_footprint :: proc(texture: ^Packed_Texture, setup: ^Raster_Triang
 	A0, B0 := setup.A0, setup.B0
 	A1, B1 := setup.A1, setup.B1
 	A2, B2 := setup.A2, setup.B2
-	uw0, uw1, uw2 := setup.uw0, setup.uw1, setup.uw2
-	v0_w, v1_w, v2_w := setup.v0_w, setup.v1_w, setup.v2_w
+	uw0, uw1, uw2 := v0.u * v0.inv_w, v1.u * v1.inv_w, v2.u * v2.inv_w
+	v0_w, v1_w, v2_w := v0.v * v0.inv_w, v1.v * v1.inv_w, v2.v * v2.inv_w
 	base := &texture.levels[0]
 	mip_level: i32 = 0
 	// Perspective-correct texture footprint, evaluated in tile-local space.
@@ -566,26 +508,15 @@ select_texture_footprint :: proc(texture: ^Packed_Texture, setup: ^Raster_Triang
 
 draw_triangle_barycentric_strip :: proc(
 	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, normal_buffer, linear_z: [^]f32,
-	screen_width, screen_height: i32,
-	v0, v1, v2: ^Vertex_Varyings,
+	screen_width: i32,
+	v0, v1, v2: ^Vertex_Varyings, setup: ^Raster_Triangle_Setup,
 	format: ^Pixel_Format, texture: ^Packed_Texture,
 	light_dir, light_pos, spot_dir: Vec3,
 	use_spotlight: bool, spot_inner_cos, spot_outer_cos: f32,
 	shadow_depth: []Shadow_Depth, shadow_size: i32,
 	x_tile_min, x_tile_max, y_strip_min, y_strip_max: i32,
 	depth_write: bool, shader: Triangle_Shader,
-	precomputed_setup: ^Raster_Triangle_Setup,
 ) {
-	fallback_setup: Raster_Triangle_Setup
-	setup: ^Raster_Triangle_Setup
-	if precomputed_setup == nil || !precomputed_setup.valid {
-		fallback_setup = build_raster_triangle_setup(v0, v1, v2, screen_width, screen_height)
-		setup = &fallback_setup
-	} else {
-		setup = precomputed_setup
-	}
-	if !setup.valid do return
-
 	x_min, x_max := setup.x_min, setup.x_max
 	y_min, y_max := setup.y_min, setup.y_max
 	if x_min < 0 do x_min = 0
@@ -605,20 +536,20 @@ draw_triangle_barycentric_strip :: proc(
 	w1_row := fma1(B1, fy0, fma1(A1, fx0, setup.K1))
 	w2_row := fma1(B2, fy0, fma1(A2, fx0, setup.K2))
 
-	uw0, uw1, uw2 := setup.uw0, setup.uw1, setup.uw2
-	v0_w, v1_w, v2_w := setup.v0_w, setup.v1_w, setup.v2_w
-	nx0_w, nx1_w, nx2_w := setup.nx0_w, setup.nx1_w, setup.nx2_w
-	ny0_w, ny1_w, ny2_w := setup.ny0_w, setup.ny1_w, setup.ny2_w
-	nz0_w, nz1_w, nz2_w := setup.nz0_w, setup.nz1_w, setup.nz2_w
-	ex0_w, ex1_w, ex2_w := setup.ex0_w, setup.ex1_w, setup.ex2_w
-	ey0_w, ey1_w, ey2_w := setup.ey0_w, setup.ey1_w, setup.ey2_w
-	ez0_w, ez1_w, ez2_w := setup.ez0_w, setup.ez1_w, setup.ez2_w
-	ss0_w, ss1_w, ss2_w := setup.ss0_w, setup.ss1_w, setup.ss2_w
-	st0_w, st1_w, st2_w := setup.st0_w, setup.st1_w, setup.st2_w
-	sr0_w, sr1_w, sr2_w := setup.sr0_w, setup.sr1_w, setup.sr2_w
-	sq0_w, sq1_w, sq2_w := setup.sq0_w, setup.sq1_w, setup.sq2_w
-	perspective_correct_normals := setup.perspective_correct_normals
-	opaque := setup.opaque
+	uw0, uw1, uw2 := v0.u * v0.inv_w, v1.u * v1.inv_w, v2.u * v2.inv_w
+	v0_w, v1_w, v2_w := v0.v * v0.inv_w, v1.v * v1.inv_w, v2.v * v2.inv_w
+	nx0_w, nx1_w, nx2_w := v0.nx * v0.inv_w, v1.nx * v1.inv_w, v2.nx * v2.inv_w
+	ny0_w, ny1_w, ny2_w := v0.ny * v0.inv_w, v1.ny * v1.inv_w, v2.ny * v2.inv_w
+	nz0_w, nz1_w, nz2_w := v0.nz * v0.inv_w, v1.nz * v1.inv_w, v2.nz * v2.inv_w
+	ex0_w, ex1_w, ex2_w := v0.ex * v0.inv_w, v1.ex * v1.inv_w, v2.ex * v2.inv_w
+	ey0_w, ey1_w, ey2_w := v0.ey * v0.inv_w, v1.ey * v1.inv_w, v2.ey * v2.inv_w
+	ez0_w, ez1_w, ez2_w := v0.ez * v0.inv_w, v1.ez * v1.inv_w, v2.ez * v2.inv_w
+	ss0_w, ss1_w, ss2_w := v0.ss * v0.inv_w, v1.ss * v1.inv_w, v2.ss * v2.inv_w
+	st0_w, st1_w, st2_w := v0.st * v0.inv_w, v1.st * v1.inv_w, v2.st * v2.inv_w
+	sr0_w, sr1_w, sr2_w := v0.sr * v0.inv_w, v1.sr * v1.inv_w, v2.sr * v2.inv_w
+	sq0_w, sq1_w, sq2_w := v0.sq * v0.inv_w, v1.sq * v1.inv_w, v2.sq * v2.inv_w
+	perspective_correct_normals := bool(setup.perspective_correct_normals)
+	opaque := bool(setup.opaque)
 
 	has_texture := texture != nil && len(texture.levels) > 0 && len(texture.levels[0].rgb) > 0
 	tex_level: ^Packed_Texture_Level
@@ -923,15 +854,9 @@ draw_triangle_barycentric_strip :: proc(
 	}
 }
 
-ensure_luminaire_cone_capacity :: proc(tris: ^[dynamic]Luminaire_Cone_Tri, n: int) {
-	if cap(tris^) < n do reserve(tris, n)
-}
-
 build_luminaire_cone_tl :: proc(out: ^Luminaire_Cone_Buffer, projection: ^Mat4, light_pos, spot_dir: Vec3, spot_outer_cos: f32, screen_width, screen_height: i32) {
-	seg_n := int(LUMINAIRE_CONE_SEGMENTS)
-	ensure_luminaire_cone_capacity(&out.tris, seg_n)
-	if len(out.tris) != seg_n do resize(&out.tris, seg_n)
-	out.valid = false
+	clear(&out.vertices)
+	out.tris.count = 0
 
 	axis := vec3_normalized(spot_dir)
 	outer_angle := math.acos(clamp(spot_outer_cos, -1.0, 1.0))
@@ -943,10 +868,10 @@ build_luminaire_cone_tl :: proc(out: ^Luminaire_Cone_Buffer, projection: ^Mat4, 
 	v := vec3_normalized(vec3_cross(axis, u))
 	radius := math.tan(outer_angle) * cone_len
 
-	emitted: i32 = 0
+	// Segments that fail to project (apex/rim behind near) are left out.
+	indices: [LUMINAIRE_CONE_SEGMENTS]Triangle_Indices
+	emitted := 0
 	for i in 0 ..< LUMINAIRE_CONE_SEGMENTS {
-		tri := &out.tris[i]
-		tri^ = Luminaire_Cone_Tri{}
 		seg := f32(LUMINAIRE_CONE_SEGMENTS)
 		a0 := (2.0 * math.PI * f32(i)) / seg
 		a1 := (2.0 * math.PI * f32(i + 1)) / seg
@@ -962,10 +887,12 @@ build_luminaire_cone_tl :: proc(out: ^Luminaire_Cone_Buffer, projection: ^Mat4, 
 		if !p0_ok do continue
 		p1, p1_ok := luminaire_make_vertex(projection, vec3_add(base_center, vec3_scale(radial1, radius)), n1, screen_width, screen_height)
 		if !p1_ok do continue
-		tri.v0 = apex; tri.v1 = p0; tri.v2 = p1
+		first := u32(len(out.vertices))
+		append(&out.vertices, apex, p0, p1)
+		indices[emitted] = {first, first + 1, first + 2}
 		emitted += 1
 	}
-	out.valid = emitted > 0
+	tl_setup_triangles(indices[:emitted], raw_data(out.vertices), nil, true, false, screen_width, screen_height, &out.tris, {})
 }
 
 @(private="file")
@@ -982,19 +909,18 @@ luminaire_make_vertex :: proc(proj: ^Mat4, p, n: Vec3, sw, sh: i32) -> (vv: Vert
 
 draw_spotlight_cone_strip :: proc(
 	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32,
-	screen_width, screen_height: i32, format: ^Pixel_Format,
+	screen_width: i32, format: ^Pixel_Format,
 	cone: ^Luminaire_Cone_Buffer, light_pos, spot_dir: Vec3, spot_outer_cos: f32,
 	x_tile_min, x_tile_max, y_strip_min, y_strip_max: i32,
 ) {
-	if !cone.valid do return
 	axis := vec3_normalized(spot_dir)
-	for &tri in cone.tris {
+	for &tri in cone.tris.storage[:cone.tris.count] {
 		draw_triangle_barycentric_strip(
 			pixels, pitch, depth_buffer, nil, nil,
-			screen_width, screen_height, &tri.v0, &tri.v1, &tri.v2,
+			screen_width, &cone.vertices[tri.indices[0]], &cone.vertices[tri.indices[1]], &cone.vertices[tri.indices[2]], &tri.setup,
 			format, nil, Vec3{}, light_pos, axis, true, 1.0, spot_outer_cos,
 			nil, 0, x_tile_min, x_tile_max, y_strip_min, y_strip_max,
-			false, .Luminaire_Cone, nil,
+			false, .Luminaire_Cone,
 		)
 	}
 }

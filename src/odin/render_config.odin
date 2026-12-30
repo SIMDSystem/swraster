@@ -10,7 +10,6 @@ CAMERA_FAR_PLANE :: f32(200.0)
 // Sky/background sentinel for the linear eye-Z G-buffer.
 LINEAR_Z_SKY :: f32(1e30)
 
-ENABLE_NEAR_CLIP :: true
 ENABLE_PHONG_SHADING :: true
 USE_SPOTLIGHT :: true
 ENABLE_SSAO :: true
@@ -72,11 +71,4 @@ tile_span :: proc(extent, splits, idx: i32) -> (lo, hi: i32) {
 	if lo < 0 do lo = 0
 	if hi >= extent do hi = extent - 1
 	return
-}
-
-tile_column_for_x :: proc(width, x: i32) -> i32 {
-	col := (x * TILE_X_SPLITS) / width
-	if col < 0 do return 0
-	if col >= TILE_X_SPLITS do return TILE_X_SPLITS - 1
-	return col
 }

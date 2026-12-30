@@ -50,20 +50,11 @@ rand_unit :: proc() -> f32 {
 	return f32(rng_state & 0xffffff) / f32(0xffffff)
 }
 
-compute_bound_radius :: proc(vertices: ^Render_Vertex_List) -> f32 {
-	max_r2: f32 = 0.0
-	for v in vertices^ {
-		p := vec4_head3(v.position)
-		max_r2 = max(max_r2, vec3_dot(p, p))
-	}
-	return math.sqrt_f32(max_r2)
-}
-
-build_ground_geometry :: proc(ground_half: f32, out_vertices: ^Render_Vertex_List, out_faces: ^[dynamic]Face) {
+build_ground_geometry :: proc(ground_half: f32, out_vertices: ^[dynamic]Vertex3D, out_faces: ^[dynamic]Face) {
 	clear(out_vertices)
 	clear(out_faces)
 
-	add_vertex :: proc(verts: ^Render_Vertex_List, x, z, u, vv: f32) -> i32 {
+	add_vertex :: proc(verts: ^[dynamic]Vertex3D, x, z, u, vv: f32) -> i32 {
 		vert := vertex3d_at(x, 0.0, z)
 		vert.normal = vec3_init(0, 1, 0)
 		vert.u = u

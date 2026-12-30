@@ -1,6 +1,7 @@
 //! Minimal float linear algebra. Matrices are row-major (m[row][col]).
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,
@@ -15,10 +16,6 @@ impl Vec3 {
     #[inline]
     pub const fn zero() -> Self {
         Self { x: 0.0, y: 0.0, z: 0.0 }
-    }
-    #[inline]
-    pub const fn splat(s: f32) -> Self {
-        Self { x: s, y: s, z: s }
     }
     #[inline]
     pub fn add(self, b: Vec3) -> Vec3 {
@@ -63,10 +60,6 @@ impl Vec3 {
             return self;
         }
         self.scale(1.0 / n)
-    }
-    #[inline]
-    pub fn cwise_product(self, b: Vec3) -> Vec3 {
-        Vec3::new(self.x * b.x, self.y * b.y, self.z * b.z)
     }
 }
 

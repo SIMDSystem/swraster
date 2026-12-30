@@ -139,12 +139,14 @@ const Frame = struct {
 
     fn drawColorTri(self: *Frame, ref: TriRef, depth_write: bool, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
-        const tri = &rs.triangle_pools[ref.worker()].rgb.items[ref.index()];
+        const pool = &rs.triangle_pools[ref.worker()];
+        const tri = &pool.rgb.ptr()[ref.index()];
+        const v = tri.corners(pool.vertices.ptr());
         if (rs.fixed_point) {
-            raster_fixed.drawTriangleFixed(&rs.fixed, &rs.fixed_light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tri.texture, .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, depth_write);
+            raster_fixed.drawTriangleFixed(&rs.fixed, &rs.fixed_light, v[0], v[1], v[2], &tri.setup, tri.texture, .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, depth_write);
             return;
         }
-        draw.drawTriangleBarycentricStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.normal_buffer, rs.linear_z, rs.screen_width, rs.screen_height, tri.v0, tri.v1, tri.v2, rs.format.?, tri.texture, rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write, if (tri.debug_unlit_red) TriangleShader.DebugUnlitRed else TriangleShader.Lit, &tri.rgb_setup);
+        draw.drawTriangleBarycentricStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.normal_buffer, rs.linear_z, rs.screen_width, v[0], v[1], v[2], &tri.setup, rs.format.?, tri.texture, rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write, if (tri.debug_unlit_red) TriangleShader.DebugUnlitRed else TriangleShader.Lit);
     }
 
     fn doSsaoTile(self: *Frame, tile_col: i32, strip_idx: i32) void {
@@ -169,10 +171,10 @@ const Frame = struct {
         const ys = config.tileSpan(rs.screen_height, self.R * 2, fstrip);
         if (rs.use_spotlight) {
             if (rs.cone_buf_read) |cone| {
-                if (cone.valid and rs.fixed_point) {
+                if (rs.fixed_point) {
                     raster_fixed.drawConeFixed(&rs.fixed, cone, rs.light_pos, rs.spot_dir, .{ .x_min = xs.lo, .x_max = xs.hi, .y_min = ys.lo, .y_max = ys.hi });
-                } else if (cone.valid) {
-                    draw.drawSpotlightConeStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.screen_width, rs.screen_height, rs.format.?, cone, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, xs.lo, xs.hi, ys.lo, ys.hi);
+                } else {
+                    draw.drawSpotlightConeStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.screen_width, rs.format.?, cone, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, xs.lo, xs.hi, ys.lo, ys.hi);
                 }
             }
         }
@@ -319,12 +321,14 @@ const Frame = struct {
 
     fn drawShadowTri(self: *Frame, ref: TriRef, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
-        const tri = &rs.triangle_pools[ref.worker()].shadow.items[ref.index()];
+        const pool = &rs.triangle_pools[ref.worker()];
+        const tri = &pool.shadow.ptr()[ref.index()];
+        const v = tri.corners(pool.shadow_vertices.ptr());
         if (rs.fixed_point) {
-            raster_fixed.drawShadowTriangleFixed(rs.shadow_depth_write.?, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, tri.screendoor_mask);
+            raster_fixed.drawShadowTriangleFixed(rs.shadow_depth_write.?, rs.shadow_size, v[0], v[1], v[2], .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, tri.screendoor_mask);
             return;
         }
-        shadow.drawShadowTriangleStrip(rs.shadow_depth_write.?, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask);
+        shadow.drawShadowTriangleStrip(rs.shadow_depth_write.?, rs.shadow_size, v[0], v[1], v[2], x_min, x_max, y_min, y_max, tri.screendoor_mask);
     }
 };
 

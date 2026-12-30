@@ -160,8 +160,10 @@ periodic_capacity_shrink :: proc(ctx: ^Renderer_Context) {
 	nb := int(NUM_TILE_BINS)
 	for b in 0 ..< 2 {
 		for &pool in ctx.triangle_pools[b] {
-			shrink_if_bloated(&pool.rgb)
-			shrink_if_bloated(&pool.shadow)
+			frame_array_shrink(&pool.vertices)
+			frame_array_shrink(&pool.shadow_vertices)
+			frame_array_shrink(&pool.rgb)
+			frame_array_shrink(&pool.shadow)
 		}
 		for s in 0 ..< nb {
 			shrink_if_bloated(&ctx.opaque_strip_buffers[b].bins[s])
@@ -476,7 +478,7 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 		clear_occluders(occluders_eye)
 
 		cube_inner_occluder_radius: f32 = 1.0
-		sphere_inner_occluder_radius := ctx.sphere_bound_radius
+		sphere_inner_occluder_radius := ctx.meshes[.Sphere].bound_radius
 		read_snapshot := &pp.pose_snapshots[pose_read_idx]
 		for i in 0 ..< len(instances) {
 			inst := instances[i]
@@ -502,13 +504,7 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 		tl_shared := ctx.tl_shared
 		tl_shared.instances = ctx.instances
 		tl_shared.sorted_instances = instance_depths
-		tl_shared.cube_vertices = ctx.cube_vertices; tl_shared.cube_faces = ctx.cube_faces
-		tl_shared.sphere_vertices = ctx.sphere_vertices; tl_shared.sphere_faces = ctx.sphere_faces
-		tl_shared.torus_vertices = ctx.torus_vertices; tl_shared.torus_faces = ctx.torus_faces
-		tl_shared.teapot_vertices = ctx.teapot_vertices; tl_shared.teapot_faces = ctx.teapot_faces
-		tl_shared.smallball_vertices = ctx.smallball_vertices; tl_shared.smallball_faces = ctx.smallball_faces
-		tl_shared.ground_vertices = ctx.ground_vertices; tl_shared.ground_faces = ctx.ground_faces
-		tl_shared.lamp_vertices = ctx.lamp_vertices; tl_shared.lamp_faces = ctx.lamp_faces
+		tl_shared.meshes = ctx.meshes
 		tl_shared.opaque_triangles = &ctx.opaque_buffers[tl_buf_idx].triangles
 		tl_shared.trans_triangles = &ctx.trans_buffers[tl_buf_idx].triangles
 		tl_shared.shadow_triangles = &ctx.shadow_buffers[tl_buf_idx].triangles
@@ -558,7 +554,7 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 			h := mat4_mul_vec4(&shadow_matrix, eye)
 			if h.w != 0.0 {
 				inv_w := 1.0 / h.w
-				ctx.shadow_box_buffers[tl_buf_idx].vertices[i] = Shadow_Vertex{h.x * inv_w * f32(SHADOW_MAP_SIZE - 1), h.y * inv_w * f32(SHADOW_MAP_SIZE - 1), h.z * inv_w}
+				ctx.shadow_box_buffers[tl_buf_idx].vertices[i] = Shadow_Vertex{x = h.x * inv_w * f32(SHADOW_MAP_SIZE - 1), y = h.y * inv_w * f32(SHADOW_MAP_SIZE - 1), z = h.z * inv_w}
 				ctx.shadow_box_buffers[tl_buf_idx].visible[i] = true
 			} else {
 				ctx.shadow_box_buffers[tl_buf_idx].visible[i] = false

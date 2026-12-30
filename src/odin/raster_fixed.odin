@@ -647,7 +647,6 @@ draw_triangle_fixed :: proc(
 	setup: ^Raster_Triangle_Setup, texture: ^Packed_Texture,
 	x_tile_min, x_tile_max, y_tile_min, y_tile_max: i32, depth_write: bool,
 ) {
-	if !setup.valid do return
 	x_min, x_max := max(setup.x_min, x_tile_min), min(setup.x_max, x_tile_max)
 	y_min, y_max := max(setup.y_min, y_tile_min), min(setup.y_max, y_tile_max)
 	if x_min > x_max || y_min > y_max do return
@@ -766,17 +765,16 @@ shade_cone_block :: #force_inline proc(s: ^Cone_Block, lerp: ^Block_Lerp, corner
 
 // Volumetric spotlight cone, added over the lit image; depth-tested, no depth write.
 draw_cone_fixed :: proc(target: ^Fixed_Target, cone: ^Luminaire_Cone_Buffer, light_pos, spot_dir: Vec3, x_tile_min, x_tile_max, y_tile_min, y_tile_max: i32) {
-	if !cone.valid do return
 	state := Cone_Block{target = target, light_pos = light_pos, axis = vec3_normalized(spot_dir)}
-	for &tri in cone.tris {
-		setup := build_raster_triangle_setup(&tri.v0, &tri.v1, &tri.v2, target.width, target.height)
-		if !setup.valid do continue
-		edges, ok := build_edges(&tri.v0, &tri.v1, &tri.v2)
+	for &tri in cone.tris.storage[:cone.tris.count] {
+		setup := &tri.setup
+		v0, v1, v2 := &cone.vertices[tri.indices[0]], &cone.vertices[tri.indices[1]], &cone.vertices[tri.indices[2]]
+		edges, ok := build_edges(v0, v1, v2)
 		if !ok do continue
 		x_min, x_max := max(setup.x_min, x_tile_min), min(setup.x_max, x_tile_max)
 		y_min, y_max := max(setup.y_min, y_tile_min), min(setup.y_max, y_tile_max)
 		if x_min > x_max || y_min > y_max do continue
-		walk_blocks(target, &edges, &tri.v0, &tri.v1, &tri.v2, &setup, x_min, x_max, y_min, y_max, x_tile_max, &state, shade_cone_block)
+		walk_blocks(target, &edges, v0, v1, v2, setup, x_min, x_max, y_min, y_max, x_tile_max, &state, shade_cone_block)
 	}
 }
 

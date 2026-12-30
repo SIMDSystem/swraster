@@ -5,11 +5,11 @@
 //! steps physics. So T&L(N) ‖ raster(N-1) ‖ physics(N) overlap, and within raster
 //! the sub-passes pipeline by tile instead of blocking on per-pass barriers.
 
-use crate::clip::{self, ClipVertex, VertexVaryings};
+use crate::clip::{self, ClipVertex};
 use crate::cull::{self, OccluderEye};
 use crate::draw::{self, DepthView, TriangleShader};
 use crate::fps::FpsCounter;
-use crate::geometry::{self as geom, Face, RenderVertexList, Vertex3D};
+use crate::geometry::{self as geom, Mesh, TriangleIndices};
 use crate::jolt;
 use crate::linalg::{self, Mat4, Vec3, Vec4};
 use crate::physics::PhysicsPipeline;
@@ -17,29 +17,17 @@ use crate::physics_setup;
 use crate::pixel;
 use crate::platform::{PixelFormat, FB_FORMAT};
 use crate::raster_fixed::{self, FixedLighting, FixedTarget, Rect};
-use crate::render_buffers::{InstanceDepth, InstancePose, LuminaireConeBuffer, PoseSnapshot, RenderTriangle, ShadowBoxBuffer, ShadowTriangle, TriRef, TrianglePool};
+use crate::render_buffers::{InstanceDepth, InstancePose, LuminaireConeBuffer, PoseSnapshot, ShadowBoxBuffer, TlParams, TriRef, TrianglePool};
 use crate::render_config as config;
 use crate::scene::{self, CubeInstance, InitialInstanceState, WallData};
 use crate::profiler::{self, Interval, Profiler};
 use crate::shadow::{self, ShadowVertex};
 use crate::ssao_fixed;
 use crate::texture::{self, PackedTexture};
+use crate::tl_simd::{self, CullLists, EyeVertex, TileRange};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::time::Instant;
-
-struct Mesh {
-    vertices: RenderVertexList,
-    faces: Vec<Face>,
-    bound_radius: f32,
-}
-
-impl Mesh {
-    fn new(vertices: RenderVertexList, faces: Vec<Face>) -> Self {
-        let bound_radius = scene::compute_bound_radius(&vertices);
-        Self { vertices, faces, bound_radius }
-    }
-}
 
 pub struct RenderState {
     // Persistent worker pool (spawned once; kicked per frame). Declared FIRST so
@@ -47,14 +35,8 @@ pub struct RenderState {
     // points into are freed, even on unwind.
     pool: RenderPool,
 
-    // Static geometry prototypes, indexed by instance kind.
-    cube: Mesh,
-    sphere: Mesh,
-    torus: Mesh,
-    teapot: Mesh,
-    smallball: Mesh,
-    lamp: Mesh,
-    ground: Mesh,
+    // Static geometry prototypes, indexed by CubeInstance::kind.
+    meshes: [Mesh; 7],
 
     // Triangles/instances reference entries by index.
     textures: Vec<PackedTexture>,
@@ -135,27 +117,6 @@ pub struct RenderState {
     profiler: Profiler,
 }
 
-#[derive(Clone, Copy, Default)]
-struct TlParams {
-    view: Mat4,
-    projection: Mat4,
-    shadow_matrix: Mat4,
-    shadow_view: Mat4,
-    light_dir: Vec3,
-    light_pos: Vec3,
-    spot_dir: Vec3,
-    use_spotlight: bool,
-    spot_inner_cos: f32,
-    spot_outer_cos: f32,
-    shadow_near: f32,
-    shadow_far: f32,
-    camera_aspect: f32,
-    camera_tan_half_fov_y: f32,
-    camera_far: f32,
-    screen_width: i32,
-    screen_height: i32,
-}
-
 // Per-frame view/lighting state for the raster + overlay passes. Double-buffered
 // so raster(N-1) uses the matrices matching the geometry T&L produced last frame.
 #[derive(Clone, Copy, Default)]
@@ -177,7 +138,7 @@ struct FrameParams {
 // counters and scavenge across rows, advancing a shared pass counter so passes
 // (shadow -> color(+SSAO overlap) -> ssao -> luminaire) overlap. Tile = row*X+col.
 const X: usize = config::TILE_X_SPLITS as usize; // 16 columns
-const R: usize = 16; // NUM_STRIPS rows
+const R: usize = config::NUM_STRIPS as usize; // 16 rows
 const NTILES: usize = X * R; // 256 tiles per pass
 const RPC: i32 = 4;
 const PASS_SHADOW: i32 = 0;
@@ -314,8 +275,7 @@ struct WorkerLocal {
     trans: Vec<TriRef>,
     shadow: Vec<TriRef>,
     bins: LocalBins,
-    eye_scratch: RenderVertexList,
-    clip_scratch: RenderVertexList,
+    tl_scratch: TlScratch,
     merge_scratch: Vec<TriRef>,
     tl_ivs: Vec<Interval>,
     r_ivs: Vec<Interval>,
@@ -327,13 +287,20 @@ impl WorkerLocal {
             trans: Vec::with_capacity(WORKER_FLAT_RESERVE),
             shadow: Vec::with_capacity(WORKER_FLAT_RESERVE),
             bins: LocalBins::worker(),
-            eye_scratch: RenderVertexList::new(),
-            clip_scratch: RenderVertexList::new(),
+            tl_scratch: TlScratch::default(),
             merge_scratch: Vec::with_capacity(SORT_SCRATCH_RESERVE),
             tl_ivs: Vec::with_capacity(8),
             r_ivs: Vec::with_capacity(64),
         }
     }
+}
+
+// Per-instance working sets, reused so their buffers stay allocated.
+#[derive(Default)]
+struct TlScratch {
+    eye_vertices: Vec<EyeVertex>,
+    visible: CullLists,
+    triangles: Vec<TriangleIndices>,
 }
 
 // Where one worker's finished triangles go this frame.
@@ -343,87 +310,56 @@ struct TlSink<'a> {
     local: &'a mut WorkerLocal,
 }
 
-// Tile coverage of a screen/shadow-space triangle. Returns inclusive
-// (first_col, last_col, first_row, last_row), or None if fully off-screen.
+// File a triangle under each tile it touches when that is <=4, else in `flat`.
 #[inline]
-fn screen_tile_range(
-    x0: f32, x1: f32, x2: f32, y0: f32, y1: f32, y2: f32, width: i32, height: i32,
-) -> Option<(i32, i32, i32, i32)> {
-    let mut x_min = x0.min(x1.min(x2)).floor() as i32;
-    let mut x_max = x0.max(x1.max(x2)).ceil() as i32;
-    let mut y_min = y0.min(y1.min(y2)).floor() as i32;
-    let mut y_max = y0.max(y1.max(y2)).ceil() as i32;
-    if x_max < 0 || x_min >= width || y_max < 0 || y_min >= height {
-        return None;
+fn bin_or_flat(r: TriRef, t: TileRange, flat: &mut Vec<TriRef>, bins: &mut [Vec<TriRef>]) {
+    if (t.last_col - t.first_col + 1) * (t.last_row - t.first_row + 1) > 4 {
+        flat.push(r);
+        return;
     }
-    if x_min < 0 {
-        x_min = 0;
-    }
-    if x_max >= width {
-        x_max = width - 1;
-    }
-    if y_min < 0 {
-        y_min = 0;
-    }
-    if y_max >= height {
-        y_max = height - 1;
-    }
-    let first_col = config::tile_column_for_x(width, x_min);
-    let last_col = config::tile_column_for_x(width, x_max);
-    let mut first_row = y_min * R as i32 / height;
-    let mut last_row = y_max * R as i32 / height;
-    if first_row < 0 {
-        first_row = 0;
-    }
-    if last_row >= R as i32 {
-        last_row = R as i32 - 1;
-    }
-    if first_col <= last_col && first_row <= last_row {
-        Some((first_col, last_col, first_row, last_row))
-    } else {
-        None
+    for cc in t.first_col..=t.last_col {
+        for rr in t.first_row..=t.last_row {
+            bins[rr as usize * X + cc as usize].push(r);
+        }
     }
 }
 
-// File a triangle under each tile it covers when that is <=4, else in `flat`.
-#[inline]
-fn bin_or_flat(r: TriRef, sx: [f32; 3], sy: [f32; 3], width: i32, height: i32, flat: &mut Vec<TriRef>, bins: &mut [Vec<TriRef>]) {
-    if let Some((fc, lc, fr, lr)) = screen_tile_range(sx[0], sx[1], sx[2], sy[0], sy[1], sy[2], width, height) {
-        if ((lc - fc + 1) * (lr - fr + 1)) <= 4 {
-            for cc in fc..=lc {
-                for rr in fr..=lr {
-                    bins[(rr as usize) * X + cc as usize].push(r);
-                }
-            }
-            return;
+// Clip one triangle that straddles a near plane, appending the one or two that remain
+// and their new vertices.
+fn add_clipped(
+    input: &[ClipVertex; 3],
+    view: &Mat4,
+    near_plane: f32,
+    triangles: &mut Vec<TriangleIndices>,
+    keep: impl Fn([&ClipVertex; 3]) -> bool,
+    mut add_vertex: impl FnMut(&ClipVertex) -> u32,
+) {
+    let (clipped, count) = clip::clip_triangle_near(input, view, near_plane);
+    for k in 2..count as usize {
+        let corners = [&clipped[0], &clipped[k - 1], &clipped[k]];
+        if keep(corners) {
+            triangles.push(TriangleIndices { v: corners.map(&mut add_vertex) });
         }
     }
-    flat.push(r);
 }
 
 impl RenderState {
     pub fn new(screen_width: i32, screen_height: i32) -> RenderState {
         // ----- Geometry -----
-        let (cube_v, cube_f) = geom::generate_cube();
-        let (sphere_v, sphere_f) = geom::generate_sphere(1.3, 16, 16);
-        let (torus_v, torus_f) = geom::generate_torus(1.0, 0.4, 32, 10);
-        let (teapot_v, teapot_f) = geom::generate_teapot();
-        let (smallball_v, smallball_f) = geom::generate_sphere(0.3, 8, 6);
-        let (lamp_v, lamp_f) = geom::generate_spotlight_housing(0.5, 20, 12, 35.0);
-
         let box_half: f32 = 6.0;
         let wall_thick: f32 = 1.0;
         let ground_y: f32 = -(3.0f32.sqrt() * box_half + wall_thick + 0.5);
         let ground_half: f32 = 48.0;
-        let (ground_v, ground_f) = scene::build_ground_geometry(ground_half);
-
-        let cube = Mesh::new(cube_v, cube_f);
-        let sphere = Mesh::new(sphere_v, sphere_f);
-        let torus = Mesh::new(torus_v, torus_f);
-        let teapot = Mesh::new(teapot_v, teapot_f);
-        let smallball = Mesh::new(smallball_v, smallball_f);
-        let lamp = Mesh::new(lamp_v, lamp_f);
-        let ground = Mesh::new(ground_v, ground_f);
+        let meshes = [
+            geom::generate_cube(),
+            geom::generate_sphere(1.3, 16, 16),
+            geom::generate_torus(1.0, 0.4, 32, 10),
+            geom::generate_teapot(),
+            geom::generate_sphere(0.3, 8, 6),
+            scene::build_ground_geometry(ground_half),
+            geom::generate_spotlight_housing(0.5, 20, 12, 35.0),
+        ]
+        .map(geom::build_mesh);
 
         // ----- Textures (loaded into an index-addressed table) -----
         let mut textures: Vec<PackedTexture> = Vec::new();
@@ -514,19 +450,14 @@ impl RenderState {
         let shadow = [Vec::with_capacity(WORKER_FLAT_RESERVE * 2), Vec::with_capacity(WORKER_FLAT_RESERVE * 2)];
         let mut cone = [LuminaireConeBuffer::default(), LuminaireConeBuffer::default()];
         for c in &mut cone {
+            c.vertices.reserve(3 * config::LUMINAIRE_CONE_SEGMENTS as usize);
             c.tris.reserve(config::LUMINAIRE_CONE_SEGMENTS as usize);
         }
         let instance_depths = Vec::with_capacity(instances.len());
         let occluders = Vec::with_capacity(instances.len());
 
         RenderState {
-            cube,
-            sphere,
-            torus,
-            teapot,
-            smallball,
-            lamp,
-            ground,
+            meshes,
             textures,
             instances,
             initial_states,
@@ -730,7 +661,7 @@ impl RenderState {
             w_bins: std::ptr::null_mut(),
             w_pools: std::ptr::null_mut(),
             w_cone: std::ptr::null_mut(),
-            meshes: [std::ptr::null(); 7],
+            meshes: std::ptr::null(),
             instances: std::ptr::null(),
             instances_len: 0,
             instance_depths: std::ptr::null(),
@@ -808,7 +739,7 @@ impl RenderState {
         self.instance_depths.clear();
         self.occluders.clear();
         let cube_inner_occluder_radius = 1.0f32;
-        let sphere_inner_occluder_radius = self.sphere.bound_radius;
+        let sphere_inner_occluder_radius = self.meshes[1].bound_radius;
         for i in 0..self.instances.len() {
             let inst = self.instances[i];
             let pose = self.snapshots[read_idx].poses[i];
@@ -923,15 +854,7 @@ impl RenderState {
             w_bins: w_bins_ptr,
             w_pools: w_pools_ptr,
             w_cone: w_cone_ptr,
-            meshes: [
-                &self.cube as *const Mesh,
-                &self.sphere as *const Mesh,
-                &self.torus as *const Mesh,
-                &self.teapot as *const Mesh,
-                &self.smallball as *const Mesh,
-                &self.ground as *const Mesh,
-                &self.lamp as *const Mesh,
-            ],
+            meshes: &self.meshes,
             instances: self.instances.as_ptr(),
             instances_len: self.instances.len(),
             instance_depths: self.instance_depths.as_ptr(),
@@ -1123,6 +1046,7 @@ impl RenderState {
                     x: hv.x * inv_w * (config::SHADOW_MAP_SIZE - 1) as f32,
                     y: hv.y * inv_w * (config::SHADOW_MAP_SIZE - 1) as f32,
                     z: hv.z * inv_w,
+                    unused: 0.0,
                 };
                 self.shadow_box[idx].visible[i] = true;
             } else {
@@ -1136,7 +1060,7 @@ impl RenderState {
     // chunks run on worker threads over shared read-only inputs.
     #[allow(clippy::too_many_arguments)]
     fn tl_chunk(
-        meshes: &[&Mesh; 7],
+        meshes: &[Mesh; 7],
         instances: &[CubeInstance],
         instance_depths: &[InstanceDepth],
         poses: &[crate::render_buffers::InstancePose],
@@ -1145,18 +1069,13 @@ impl RenderState {
         di_start: usize,
         di_end: usize,
         sink: &mut TlSink,
-        eye_space: &mut RenderVertexList,
-        clip_space: &mut RenderVertexList,
-        width: i32,
-        height: i32,
+        scratch: &mut TlScratch,
     ) {
         for di in di_start..di_end {
             let instance_idx = instance_depths[di].index;
             let inst = instances[instance_idx];
 
-            // meshes order: [cube, sphere, torus, teapot, smallball, ground, lamp]
-            // matches instance kinds 0..=6 directly.
-            let mesh: &Mesh = meshes[inst.kind as usize];
+            let mesh = &meshes[inst.kind as usize];
             let src_bound_radius = mesh.bound_radius;
 
             let pose = poses[instance_idx];
@@ -1192,28 +1111,13 @@ impl RenderState {
 
             let mut small_ball_camera_occluded = false;
             if inst.kind == 4 && (camera_visible || shadow_visible) {
-                let mut cam_occ = !camera_visible;
-                let mut shd_occ = !shadow_visible;
-                for occ in occluders.iter() {
-                    if !cam_occ
-                        && cull::point_occluded_by_sphere(Vec3::zero(), center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-                    {
-                        cam_occ = true;
-                    }
-                    if !shd_occ {
-                        let shadow_occluded = if p.use_spotlight {
-                            cull::point_occluded_by_sphere(p.light_pos, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-                        } else {
-                            cull::directional_occluded_by_sphere(p.light_dir, center_eye3, occ.eye_pos, occ.inner_radius, src_bound_radius)
-                        };
-                        if shadow_occluded {
-                            shd_occ = true;
-                        }
-                    }
-                    if cam_occ && shd_occ {
-                        break;
-                    }
-                }
+                let cam_occ = !camera_visible || tl_simd::occluded_from_point(Vec3::zero(), center_eye3, src_bound_radius, occluders);
+                let shd_occ = !shadow_visible
+                    || if p.use_spotlight {
+                        tl_simd::occluded_from_point(p.light_pos, center_eye3, src_bound_radius, occluders)
+                    } else {
+                        tl_simd::occluded_from_direction(p.light_dir, center_eye3, src_bound_radius, occluders)
+                    };
                 if cam_occ {
                     small_ball_camera_occluded = true;
                     if !config::DEBUG_DRAW_CAMERA_OCCLUDED_RED {
@@ -1224,159 +1128,98 @@ impl RenderState {
                     shadow_visible = false;
                 }
             }
+            // Objects wholly in front of the near plane drop out; for the rest only
+            // triangles that straddle it reach the clipper.
+            if camera_visible && center_eye.z - src_bound_radius > -config::NEAR_PLANE {
+                camera_visible = false;
+            }
             if !camera_visible && !shadow_visible {
                 continue;
             }
 
-            let mut needs_near_clip = false;
-            if camera_visible && config::ENABLE_NEAR_CLIP {
-                if center_eye.z - src_bound_radius > -config::NEAR_PLANE {
-                    camera_visible = false;
-                    if !shadow_visible {
-                        continue;
-                    }
-                } else {
-                    needs_near_clip = center_eye.z + src_bound_radius > -config::NEAR_PLANE;
+            // Transform each vertex once, then cull, set up and bin whole vectors of
+            // triangles that only refer to them.
+            // Untextured uses the instance tint, except the lamp housing (kind 6),
+            // which carries per-face colour; textured uses the mesh's.
+            let tint = (inst.texture_id < 0 && inst.kind != 6).then(|| Vec3::new(inst.color_r, inst.color_g, inst.color_b));
+            let TlScratch { eye_vertices, visible, triangles } = scratch;
+            let first_vertex = sink.pool.vertices.len() as u32;
+            let first_shadow_vertex = sink.pool.shadow_vertices.len() as u32;
+            tl_simd::transform_vertices(
+                mesh, &mv, p, tint, eye_vertices,
+                camera_visible.then_some(&mut sink.pool.vertices),
+                shadow_visible.then_some(&mut sink.pool.shadow_vertices),
+            );
+            // The cone test excludes the ground (kind 5): its huge triangles have all
+            // corners outside but their interiors carry the visible floor shadow.
+            tl_simd::cull_triangles(mesh, eye_vertices, p, camera_visible, shadow_visible, p.use_spotlight && inst.kind != 5, visible);
+
+            let gather = |triangles: &mut Vec<TriangleIndices>, list: &[u32], base: u32| {
+                triangles.clear();
+                triangles.extend(list.iter().map(|&t| TriangleIndices { v: mesh.triangles[t as usize].v.map(|v| base + v) }));
+            };
+            let worker_id = sink.worker_id;
+            let local = &mut *sink.local;
+
+            if shadow_visible {
+                gather(triangles, &visible.shadow, first_shadow_vertex);
+                for &t in &visible.shadow_clip {
+                    let input = mesh.triangles[t as usize].v.map(|v| {
+                        let e = &eye_vertices[v as usize];
+                        ClipVertex { position: Vec4::new(e.x, e.y, e.z, 1.0), ..Default::default() }
+                    });
+                    let out = &mut sink.pool.shadow_vertices;
+                    add_clipped(&input, &p.shadow_view, p.shadow_near, triangles, |_| true, |v| {
+                        out.push(shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(v.position)).unwrap_or_default());
+                        out.len() as u32 - 1
+                    });
                 }
+                let TrianglePool { shadow_vertices, shadow, .. } = &mut *sink.pool;
+                tl_simd::setup_shadow_triangles(triangles, shadow_vertices, inst.shadow_screendoor_mask, shadow, |index, mean_z, tiles| {
+                    bin_or_flat(TriRef::new(mean_z, worker_id, index), tiles, &mut local.shadow, &mut local.bins.shadow);
+                });
             }
-
-            clip::transform_vertices(&mesh.vertices, eye_space, &mv);
-
-            if camera_visible && !needs_near_clip {
-                let nv = eye_space.len();
-                clip_space.resize(nv, Vertex3D::default());
-                for vi in 0..nv {
-                    clip_space[vi] = eye_space[vi];
-                    clip_space[vi].position = p.projection.mul_vec4(eye_space[vi].position);
-                }
-            }
-
-            for face in mesh.faces.iter() {
-                let v0_eye = eye_space[face.v0 as usize];
-                let v1_eye = eye_space[face.v1 as usize];
-                let v2_eye = eye_space[face.v2 as usize];
-                let base_color = if inst.texture_id < 0 && inst.kind != 6 {
-                    Vec3::new(inst.color_r, inst.color_g, inst.color_b)
-                } else {
-                    Vec3::new(face.r, face.g, face.b)
-                };
-                // With Phong on, the shaded color is just base_color; the
-                // compute_vertex_color path only matters when it's off.
-                let (s0, s1, s2) = if config::ENABLE_PHONG_SHADING {
-                    (base_color, base_color, base_color)
-                } else {
-                    (
-                        compute_vertex_color(&v0_eye, p, base_color),
-                        compute_vertex_color(&v1_eye, p, base_color),
-                        compute_vertex_color(&v2_eye, p, base_color),
-                    )
-                };
-
-                let face_normal = v1_eye
-                    .position
-                    .head3()
-                    .sub(v0_eye.position.head3())
-                    .cross(v2_eye.position.head3().sub(v0_eye.position.head3()));
-                let shadow_light_vec = if p.use_spotlight {
-                    p.light_pos
-                        .sub(
-                            v0_eye
-                                .position
-                                .head3()
-                                .add(v1_eye.position.head3())
-                                .add(v2_eye.position.head3())
-                                .scale(1.0 / 3.0),
-                        )
-                        .normalized()
-                } else {
-                    p.light_dir
-                };
-                let shadow_backface = face_normal.dot(shadow_light_vec) < 0.0;
-
-                let mut cone_culled = false;
-                if p.use_spotlight && shadow_visible && shadow_backface && inst.kind != 5 {
-                    let lp = p.light_pos;
-                    let d = p.spot_dir;
-                    let co = p.spot_outer_cos;
-                    let co2 = co * co;
-                    let outside = |pt: Vec3| -> bool {
-                        let to_v = pt.sub(lp);
-                        let along = to_v.dot(d);
-                        if along <= 0.0 {
-                            return true;
+            if camera_visible {
+                gather(triangles, &visible.camera, first_vertex);
+                for &t in &visible.camera_clip {
+                    let out = &mut sink.pool.vertices;
+                    let input = mesh.triangles[t as usize].v.map(|v| {
+                        let v = &out[(first_vertex + v) as usize];
+                        ClipVertex {
+                            position: Vec4::new(v.ex, v.ey, v.ez, 1.0),
+                            normal: Vec3::new(v.nx, v.ny, v.nz),
+                            r: v.r, g: v.g, b: v.b, a: v.a, u: v.u, v: v.v,
                         }
-                        along * along < co2 * to_v.squared_norm()
-                    };
-                    cone_culled = outside(v0_eye.position.head3())
-                        && outside(v1_eye.position.head3())
-                        && outside(v2_eye.position.head3());
+                    });
+                    let faces_camera = |t: [&ClipVertex; 3]| !clip::is_back_face_clip_vertices(t[0], t[1], t[2]);
+                    add_clipped(&input, &Mat4::identity(), config::NEAR_PLANE, triangles, faces_camera, |v| {
+                        out.push(clip::project_clip_vertex(v, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height));
+                        out.len() as u32 - 1
+                    });
                 }
-                if shadow_visible && shadow_backface && !cone_culled {
-                    let shadow_in = [
-                        ClipVertex { position: v0_eye.position, normal: v0_eye.normal, r: s0.x, g: s0.y, b: s0.z, a: face.a, u: v0_eye.u, v: v0_eye.v },
-                        ClipVertex { position: v1_eye.position, normal: v1_eye.normal, r: s1.x, g: s1.y, b: s1.z, a: face.a, u: v1_eye.u, v: v1_eye.v },
-                        ClipVertex { position: v2_eye.position, normal: v2_eye.normal, r: s2.x, g: s2.y, b: s2.z, a: face.a, u: v2_eye.u, v: v2_eye.v },
-                    ];
-                    if p.use_spotlight {
-                        let (shadow_clipped, shadow_count) = clip::clip_triangle_near(&shadow_in, &p.shadow_view, p.shadow_near);
-                        if shadow_count >= 3 {
-                            emit_shadow_triangle(p, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
-                            if shadow_count == 4 {
-                                emit_shadow_triangle(p, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
-                            }
-                        }
-                    } else {
-                        emit_shadow_triangle(p, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
-                    }
-                }
-
-                if !camera_visible {
-                    continue;
-                }
-                let debug_unlit_red = config::DEBUG_DRAW_CAMERA_OCCLUDED_RED && inst.kind == 4 && small_ball_camera_occluded;
+                let surface = tl_simd::Surface {
+                    texture_id: inst.texture_id,
+                    opaque: mesh.opaque,
+                    debug_unlit_red: config::DEBUG_DRAW_CAMERA_OCCLUDED_RED && inst.kind == 4 && small_ball_camera_occluded,
+                    width: p.screen_width,
+                    height: p.screen_height,
+                };
+                // Bias ground sort_z so it draws last; early-Z then skips its
+                // shadow/lighting/texture work for any pixel already covered.
                 let ground_sort_bias: f32 = if inst.kind == 5 { 1.0e6 } else { 0.0 };
-
-                if !needs_near_clip {
-                    if clip::is_back_face(&v0_eye, &v1_eye, &v2_eye) {
-                        continue;
-                    }
-                    let mut v0 = clip::project_vertex(&clip_space[face.v0 as usize], p.screen_width, p.screen_height);
-                    let mut v1 = clip::project_vertex(&clip_space[face.v1 as usize], p.screen_width, p.screen_height);
-                    let mut v2 = clip::project_vertex(&clip_space[face.v2 as usize], p.screen_width, p.screen_height);
-                    set_color(&mut v0, s0, face.a);
-                    set_color(&mut v1, s1, face.a);
-                    set_color(&mut v2, s2, face.a);
-                    set_normal(&mut v0, v0_eye.normal);
-                    set_normal(&mut v1, v1_eye.normal);
-                    set_normal(&mut v2, v2_eye.normal);
-                    set_eye(&mut v0, v0_eye.position);
-                    set_eye(&mut v1, v1_eye.position);
-                    set_eye(&mut v2, v2_eye.position);
-                    set_shadow(&mut v0, &p.shadow_matrix, v0_eye.position);
-                    set_shadow(&mut v1, &p.shadow_matrix, v1_eye.position);
-                    set_shadow(&mut v2, &p.shadow_matrix, v2_eye.position);
-                    add_triangle(p, sink, v0, v1, v2, inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
+                let (flat, bins) = if inst.kind == 2 {
+                    (&mut local.trans, &mut local.bins.trans)
                 } else {
-                    let input = [
-                        ClipVertex { position: v0_eye.position, normal: v0_eye.normal, r: s0.x, g: s0.y, b: s0.z, a: face.a, u: v0_eye.u, v: v0_eye.v },
-                        ClipVertex { position: v1_eye.position, normal: v1_eye.normal, r: s1.x, g: s1.y, b: s1.z, a: face.a, u: v1_eye.u, v: v1_eye.v },
-                        ClipVertex { position: v2_eye.position, normal: v2_eye.normal, r: s2.x, g: s2.y, b: s2.z, a: face.a, u: v2_eye.u, v: v2_eye.v },
-                    ];
-                    let identity = Mat4::identity();
-                    let (clipped, clipped_count) = clip::clip_triangle_near(&input, &identity, config::NEAR_PLANE);
-                    if clipped_count < 3 {
-                        continue;
-                    }
-                    emit_clipped(p, sink, clipped[0], clipped[1], clipped[2], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
-                    if clipped_count == 4 {
-                        emit_clipped(p, sink, clipped[0], clipped[2], clipped[3], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
-                    }
-                }
+                    (&mut local.opaque, &mut local.bins.opaque)
+                };
+                let TrianglePool { vertices, rgb, .. } = &mut *sink.pool;
+                tl_simd::setup_triangles(triangles, vertices, surface, rgb, |index, mean_z, tiles| {
+                    bin_or_flat(TriRef::new(mean_z + ground_sort_bias, worker_id, index), tiles, flat, bins);
+                });
             }
         }
     }
 
-    // ----- Input handlers (called from the winit App) -----
     pub fn toggle_pause(&mut self) {
         self.paused = !self.paused;
     }
@@ -1587,7 +1430,7 @@ struct FramePlan {
     w_pools: *mut TrianglePool,
     // This frame's luminaire cone, built by worker 0 during T&L.
     w_cone: *mut LuminaireConeBuffer,
-    meshes: [*const Mesh; 7],
+    meshes: *const [Mesh; 7],
     instances: *const CubeInstance,
     instances_len: usize,
     instance_depths: *const InstanceDepth,
@@ -1639,7 +1482,7 @@ impl Default for FramePlan {
             w_bins: std::ptr::null_mut(),
             w_pools: std::ptr::null_mut(),
             w_cone: std::ptr::null_mut(),
-            meshes: [std::ptr::null(); 7],
+            meshes: std::ptr::null(),
             instances: std::ptr::null(),
             instances_len: 0,
             instance_depths: std::ptr::null(),
@@ -1945,11 +1788,6 @@ impl<'a> WorkerCtx<'a> {
     fn r_box(&self) -> &ShadowBoxBuffer {
         unsafe { &*self.plan.r_box }
     }
-    #[inline]
-    fn meshes_array(&self) -> [&'a Mesh; 7] {
-        unsafe { std::array::from_fn(|i| &*self.plan.meshes[i]) }
-    }
-
     // ---- Per-tile raster work --------------------------------------------
     fn do_shadow_tile(&self, col: i32, row: i32) {
         let ss = self.plan.shadow_size;
@@ -1969,13 +1807,15 @@ impl<'a> WorkerCtx<'a> {
             }
             let pools = self.r_pools();
             let draw_tri = |r: TriRef| {
-                let tri = &pools[r.worker()].shadow[r.index()];
+                let pool = &pools[r.worker()];
+                let tri = &pool.shadow[r.index()];
+                let [v0, v1, v2] = tri.indices.v.map(|v| &pool.shadow_vertices[v as usize]);
                 if self.plan.fixed.is_some() {
                     let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
-                    raster_fixed::draw_shadow_triangle_fixed(sd, ss, &tri.v0, &tri.v1, &tri.v2, tile, tri.screendoor_mask);
+                    raster_fixed::draw_shadow_triangle_fixed(sd, ss, v0, v1, v2, tile, tri.screendoor_mask);
                     return;
                 }
-                shadow::draw_shadow_triangle_strip(sd, ss, &tri.v0, &tri.v1, &tri.v2, x0, x1, y0, y1, tri.screendoor_mask);
+                shadow::draw_shadow_triangle_strip(sd, ss, v0, v1, v2, x0, x1, y0, y1, tri.screendoor_mask);
             };
             if config::ENABLE_SHADOW_TRIANGLE_SORT {
                 let (mut gi, mut si) = (0usize, 0usize);
@@ -2048,19 +1888,21 @@ impl<'a> WorkerCtx<'a> {
             };
             let pools = self.r_pools();
             let draw = |r: TriRef, depth_write: bool| {
-                let tri = &pools[r.worker()].rgb[r.index()];
+                let pool = &pools[r.worker()];
+                let tri = &pool.rgb[r.index()];
+                let [v0, v1, v2] = tri.indices.v.map(|v| &pool.vertices[v as usize]);
                 if let Some(target) = &self.plan.fixed {
                     let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
                     raster_fixed::draw_triangle_fixed(
-                        target, &light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tex_opt(textures, tri.texture_id), tile, depth_write,
+                        target, &light, v0, v1, v2, &tri.setup, tex_opt(textures, tri.texture_id), tile, depth_write,
                     );
                     return;
                 }
                 let shader = if tri.debug_unlit_red { TriangleShader::DebugUnlitRed } else { TriangleShader::Lit };
                 draw::draw_triangle_barycentric_strip(
-                    pix, pitch, depth, normal, linz, w, h, &tri.v0, &tri.v1, &tri.v2, &fmt, tex_opt(textures, tri.texture_id),
+                    pix, pitch, depth, normal, linz, w, v0, v1, v2, &tri.setup, &fmt, tex_opt(textures, tri.texture_id),
                     fp.light_dir, fp.light_pos, fp.spot_dir, fp.use_spotlight, fp.spot_inner_cos, fp.spot_outer_cos, sdc,
-                    self.plan.shadow_size, x0, x1, y0, y1, depth_write, shader, Some(&tri.rgb_setup),
+                    self.plan.shadow_size, x0, x1, y0, y1, depth_write, shader,
                 );
             };
             // Opaque front-to-back: merge the global flat list with this tile's bin.
@@ -2139,7 +1981,7 @@ impl<'a> WorkerCtx<'a> {
     fn do_lum_tile(&self, col: i32, row: i32) {
         let fp = self.plan.fp;
         let cone = self.r_cone();
-        if !(fp.use_spotlight && cone.valid) {
+        if !fp.use_spotlight {
             return;
         }
         let w = self.plan.w;
@@ -2156,7 +1998,7 @@ impl<'a> WorkerCtx<'a> {
                 return;
             }
             draw::draw_spotlight_cone_strip(
-                self.plan.pix, self.plan.pitch, self.plan.depth, w, h, &self.plan.format, cone, fp.light_pos, fp.spot_dir,
+                self.plan.pix, self.plan.pitch, self.plan.depth, w, &self.plan.format, cone, fp.light_pos, fp.spot_dir,
                 fp.spot_outer_cos, x0, x1, y0, y1,
             );
         }
@@ -2391,16 +2233,13 @@ impl<'a> WorkerCtx<'a> {
         // SAFETY: worker i is the only one touching this frame's pool i, and raster
         // reads the other buffer.
         let pool = unsafe { &mut *self.plan.w_pools.add(worker_id) };
-        pool.rgb.clear();
-        pool.shadow.clear();
+        pool.clear();
         if start < n {
             let end = (start + per).min(n);
-            let meshes = self.meshes_array();
-            let mut eye = std::mem::take(&mut local.eye_scratch);
-            let mut clp = std::mem::take(&mut local.clip_scratch);
+            let mut scratch = std::mem::take(&mut local.tl_scratch);
             unsafe {
                 RenderState::tl_chunk(
-                    &meshes,
+                    &*self.plan.meshes,
                     slice_from(self.plan.instances, self.plan.instances_len),
                     slice_from(self.plan.instance_depths, self.plan.instance_depths_len),
                     slice_from(self.plan.poses, self.plan.poses_len),
@@ -2409,14 +2248,10 @@ impl<'a> WorkerCtx<'a> {
                     start,
                     end,
                     &mut TlSink { worker_id, pool, local: &mut *local },
-                    &mut eye,
-                    &mut clp,
-                    self.plan.w,
-                    self.plan.h,
+                    &mut scratch,
                 );
             }
-            local.eye_scratch = eye;
-            local.clip_scratch = clp;
+            local.tl_scratch = scratch;
         }
         local.tl_ivs.push(Interval { start: t0, end: self.ts(), tag: profiler::TL_PER_INSTANCE });
 
@@ -2456,7 +2291,7 @@ impl<'a> WorkerCtx<'a> {
             if tl.use_spotlight {
                 draw::build_luminaire_cone_tl(cone, &tl.projection, tl.light_pos, tl.spot_dir, tl.spot_outer_cos, tl.screen_width, tl.screen_height);
             } else {
-                cone.valid = false;
+                cone.tris.clear();
             }
             local.tl_ivs.push(Interval { start: c0, end: self.ts(), tag: profiler::TL_SPOTLIGHT });
         }
@@ -2494,135 +2329,4 @@ fn tex_opt(textures: &[PackedTexture], id: i32) -> Option<&PackedTexture> {
     } else {
         textures.get(id as usize)
     }
-}
-
-#[inline]
-fn set_color(v: &mut VertexVaryings, c: Vec3, a: f32) {
-    v.r = c.x;
-    v.g = c.y;
-    v.b = c.z;
-    v.a = a;
-}
-#[inline]
-fn set_normal(v: &mut VertexVaryings, n: Vec3) {
-    v.nx = n.x;
-    v.ny = n.y;
-    v.nz = n.z;
-}
-#[inline]
-fn set_eye(v: &mut VertexVaryings, p: Vec4) {
-    v.ex = p.x;
-    v.ey = p.y;
-    v.ez = p.z;
-}
-#[inline]
-fn set_shadow(v: &mut VertexVaryings, shadow_matrix: &Mat4, eye_pos: Vec4) {
-    let sh = shadow_matrix.mul_vec4(eye_pos);
-    v.ss = sh.x;
-    v.st = sh.y;
-    v.sr = sh.z;
-    v.sq = sh.w;
-}
-
-fn compute_vertex_color(v: &Vertex3D, p: &TlParams, base_color: Vec3) -> Vec3 {
-    let mut n = v.normal;
-    let n_len = n.norm();
-    if n_len < 0.0001 {
-        return Vec3::new(0.1, 0.1, 0.1);
-    }
-    n = n.scale(1.0 / n_len);
-    let mut l = p.light_dir;
-    let mut light_scale = 1.0f32;
-    if p.use_spotlight {
-        l = p.light_pos.sub(v.position.head3());
-        let l_len2 = l.squared_norm();
-        if l_len2 > 0.000001 {
-            l = l.scale(1.0 / l_len2.sqrt());
-            let cone_cos = l.neg().dot(p.spot_dir);
-            light_scale = (((cone_cos - p.spot_outer_cos) / (p.spot_inner_cos - p.spot_outer_cos)).max(0.0)).min(1.0);
-            light_scale *= 3.5 / (1.0 + 0.004 * l_len2);
-        } else {
-            light_scale = 0.0;
-        }
-    }
-    let n_dot_l = n.dot(l);
-    let clamped = n_dot_l.max(0.0) * 0.8 * light_scale;
-    let ambient = Vec3::new(0.35, 0.35, 0.35);
-    Vec3::splat(clamped).add(ambient).cwise_product(base_color)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_triangle(
-    p: &TlParams,
-    sink: &mut TlSink,
-    v0: VertexVaryings,
-    v1: VertexVaryings,
-    v2: VertexVaryings,
-    texture_id: i32,
-    kind: i32,
-    ground_sort_bias: f32,
-    debug_unlit_red: bool,
-    width: i32,
-    height: i32,
-) {
-    let rgb_setup = draw::build_raster_triangle_setup(&v0, &v1, &v2, p.screen_width, p.screen_height);
-    if !rgb_setup.valid {
-        return;
-    }
-    let r = TriRef::new((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, sink.pool.rgb.len());
-    sink.pool.rgb.push(RenderTriangle { v0, v1, v2, rgb_setup, texture_id, debug_unlit_red });
-    let sx = [v0.x, v1.x, v2.x];
-    let sy = [v0.y, v1.y, v2.y];
-    let local = &mut *sink.local;
-    if kind == 2 {
-        bin_or_flat(r, sx, sy, width, height, &mut local.trans, &mut local.bins.trans);
-    } else {
-        bin_or_flat(r, sx, sy, width, height, &mut local.opaque, &mut local.bins.opaque);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_clipped(
-    p: &TlParams,
-    sink: &mut TlSink,
-    a: ClipVertex,
-    b: ClipVertex,
-    c: ClipVertex,
-    texture_id: i32,
-    kind: i32,
-    ground_sort_bias: f32,
-    debug_unlit_red: bool,
-    width: i32,
-    height: i32,
-) {
-    if clip::is_back_face_clip_vertices(&a, &b, &c) {
-        return;
-    }
-    let p0 = clip::project_clip_vertex(&a, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
-    let p1 = clip::project_clip_vertex(&b, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
-    let p2 = clip::project_clip_vertex(&c, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
-    add_triangle(p, sink, p0, p1, p2, texture_id, kind, ground_sort_bias, debug_unlit_red, width, height);
-}
-
-fn emit_shadow_triangle(
-    p: &TlParams,
-    sink: &mut TlSink,
-    a: ClipVertex,
-    b: ClipVertex,
-    c: ClipVertex,
-    inst_shadow_screendoor_mask: i32,
-) {
-    let (Some(v0), Some(v1), Some(v2)) = (
-        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(a.position)),
-        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(b.position)),
-        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(c.position)),
-    ) else {
-        return;
-    };
-    let r = TriRef::new((v0.z + v1.z + v2.z) * (1.0 / 3.0), sink.worker_id, sink.pool.shadow.len());
-    sink.pool.shadow.push(ShadowTriangle { v0, v1, v2, screendoor_mask: inst_shadow_screendoor_mask });
-    // Bin by shadow-map tile (shadow space, SHADOW_MAP_SIZE square).
-    let sm = config::SHADOW_MAP_SIZE;
-    let local = &mut *sink.local;
-    bin_or_flat(r, [v0.x, v1.x, v2.x], [v0.y, v1.y, v2.y], sm, sm, &mut local.shadow, &mut local.bins.shadow);
 }

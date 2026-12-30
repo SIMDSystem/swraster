@@ -10,6 +10,8 @@ const pixel = @import("pixel.zig");
 const shadow = @import("shadow.zig");
 const buffers = @import("render_buffers.zig");
 const la = @import("linalg.zig");
+const tl_simd = @import("tl_simd.zig");
+const TriangleIndices = @import("geometry.zig").TriangleIndices;
 
 const Vec3 = la.Vec3;
 const Vec4 = la.Vec4;
@@ -44,135 +46,29 @@ pub inline fn max4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
 // Q-key toggle to force the scalar path for A/B perf comparison vs the quad path.
 pub var g_quad_path_enabled = std.atomic.Value(bool).init(true);
 
-pub const RasterTriangleSetup = struct {
-    valid: bool = false,
-    x_min: i32 = 0,
-    x_max: i32 = -1,
-    y_min: i32 = 0,
-    y_max: i32 = -1,
-    area: f32 = 0,
-    A0: f32 = 0,
-    B0: f32 = 0,
-    A1: f32 = 0,
-    B1: f32 = 0,
-    A2: f32 = 0,
-    B2: f32 = 0,
-    K0: f32 = 0,
-    K1: f32 = 0,
-    K2: f32 = 0,
-    uw0: f32 = 0,
-    uw1: f32 = 0,
-    uw2: f32 = 0,
-    v0_w: f32 = 0,
-    v1_w: f32 = 0,
-    v2_w: f32 = 0,
-    nx0_w: f32 = 0,
-    nx1_w: f32 = 0,
-    nx2_w: f32 = 0,
-    ny0_w: f32 = 0,
-    ny1_w: f32 = 0,
-    ny2_w: f32 = 0,
-    nz0_w: f32 = 0,
-    nz1_w: f32 = 0,
-    nz2_w: f32 = 0,
-    ex0_w: f32 = 0,
-    ex1_w: f32 = 0,
-    ex2_w: f32 = 0,
-    ey0_w: f32 = 0,
-    ey1_w: f32 = 0,
-    ey2_w: f32 = 0,
-    ez0_w: f32 = 0,
-    ez1_w: f32 = 0,
-    ez2_w: f32 = 0,
-    ss0_w: f32 = 0,
-    ss1_w: f32 = 0,
-    ss2_w: f32 = 0,
-    st0_w: f32 = 0,
-    st1_w: f32 = 0,
-    st2_w: f32 = 0,
-    sr0_w: f32 = 0,
-    sr1_w: f32 = 0,
-    sr2_w: f32 = 0,
-    sq0_w: f32 = 0,
-    sq1_w: f32 = 0,
-    sq2_w: f32 = 0,
-    perspective_correct_normals: bool = false,
-    is_opaque: bool = false, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
+// Per-triangle screen-space constants, built once on the T&L thread so raster
+// threads don't redo it per tile. Only drawable triangles get one.
+pub const RasterTriangleSetup = extern struct {
+    x_min: i32,
+    x_max: i32,
+    y_min: i32,
+    y_max: i32,
+    area: f32,
+    A0: f32,
+    B0: f32,
+    A1: f32,
+    B1: f32,
+    A2: f32,
+    B2: f32,
+    // Edge constants at a shared origin: w_i = A_i*x + B_i*y + K_i. Tile-origin
+    // seeding makes a pixel's edge value tile-independent; folding the vertex
+    // coordinate per-tile instead rounded differently and cracked shared edges.
+    K0: f32,
+    K1: f32,
+    K2: f32,
+    perspective_correct_normals: i32,
+    is_opaque: i32, // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 };
-
-pub fn buildRasterTriangleSetup(v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, screen_width: i32, screen_height: i32) RasterTriangleSetup {
-    var setup = RasterTriangleSetup{};
-    setup.x_min = @intFromFloat(@min(v0.x, @min(v1.x, v2.x)));
-    setup.x_max = @intFromFloat(@max(v0.x, @max(v1.x, v2.x)));
-    setup.y_min = @intFromFloat(@min(v0.y, @min(v1.y, v2.y)));
-    setup.y_max = @intFromFloat(@max(v0.y, @max(v1.y, v2.y)));
-
-    if (setup.x_min < 0) setup.x_min = 0;
-    if (setup.x_max >= screen_width) setup.x_max = screen_width - 1;
-    if (setup.y_min < 0) setup.y_min = 0;
-    if (setup.y_max >= screen_height) setup.y_max = screen_height - 1;
-    if (setup.x_min > setup.x_max or setup.y_min > setup.y_max) return setup;
-
-    setup.area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
-    if (@abs(setup.area) < 0.0001) return setup;
-
-    setup.A0 = v2.y - v1.y;
-    setup.B0 = v1.x - v2.x;
-    setup.A1 = v0.y - v2.y;
-    setup.B1 = v2.x - v0.x;
-    setup.A2 = v1.y - v0.y;
-    setup.B2 = v0.x - v1.x;
-
-    setup.K0 = setup.A0 * (0.5 - v2.x) + setup.B0 * (0.5 - v2.y);
-    setup.K1 = setup.A1 * (0.5 - v0.x) + setup.B1 * (0.5 - v0.y);
-    setup.K2 = setup.A2 * (0.5 - v1.x) + setup.B2 * (0.5 - v1.y);
-
-    setup.uw0 = v0.u * v0.inv_w;
-    setup.uw1 = v1.u * v1.inv_w;
-    setup.uw2 = v2.u * v2.inv_w;
-    setup.v0_w = v0.v * v0.inv_w;
-    setup.v1_w = v1.v * v1.inv_w;
-    setup.v2_w = v2.v * v2.inv_w;
-    setup.nx0_w = v0.nx * v0.inv_w;
-    setup.nx1_w = v1.nx * v1.inv_w;
-    setup.nx2_w = v2.nx * v2.inv_w;
-    setup.ny0_w = v0.ny * v0.inv_w;
-    setup.ny1_w = v1.ny * v1.inv_w;
-    setup.ny2_w = v2.ny * v2.inv_w;
-    setup.nz0_w = v0.nz * v0.inv_w;
-    setup.nz1_w = v1.nz * v1.inv_w;
-    setup.nz2_w = v2.nz * v2.inv_w;
-    setup.ex0_w = v0.ex * v0.inv_w;
-    setup.ex1_w = v1.ex * v1.inv_w;
-    setup.ex2_w = v2.ex * v2.inv_w;
-    setup.ey0_w = v0.ey * v0.inv_w;
-    setup.ey1_w = v1.ey * v1.inv_w;
-    setup.ey2_w = v2.ey * v2.inv_w;
-    setup.ez0_w = v0.ez * v0.inv_w;
-    setup.ez1_w = v1.ez * v1.inv_w;
-    setup.ez2_w = v2.ez * v2.inv_w;
-    setup.ss0_w = v0.ss * v0.inv_w;
-    setup.ss1_w = v1.ss * v1.inv_w;
-    setup.ss2_w = v2.ss * v2.inv_w;
-    setup.st0_w = v0.st * v0.inv_w;
-    setup.st1_w = v1.st * v1.inv_w;
-    setup.st2_w = v2.st * v2.inv_w;
-    setup.sr0_w = v0.sr * v0.inv_w;
-    setup.sr1_w = v1.sr * v1.inv_w;
-    setup.sr2_w = v2.sr * v2.inv_w;
-    setup.sq0_w = v0.sq * v0.inv_w;
-    setup.sq1_w = v1.sq * v1.inv_w;
-    setup.sq2_w = v2.sq * v2.inv_w;
-
-    const invw_min = @min(v0.inv_w, @min(v1.inv_w, v2.inv_w));
-    const invw_max = @max(v0.inv_w, @max(v1.inv_w, v2.inv_w));
-    const invw_rel_span = (invw_max - invw_min) / @max(invw_max, 0.000001);
-    const screen_extent = @max(@as(f32, @floatFromInt(setup.x_max - setup.x_min)), @as(f32, @floatFromInt(setup.y_max - setup.y_min)));
-    setup.perspective_correct_normals = (invw_rel_span * screen_extent) > config.NORMAL_PERSPECTIVE_THRESHOLD;
-    setup.is_opaque = (v0.a >= 0.995 and v1.a >= 0.995 and v2.a >= 0.995);
-    setup.valid = true;
-    return setup;
-}
 
 pub fn drawPixel(pixels: [*]u8, pitch: i32, x: i32, y: i32, color: u32, w: i32, h: i32) void {
     if (x < 0 or x >= w or y < 0 or y >= h) return;
@@ -633,12 +529,12 @@ pub fn selectTextureFootprint(texture: *const PackedTexture, setup: *const Raste
     const B1 = setup.B1;
     const A2 = setup.A2;
     const B2 = setup.B2;
-    const uw0 = setup.uw0;
-    const uw1 = setup.uw1;
-    const uw2 = setup.uw2;
-    const v0_w = setup.v0_w;
-    const v1_w = setup.v1_w;
-    const v2_w = setup.v2_w;
+    const uw0 = v0.u * v0.inv_w;
+    const uw1 = v1.u * v1.inv_w;
+    const uw2 = v2.u * v2.inv_w;
+    const v0_w = v0.v * v0.inv_w;
+    const v1_w = v1.v * v1.inv_w;
+    const v2_w = v2.v * v2.inv_w;
     const base = &texture.levels[0];
     var fp = TextureFootprint{ .level = base };
     var mip_level: i32 = 0;
@@ -732,20 +628,10 @@ pub fn selectTextureFootprint(texture: *const PackedTexture, setup: *const Raste
     return fp;
 }
 
-pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias depth_buffer: [*]f32, noalias normal_buffer: ?[*]f32, noalias linear_z: ?[*]f32, screen_width: i32, screen_height: i32, v0: VertexVaryings, v1: VertexVaryings, v2: VertexVaryings, format: *const PixelFormat, noalias texture: ?*const PackedTexture, light_dir: Vec3, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, noalias shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32, depth_write: bool, shader: TriangleShader, precomputed_setup: ?*const RasterTriangleSetup) void {
+pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias depth_buffer: [*]f32, noalias normal_buffer: ?[*]f32, noalias linear_z: ?[*]f32, screen_width: i32, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, setup: *const RasterTriangleSetup, format: *const PixelFormat, noalias texture: ?*const PackedTexture, light_dir: Vec3, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, noalias shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32, depth_write: bool, shader: TriangleShader) void {
     // .optimized: FMA contraction + reassociation collapse the barycentric
     // interpolation into mul/fma chains across the whole per-pixel loop.
     @setFloatMode(.optimized);
-    var fallback_setup: RasterTriangleSetup = undefined;
-    var setup: *const RasterTriangleSetup = undefined;
-    if (precomputed_setup == null or !precomputed_setup.?.valid) {
-        fallback_setup = buildRasterTriangleSetup(&v0, &v1, &v2, screen_width, screen_height);
-        setup = &fallback_setup;
-    } else {
-        setup = precomputed_setup.?;
-    }
-    if (!setup.valid) return;
-
     var x_min = setup.x_min;
     var x_max = setup.x_max;
     var y_min = setup.y_min;
@@ -772,44 +658,44 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     var w1_row = A1 * fx0 + B1 * fy0 + setup.K1;
     var w2_row = A2 * fx0 + B2 * fy0 + setup.K2;
 
-    const uw0 = setup.uw0;
-    const uw1 = setup.uw1;
-    const uw2 = setup.uw2;
-    const v0_w = setup.v0_w;
-    const v1_w = setup.v1_w;
-    const v2_w = setup.v2_w;
-    const nx0_w = setup.nx0_w;
-    const nx1_w = setup.nx1_w;
-    const nx2_w = setup.nx2_w;
-    const ny0_w = setup.ny0_w;
-    const ny1_w = setup.ny1_w;
-    const ny2_w = setup.ny2_w;
-    const nz0_w = setup.nz0_w;
-    const nz1_w = setup.nz1_w;
-    const nz2_w = setup.nz2_w;
-    const ex0_w = setup.ex0_w;
-    const ex1_w = setup.ex1_w;
-    const ex2_w = setup.ex2_w;
-    const ey0_w = setup.ey0_w;
-    const ey1_w = setup.ey1_w;
-    const ey2_w = setup.ey2_w;
-    const ez0_w = setup.ez0_w;
-    const ez1_w = setup.ez1_w;
-    const ez2_w = setup.ez2_w;
-    const ss0_w = setup.ss0_w;
-    const ss1_w = setup.ss1_w;
-    const ss2_w = setup.ss2_w;
-    const st0_w = setup.st0_w;
-    const st1_w = setup.st1_w;
-    const st2_w = setup.st2_w;
-    const sr0_w = setup.sr0_w;
-    const sr1_w = setup.sr1_w;
-    const sr2_w = setup.sr2_w;
-    const sq0_w = setup.sq0_w;
-    const sq1_w = setup.sq1_w;
-    const sq2_w = setup.sq2_w;
-    const perspective_correct_normals = setup.perspective_correct_normals;
-    const is_opaque = setup.is_opaque;
+    const uw0 = v0.u * v0.inv_w;
+    const uw1 = v1.u * v1.inv_w;
+    const uw2 = v2.u * v2.inv_w;
+    const v0_w = v0.v * v0.inv_w;
+    const v1_w = v1.v * v1.inv_w;
+    const v2_w = v2.v * v2.inv_w;
+    const nx0_w = v0.nx * v0.inv_w;
+    const nx1_w = v1.nx * v1.inv_w;
+    const nx2_w = v2.nx * v2.inv_w;
+    const ny0_w = v0.ny * v0.inv_w;
+    const ny1_w = v1.ny * v1.inv_w;
+    const ny2_w = v2.ny * v2.inv_w;
+    const nz0_w = v0.nz * v0.inv_w;
+    const nz1_w = v1.nz * v1.inv_w;
+    const nz2_w = v2.nz * v2.inv_w;
+    const ex0_w = v0.ex * v0.inv_w;
+    const ex1_w = v1.ex * v1.inv_w;
+    const ex2_w = v2.ex * v2.inv_w;
+    const ey0_w = v0.ey * v0.inv_w;
+    const ey1_w = v1.ey * v1.inv_w;
+    const ey2_w = v2.ey * v2.inv_w;
+    const ez0_w = v0.ez * v0.inv_w;
+    const ez1_w = v1.ez * v1.inv_w;
+    const ez2_w = v2.ez * v2.inv_w;
+    const ss0_w = v0.ss * v0.inv_w;
+    const ss1_w = v1.ss * v1.inv_w;
+    const ss2_w = v2.ss * v2.inv_w;
+    const st0_w = v0.st * v0.inv_w;
+    const st1_w = v1.st * v1.inv_w;
+    const st2_w = v2.st * v2.inv_w;
+    const sr0_w = v0.sr * v0.inv_w;
+    const sr1_w = v1.sr * v1.inv_w;
+    const sr2_w = v2.sr * v2.inv_w;
+    const sq0_w = v0.sq * v0.inv_w;
+    const sq1_w = v1.sq * v1.inv_w;
+    const sq2_w = v2.sq * v2.inv_w;
+    const perspective_correct_normals = setup.perspective_correct_normals != 0;
+    const is_opaque = setup.is_opaque != 0;
 
     const has_texture = texture != null and texture.?.levels.len != 0 and texture.?.levels[0].rgb.len != 0;
     var tex_level: ?*const PackedTextureLevel = null;
@@ -817,7 +703,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     var aniso_axis_v: f32 = 0.0;
     var aniso_taps: i32 = 1;
     if (has_texture) {
-        const fp = selectTextureFootprint(texture.?, setup, &v0, &v1, &v2, x_min, x_max, y_min, y_max);
+        const fp = selectTextureFootprint(texture.?, setup, v0, v1, v2, x_min, x_max, y_min, y_max);
         tex_level = fp.level;
         aniso_axis_u = fp.axis_u;
         aniso_axis_v = fp.axis_v;
@@ -1170,8 +1056,8 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
 }
 
 pub fn buildLuminaireConeTl(out: *LuminaireConeBuffer, projection: *const Mat4, light_pos: Vec3, spot_dir: Vec3, spot_outer_cos: f32, screen_width: i32, screen_height: i32) void {
-    out.tris.resize(std.heap.c_allocator, @intCast(config.LUMINAIRE_CONE_SEGMENTS)) catch @panic("OOM");
-    out.valid = false;
+    out.vertices.count = 0;
+    out.tris.count = 0;
 
     const axis = spot_dir.normalized();
     const outer_angle = std.math.acos(@max(-1.0, @min(1.0, spot_outer_cos)));
@@ -1211,17 +1097,11 @@ pub fn buildLuminaireConeTl(out: *LuminaireConeBuffer, projection: *const Mat4, 
         }
     }.f;
 
-    var emitted: i32 = 0;
+    // Segments that fail to project (apex/rim behind near) are left out.
+    var indices: [config.LUMINAIRE_CONE_SEGMENTS]TriangleIndices = undefined;
+    var emitted: usize = 0;
     var i: i32 = 0;
     while (i < config.LUMINAIRE_CONE_SEGMENTS) : (i += 1) {
-        const tri = &out.tris.items[@intCast(i)];
-        tri.v0 = VertexVaryings{};
-        tri.v1 = VertexVaryings{};
-        tri.v2 = VertexVaryings{};
-        tri.v0.inv_w = 0.0;
-        tri.v1.inv_w = 0.0;
-        tri.v2.inv_w = 0.0;
-
         const seg: f32 = @floatFromInt(config.LUMINAIRE_CONE_SEGMENTS);
         const a0 = (2.0 * std.math.pi * @as(f32, @floatFromInt(i))) / seg;
         const a1 = (2.0 * std.math.pi * @as(f32, @floatFromInt(i + 1))) / seg;
@@ -1237,19 +1117,22 @@ pub fn buildLuminaireConeTl(out: *LuminaireConeBuffer, projection: *const Mat4, 
         if (!makeVertex(projection, light_pos, apex_n, screen_width, screen_height, &apex)) continue;
         if (!makeVertex(projection, base_center.add(radial0.scale(radius)), n0, screen_width, screen_height, &p0)) continue;
         if (!makeVertex(projection, base_center.add(radial1.scale(radius)), n1, screen_width, screen_height, &p1)) continue;
-        tri.v0 = apex;
-        tri.v1 = p0;
-        tri.v2 = p1;
+        const first: u32 = @intCast(out.vertices.count);
+        for ([3]VertexVaryings{ apex, p0, p1 }) |vert| out.vertices.append(vert);
+        indices[emitted] = .{ first, first + 1, first + 2 };
         emitted += 1;
     }
-    out.valid = (emitted > 0);
+    const Ignore = struct {
+        pub inline fn emit(_: @This(), _: usize, _: f32, _: tl_simd.TileRange) void {}
+    };
+    tl_simd.setupTriangles(indices[0..emitted], out.vertices.ptr(), .{}, screen_width, screen_height, &out.tris, Ignore{});
 }
 
-pub fn drawSpotlightConeStrip(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, screen_width: i32, screen_height: i32, format: *const PixelFormat, cone: *const LuminaireConeBuffer, light_pos: Vec3, spot_dir: Vec3, spot_outer_cos: f32, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32) void {
-    if (!cone.valid) return;
+pub fn drawSpotlightConeStrip(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, screen_width: i32, format: *const PixelFormat, cone: *const LuminaireConeBuffer, light_pos: Vec3, spot_dir: Vec3, spot_outer_cos: f32, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32) void {
     const axis = spot_dir.normalized();
-    for (cone.tris.items) |tri| {
-        drawTriangleBarycentricStrip(pixels, pitch, depth_buffer, null, null, screen_width, screen_height, tri.v0, tri.v1, tri.v2, format, null, Vec3.zero(), light_pos, axis, true, 1.0, spot_outer_cos, null, 0, x_tile_min, x_tile_max, y_strip_min, y_strip_max, false, .LuminaireCone, null);
+    for (cone.tris.slice()) |*tri| {
+        const v = tri.corners(cone.vertices.ptr());
+        drawTriangleBarycentricStrip(pixels, pitch, depth_buffer, null, null, screen_width, v[0], v[1], v[2], &tri.setup, format, null, Vec3.zero(), light_pos, axis, true, 1.0, spot_outer_cos, null, 0, x_tile_min, x_tile_max, y_strip_min, y_strip_max, false, .LuminaireCone);
     }
 }
 

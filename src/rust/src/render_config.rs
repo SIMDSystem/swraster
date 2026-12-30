@@ -8,7 +8,6 @@ pub const CAMERA_FAR_PLANE: f32 = 200.0;
 /// Sky/background sentinel for the linear eye-Z G-buffer.
 pub const LINEAR_Z_SKY: f32 = 1e30;
 
-pub const ENABLE_NEAR_CLIP: bool = true;
 pub const ENABLE_PHONG_SHADING: bool = true;
 pub const USE_SPOTLIGHT: bool = true;
 pub const ENABLE_SSAO: bool = true;
@@ -28,6 +27,7 @@ pub type Pixel32 = u32;
 
 pub const LUMINAIRE_CONE_SEGMENTS: i32 = 64;
 pub const TILE_X_SPLITS: i32 = 16;
+pub const NUM_STRIPS: i32 = 16;
 
 #[inline]
 pub fn shadow_depth_to_u16(z_in: f32) -> ShadowDepth {
@@ -67,16 +67,4 @@ pub fn tile_span(extent: i32, splits: i32, idx: i32) -> (i32, i32) {
 #[inline]
 pub fn tile_column_range(width: i32, col: i32) -> (i32, i32) {
     tile_span(width, TILE_X_SPLITS, col)
-}
-
-#[inline]
-pub fn tile_column_for_x(width: i32, x: i32) -> i32 {
-    let col = x * TILE_X_SPLITS / width;
-    if col < 0 {
-        return 0;
-    }
-    if col >= TILE_X_SPLITS {
-        return TILE_X_SPLITS - 1;
-    }
-    col
 }

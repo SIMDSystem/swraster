@@ -31,6 +31,7 @@ mod scene;
 mod shadow;
 mod ssao_fixed;
 mod texture;
+mod tl_simd;
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;

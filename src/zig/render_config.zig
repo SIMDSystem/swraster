@@ -8,7 +8,6 @@ pub const CAMERA_FAR_PLANE: f32 = 200.0;
 // Sky/background sentinel for the linear eye-Z G-buffer.
 pub const LINEAR_Z_SKY: f32 = 1e30;
 
-pub const ENABLE_NEAR_CLIP = true;
 pub const ENABLE_PHONG_SHADING = true;
 pub const USE_SPOTLIGHT = true;
 pub const ENABLE_SSAO = true;

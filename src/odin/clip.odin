@@ -119,52 +119,6 @@ build_spot_shadow_tex_matrix :: proc(light_view_eye: ^Mat4, fov_degrees, near_pl
 	return mat4_mul(mat4_mul(bias, light_proj), light_view_eye^)
 }
 
-transform_vertices :: proc(source_vertices: ^Render_Vertex_List, transformed_vertices: ^Render_Vertex_List, transform: ^Mat4) {
-	n := len(source_vertices)
-	resize_render_vertices(transformed_vertices, n)
-	// Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix
-	// and preserves length. Source mesh normals are already unit, so the result
-	// is unit too -- no per-vertex renormalize needed (the per-pixel shade
-	// renormalizes after interpolation regardless).
-	normal_matrix := mat4_block33(transform)
-
-	for i in 0 ..< n {
-		src := source_vertices[i]
-		dst := &transformed_vertices[i]
-		dst.position = mat4_mul_vec4(transform, src.position)
-		dst.normal = mat3_mul_vec3(normal_matrix, src.normal)
-		dst.u = src.u; dst.v = src.v
-		dst.r = src.r; dst.g = src.g; dst.b = src.b
-	}
-}
-
-project_vertex :: proc(v3d: ^Vertex3D, screen_width, screen_height: i32) -> Vertex_Varyings {
-	w := v3d.position.w
-	inv_w := 1.0 / w
-	x := v3d.position.x * inv_w
-	y := v3d.position.y * inv_w
-	z := v3d.position.z * inv_w
-
-	v2d := Vertex_Varyings{}
-	v2d.x = (x + 1.0) * 0.5 * f32(screen_width)
-	v2d.y = (1.0 - y) * 0.5 * f32(screen_height)
-	v2d.z = z
-	v2d.inv_w = inv_w
-	v2d.r = v3d.r; v2d.g = v3d.g; v2d.b = v3d.b
-	v2d.u = v3d.u; v2d.v = v3d.v
-	v2d.nx = v3d.normal.x; v2d.ny = v3d.normal.y; v2d.nz = v3d.normal.z
-	v2d.sq = 1.0
-	return v2d
-}
-
-is_back_face :: proc(v0, v1, v2: ^Vertex3D) -> bool {
-	p0 := vec4_head3(v0.position)
-	p1 := vec4_head3(v1.position)
-	p2 := vec4_head3(v2.position)
-	normal := vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0))
-	return vec3_dot(normal, vec3_neg(p0)) < 0.0
-}
-
 @(private="file")
 near_plane_distance :: #force_inline proc(v: ^Clip_Vertex, view_matrix: ^Mat4, near_plane: f32) -> f32 {
 	p := mat4_mul_vec4(view_matrix, v.position)
@@ -224,16 +178,18 @@ is_back_face_clip_vertices :: proc(v0, v1, v2: ^Clip_Vertex) -> bool {
 }
 
 project_clip_vertex :: proc(v: ^Clip_Vertex, projection, shadow_matrix: ^Mat4, screen_width, screen_height: i32) -> Vertex_Varyings {
-	projected := Vertex3D{}
-	projected.position = mat4_mul_vec4(projection, v.position)
-	projected.r = v.r; projected.g = v.g; projected.b = v.b
-	projected.u = v.u; projected.v = v.v
-
-	out := project_vertex(&projected, screen_width, screen_height)
-	out.a = v.a
-	out.nx = v.normal.x; out.ny = v.normal.y; out.nz = v.normal.z
-	out.ex = v.position.x; out.ey = v.position.y; out.ez = v.position.z
+	clip := mat4_mul_vec4(projection, v.position)
 	shadow := mat4_mul_vec4(shadow_matrix, v.position)
-	out.ss = shadow.x; out.st = shadow.y; out.sr = shadow.z; out.sq = shadow.w
-	return out
+	inv_w := 1.0 / clip.w
+	return {
+		x = (clip.x * inv_w + 1.0) * 0.5 * f32(screen_width),
+		y = (1.0 - clip.y * inv_w) * 0.5 * f32(screen_height),
+		z = clip.z * inv_w,
+		inv_w = inv_w,
+		r = v.r, g = v.g, b = v.b, a = v.a,
+		u = v.u, v = v.v,
+		nx = v.normal.x, ny = v.normal.y, nz = v.normal.z,
+		ex = v.position.x, ey = v.position.y, ez = v.position.z,
+		ss = shadow.x, st = shadow.y, sr = shadow.z, sq = shadow.w,
+	}
 }

@@ -21,33 +21,6 @@ clear_occluders :: proc(list: ^[dynamic]Occluder_Eye) {
 	clear(list)
 }
 
-point_occluded_by_sphere :: #force_inline proc(viewer, p, occ: Vec3, occ_inner_radius, p_radius: f32) -> bool {
-	to_occ := vec3_sub(occ, viewer)
-	occ_dist2 := vec3_squared_norm(to_occ)
-	if occ_dist2 <= 0.000001 do return false
-	to_p := vec3_sub(p, viewer)
-	p_dist2 := vec3_squared_norm(to_p)
-	if p_dist2 <= occ_dist2 do return false
-	occ_dist := math.sqrt(occ_dist2)
-	p_dist := math.sqrt(p_dist2)
-	occ_half := math.asin(min(0.999, occ_inner_radius / occ_dist))
-	p_half := math.asin(min(0.999, p_radius / p_dist))
-	fully_occluded_angle := occ_half - 2.0 * p_half
-	if fully_occluded_angle <= 0.0 do return false
-	cos_limit := math.cos(fully_occluded_angle)
-	cos_to_center := vec3_dot(to_occ, to_p) * (1.0 / (occ_dist * p_dist))
-	return cos_to_center >= cos_limit
-}
-
-directional_occluded_by_sphere :: #force_inline proc(light_axis, p, occ: Vec3, occ_inner_radius, p_radius: f32) -> bool {
-	delta := vec3_sub(p, occ)
-	p_behind_occ := vec3_dot(delta, vec3_neg(light_axis))
-	if p_behind_occ <= p_radius do return false
-	perp2 := vec3_squared_norm(delta) - p_behind_occ * p_behind_occ
-	expanded_radius := occ_inner_radius + p_radius
-	return perp2 <= expanded_radius * expanded_radius
-}
-
 sphere_intersects_camera_frustum_eye :: #force_inline proc(center: Vec3, radius, aspect, tan_half_fov_y, near_plane, far_plane: f32) -> bool {
 	depth := -center.z
 	if depth + radius < near_plane do return false

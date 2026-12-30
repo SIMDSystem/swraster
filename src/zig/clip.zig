@@ -1,17 +1,13 @@
-// clip — vertex transform, near-plane clipping, screen projection, matrix builders.
+// clip — near-plane clipping, screen projection, matrix builders.
 
 const std = @import("std");
 const la = @import("linalg.zig");
-const geom = @import("geometry.zig");
 const Vec3 = la.Vec3;
 const Vec4 = la.Vec4;
-const Mat3 = la.Mat3;
 const Mat4 = la.Mat4;
-const Vertex3D = geom.Vertex3D;
-const RenderVertexList = geom.RenderVertexList;
 
 // Projected vertex plus attributes interpolated across pixels.
-pub const VertexVaryings = struct {
+pub const VertexVaryings = extern struct {
     x: f32 = 0,
     y: f32 = 0,
     z: f32 = 0,
@@ -175,65 +171,6 @@ pub fn buildSpotShadowTexMatrix(light_view_eye: *const Mat4, fov_degrees: f32, n
     return bias.mul(light_proj).mul(light_view_eye.*);
 }
 
-pub fn transformVertices(source_vertices: *const RenderVertexList, transformed_vertices: *RenderVertexList, transform: *const Mat4) void {
-    @setFloatMode(.optimized);
-    transformed_vertices.resize(std.heap.c_allocator, source_vertices.items.len) catch @panic("OOM");
-    // Rigid transform: the 3x3 is orthonormal, so it doubles as the normal matrix
-    // and preserves length. Source mesh normals are already unit, so the result is
-    // unit too -- no per-vertex renormalize needed (the per-pixel shade renormalizes
-    // after interpolation regardless).
-    const normal_matrix: Mat3 = transform.block33();
-
-    for (transformed_vertices.items, source_vertices.items) |*dst, src| {
-        dst.position = transform.mulVec4(src.position);
-        dst.normal = normal_matrix.mulVec3(src.normal);
-        dst.u = src.u;
-        dst.v = src.v;
-        dst.r = src.r;
-        dst.g = src.g;
-        dst.b = src.b;
-    }
-}
-
-pub fn projectVertex(v3d: *const Vertex3D, screen_width: i32, screen_height: i32) VertexVaryings {
-    @setFloatMode(.optimized);
-    const w = v3d.position.w;
-    const inv_w = 1.0 / w;
-    const x = v3d.position.x * inv_w;
-    const y = v3d.position.y * inv_w;
-    const z = v3d.position.z * inv_w;
-
-    var v2d = VertexVaryings{};
-    v2d.x = (x + 1.0) * 0.5 * @as(f32, @floatFromInt(screen_width));
-    v2d.y = (1.0 - y) * 0.5 * @as(f32, @floatFromInt(screen_height));
-    v2d.z = z;
-    v2d.inv_w = inv_w;
-    v2d.r = v3d.r;
-    v2d.g = v3d.g;
-    v2d.b = v3d.b;
-    v2d.u = v3d.u;
-    v2d.v = v3d.v;
-    v2d.nx = v3d.normal.x;
-    v2d.ny = v3d.normal.y;
-    v2d.nz = v3d.normal.z;
-    v2d.ex = 0;
-    v2d.ey = 0;
-    v2d.ez = 0;
-    v2d.ss = 0;
-    v2d.st = 0;
-    v2d.sr = 0;
-    v2d.sq = 1.0;
-    return v2d;
-}
-
-pub fn isBackFace(v0: *const Vertex3D, v1: *const Vertex3D, v2: *const Vertex3D) bool {
-    const p0 = v0.position.head3();
-    const p1 = v1.position.head3();
-    const p2 = v2.position.head3();
-    const normal = p1.sub(p0).cross(p2.sub(p0));
-    return normal.dot(p0.neg()) < 0.0;
-}
-
 inline fn nearPlaneDistance(v: *const ClipVertex, view_matrix: *const Mat4, near_plane: f32) f32 {
     const p = view_matrix.mulVec4(v.position);
     return -p.z - near_plane;
@@ -289,27 +226,29 @@ pub fn isBackFaceClipVertices(v0: *const ClipVertex, v1: *const ClipVertex, v2: 
 }
 
 pub fn projectClipVertex(v: *const ClipVertex, projection: *const Mat4, shadow_matrix: *const Mat4, screen_width: i32, screen_height: i32) VertexVaryings {
-    @setFloatMode(.optimized);
-    var projected = Vertex3D{};
-    projected.position = projection.mulVec4(v.position);
-    projected.r = v.r;
-    projected.g = v.g;
-    projected.b = v.b;
-    projected.u = v.u;
-    projected.v = v.v;
-
-    var out = projectVertex(&projected, screen_width, screen_height);
-    out.a = v.a;
-    out.nx = v.normal.x;
-    out.ny = v.normal.y;
-    out.nz = v.normal.z;
-    out.ex = v.position.x;
-    out.ey = v.position.y;
-    out.ez = v.position.z;
-    const shadow = shadow_matrix.mulVec4(v.position);
-    out.ss = shadow.x;
-    out.st = shadow.y;
-    out.sr = shadow.z;
-    out.sq = shadow.w;
-    return out;
+    const p = projection.mulVec4(v.position);
+    const s = shadow_matrix.mulVec4(v.position);
+    const inv_w = 1.0 / p.w;
+    return .{
+        .x = (p.x * inv_w + 1.0) * 0.5 * @as(f32, @floatFromInt(screen_width)),
+        .y = (1.0 - p.y * inv_w) * 0.5 * @as(f32, @floatFromInt(screen_height)),
+        .z = p.z * inv_w,
+        .inv_w = inv_w,
+        .r = v.r,
+        .g = v.g,
+        .b = v.b,
+        .a = v.a,
+        .u = v.u,
+        .v = v.v,
+        .nx = v.normal.x,
+        .ny = v.normal.y,
+        .nz = v.normal.z,
+        .ex = v.position.x,
+        .ey = v.position.y,
+        .ez = v.position.z,
+        .ss = s.x,
+        .st = s.y,
+        .sr = s.z,
+        .sq = s.w,
+    };
 }

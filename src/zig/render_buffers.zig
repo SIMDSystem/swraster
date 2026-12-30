@@ -12,8 +12,8 @@ const draw = @import("draw.zig");
 const shadow = @import("shadow.zig");
 const tex = @import("texture.zig");
 const scene = @import("scene.zig");
-const renderer_context = @import("renderer_context.zig");
 const raster_fixed = @import("raster_fixed.zig");
+const tl_simd = @import("tl_simd.zig");
 
 const Vec3 = la.Vec3;
 const Mat4 = la.Mat4;
@@ -21,35 +21,76 @@ const PixelFormat = platform.PixelFormat;
 const VertexVaryings = clip.VertexVaryings;
 const RasterTriangleSetup = draw.RasterTriangleSetup;
 const PackedTexture = tex.PackedTexture;
-const RenderVertexList = geom.RenderVertexList;
-const Face = geom.Face;
+const TriangleIndices = geom.TriangleIndices;
 const ShadowVertex = shadow.ShadowVertex;
 const ShadowDepth = config.ShadowDepth;
 const OccluderEye = cull.OccluderEye;
-const MeshRef = renderer_context.MeshRef;
 
+// Grow-only array filled in place through SIMD stores: elements past `count` are
+// garbage, and FRAME_ARRAY_SLACK of them are always writable.
+pub const FRAME_ARRAY_SLACK = 8;
+
+pub fn FrameArray(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        storage: []T = &.{},
+        count: usize = 0,
+
+        pub inline fn ptr(self: *const Self) [*]T {
+            return self.storage.ptr;
+        }
+        pub inline fn slice(self: *const Self) []T {
+            return self.storage[0..self.count];
+        }
+        // Room for `more` elements after `count`; the caller fills them and bumps count.
+        pub fn grow(self: *Self, more: usize) [*]T {
+            const need = self.count + more + FRAME_ARRAY_SLACK;
+            if (self.storage.len < need) self.resize(@max(need, self.storage.len * 2));
+            return self.storage.ptr + self.count;
+        }
+        pub fn append(self: *Self, v: T) void {
+            self.grow(1)[0] = v;
+            self.count += 1;
+        }
+        pub fn shrinkIfBloated(self: *Self) void {
+            if (self.storage.len > self.count * 4 + 4096) self.resize(self.count + FRAME_ARRAY_SLACK);
+        }
+        fn resize(self: *Self, len: usize) void {
+            self.storage = std.heap.c_allocator.realloc(self.storage, len) catch @panic("OOM");
+        }
+    };
+}
+
+// One triangle ready for rasterization. The indices point into the pool's `vertices`.
 pub const RenderTriangle = struct {
-    v0: VertexVaryings = .{},
-    v1: VertexVaryings = .{},
-    v2: VertexVaryings = .{},
-    rgb_setup: RasterTriangleSetup = .{},
-    texture: ?*const PackedTexture = null,
-    debug_unlit_red: bool = false,
+    setup: RasterTriangleSetup,
+    indices: TriangleIndices,
+    texture: ?*const PackedTexture,
+    debug_unlit_red: bool,
+
+    pub inline fn corners(self: *const RenderTriangle, vertices: [*]const VertexVaryings) [3]*const VertexVaryings {
+        return .{ &vertices[self.indices[0]], &vertices[self.indices[1]], &vertices[self.indices[2]] };
+    }
 };
 
-// One shadow-map triangle, already divided through to shadow-map pixels.
+// One shadow-map triangle; the indices point into the pool's `shadow_vertices`.
 pub const ShadowTriangle = struct {
-    v0: ShadowVertex,
-    v1: ShadowVertex,
-    v2: ShadowVertex,
+    indices: TriangleIndices,
     screendoor_mask: i32, // -1 = solid, 0..7 = 4x4 50% mask
+
+    pub inline fn corners(self: *const ShadowTriangle, vertices: [*]const ShadowVertex) [3]*const ShadowVertex {
+        return .{ &vertices[self.indices[0]], &vertices[self.indices[1]], &vertices[self.indices[2]] };
+    }
 };
 
-// Triangles written once by one T&L worker and read in place by raster. Cache-line
-// aligned: every append writes the list lengths, which neighbours must not share.
+// Everything one T&L worker emits in a frame, read in place by raster: each vertex and
+// each triangle is written once. Cache-line aligned: every append writes the counts,
+// which neighbours must not share.
 pub const TrianglePool = struct {
-    rgb: std.ArrayList(RenderTriangle) align(64) = .empty,
-    shadow: std.ArrayList(ShadowTriangle) = .empty,
+    vertices: FrameArray(VertexVaryings) align(64) = .{},
+    shadow_vertices: FrameArray(ShadowVertex) = .{}, // in shadow-map pixels
+    rgb: FrameArray(RenderTriangle) = .{},
+    shadow: FrameArray(ShadowTriangle) = .{},
 };
 
 // What the bins, sorts and merges move instead of the triangle: sort key plus
@@ -93,15 +134,11 @@ pub const ShadowBoxBuffer = struct {
     visible: [8]bool = [_]bool{false} ** 8,
 };
 
-pub const LuminaireConeTri = struct {
-    v0: VertexVaryings = .{},
-    v1: VertexVaryings = .{},
-    v2: VertexVaryings = .{},
-};
-
+// Pre-T&L'd spotlight cone fan: transformed once per frame by T&L worker 0
+// instead of per raster tile. Empty when the spotlight is off.
 pub const LuminaireConeBuffer = struct {
-    tris: std.ArrayList(LuminaireConeTri) = undefined,
-    valid: bool = false,
+    vertices: FrameArray(VertexVaryings) = .{},
+    tris: FrameArray(RenderTriangle) = .{},
 };
 
 pub const InstancePose = struct {
@@ -128,8 +165,7 @@ pub const InstanceDepth = struct {
 pub const TLSharedData = struct {
     instances: ?*const std.ArrayList(scene.CubeInstance) = null,
     sorted_instances: ?*const std.ArrayList(InstanceDepth) = null,
-    // Per-frame republished copy of RendererContext.meshes.
-    meshes: [7]MeshRef = undefined,
+    meshes: *const [7]geom.Mesh = undefined, // indexed by @intFromEnum(scene.InstanceType)
     opaque_triangles: ?*TriRefList = null,
     trans_triangles: ?*TriRefList = null,
     shadow_triangles: ?*TriRefList = null,
@@ -168,9 +204,10 @@ pub const TLThreadOutput = struct {
     trans_bins: []TriRefList = &.{},
     shadow_bins: []TriRefList = &.{},
     merge_scratch: TriRefList = undefined, // reusable; no contention
-    // Per-worker transform scratch, retained across frames to avoid re-alloc.
-    eye_scratch: RenderVertexList = undefined,
-    clip_scratch: RenderVertexList = undefined,
+    // Per-instance scratch, retained across frames to avoid re-alloc.
+    eye_vertices: FrameArray(tl_simd.EyeVertex) = .{},
+    visible: tl_simd.CullLists = .{},
+    triangles: std.ArrayList(TriangleIndices) = .empty,
 };
 
 pub const RasterSharedData = struct {

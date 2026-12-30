@@ -3,58 +3,10 @@
 use crate::linalg::Vec3;
 
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct OccluderEye {
     pub eye_pos: Vec3,
     pub inner_radius: f32,
-}
-
-#[inline]
-pub fn point_occluded_by_sphere(
-    viewer: Vec3,
-    p: Vec3,
-    occ: Vec3,
-    occ_inner_radius: f32,
-    p_radius: f32,
-) -> bool {
-    let to_occ = occ.sub(viewer);
-    let occ_dist2 = to_occ.squared_norm();
-    if occ_dist2 <= 0.000001 {
-        return false;
-    }
-    let to_p = p.sub(viewer);
-    let p_dist2 = to_p.squared_norm();
-    if p_dist2 <= occ_dist2 {
-        return false;
-    }
-    let occ_dist = occ_dist2.sqrt();
-    let p_dist = p_dist2.sqrt();
-    let occ_half = (0.999f32.min(occ_inner_radius / occ_dist)).asin();
-    let p_half = (0.999f32.min(p_radius / p_dist)).asin();
-    let fully_occluded_angle = occ_half - 2.0 * p_half;
-    if fully_occluded_angle <= 0.0 {
-        return false;
-    }
-    let cos_limit = fully_occluded_angle.cos();
-    let cos_to_center = to_occ.dot(to_p) * (1.0 / (occ_dist * p_dist));
-    cos_to_center >= cos_limit
-}
-
-#[inline]
-pub fn directional_occluded_by_sphere(
-    light_axis: Vec3,
-    p: Vec3,
-    occ: Vec3,
-    occ_inner_radius: f32,
-    p_radius: f32,
-) -> bool {
-    let delta = p.sub(occ);
-    let p_behind_occ = delta.dot(light_axis.neg());
-    if p_behind_occ <= p_radius {
-        return false;
-    }
-    let perp2 = delta.squared_norm() - p_behind_occ * p_behind_occ;
-    let expanded_radius = occ_inner_radius + p_radius;
-    perp2 <= expanded_radius * expanded_radius
 }
 
 #[inline]

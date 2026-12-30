@@ -7,6 +7,7 @@ import "core:simd"
 
 Shadow_Vertex :: struct {
 	x, y, z: f32,
+	unused:  f32, // four floats, so SIMD moves one whole
 }
 
 shadow_vertex_from_homogeneous :: #force_inline proc(v: Vec4) -> (sv: Shadow_Vertex, ok: bool) {

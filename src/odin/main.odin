@@ -161,30 +161,28 @@ main :: proc() {
 	if surface_lenna != nil do free_surface(surface_lenna)
 	if surface_tiles != nil do free_surface(surface_tiles)
 
-	cube_vertices, sphere_vertices, torus_vertices, teapot_vertices: Render_Vertex_List
-	smallball_vertices, ground_vertices, lamp_vertices: Render_Vertex_List
-	cube_faces, sphere_faces, torus_faces, teapot_faces: Face_List
-	smallball_faces, ground_faces, lamp_faces: Face_List
-	generate_cube(&cube_vertices, &cube_faces)
-	generate_sphere(1.3, 16, 16, &sphere_vertices, &sphere_faces)
-	generate_torus(1.0, 0.4, 32, 10, &torus_vertices, &torus_faces)
-	generate_teapot(&teapot_vertices, &teapot_faces)
-	generate_sphere(0.3, 8, 6, &smallball_vertices, &smallball_faces)
-	generate_spotlight_housing(0.5, 20, 12, 35.0, &lamp_vertices, &lamp_faces)
-
 	box_half: f32 = 6.0
 	wall_thick: f32 = 1.0
 	ground_y: f32 = -(math.sqrt(f32(3.0)) * box_half + wall_thick + 0.5)
 	ground_half: f32 = 48.0
-	build_ground_geometry(ground_half, &ground_vertices, &ground_faces)
 
-	cube_bound_radius := compute_bound_radius(&cube_vertices)
-	sphere_bound_radius := compute_bound_radius(&sphere_vertices)
-	torus_bound_radius := compute_bound_radius(&torus_vertices)
-	teapot_bound_radius := compute_bound_radius(&teapot_vertices)
-	smallball_bound_radius := compute_bound_radius(&smallball_vertices)
-	ground_bound_radius := compute_bound_radius(&ground_vertices)
-	lamp_bound_radius := compute_bound_radius(&lamp_vertices)
+	meshes: [Instance_Type]Mesh
+	for type in Instance_Type {
+		vertices: [dynamic]Vertex3D
+		faces: [dynamic]Face
+		defer delete(vertices)
+		defer delete(faces)
+		switch type {
+		case .Cube:      generate_cube(&vertices, &faces)
+		case .Sphere:    generate_sphere(1.3, 16, 16, &vertices, &faces)
+		case .Torus:     generate_torus(1.0, 0.4, 32, 10, &vertices, &faces)
+		case .Teapot:    generate_teapot(&vertices, &faces)
+		case .Smallball: generate_sphere(0.3, 8, 6, &vertices, &faces)
+		case .Ground:    build_ground_geometry(ground_half, &vertices, &faces)
+		case .Lamp:      generate_spotlight_housing(0.5, 20, 12, 35.0, &vertices, &faces)
+		}
+		meshes[type] = build_mesh(vertices[:], faces[:])
+	}
 
 	register_jolt_callbacks()
 	jolt_scope := jolt_scope_init()
@@ -274,10 +272,8 @@ main :: proc() {
 	shadow_box_buffers: [2]Shadow_Box_Buffer
 	cone_buffers: [2]Luminaire_Cone_Buffer
 	for b in 0 ..< 2 {
-		cone_buffers[b].tris = make([dynamic]Luminaire_Cone_Tri)
-		cone_buffers[b].valid = false
-		ensure_luminaire_cone_capacity(&cone_buffers[b].tris, int(LUMINAIRE_CONE_SEGMENTS))
-		resize(&cone_buffers[b].tris, int(LUMINAIRE_CONE_SEGMENTS))
+		reserve(&cone_buffers[b].vertices, 3 * int(LUMINAIRE_CONE_SEGMENTS))
+		frame_array_grow(&cone_buffers[b].tris, int(LUMINAIRE_CONE_SEGMENTS))
 	}
 	light_dir_buffers, light_pos_buffers, spot_dir_buffers: [2]Vec3
 	view_matrix_buffers, projection_buffers, shadow_matrix_buffers: [2]Mat4
@@ -290,8 +286,11 @@ main :: proc() {
 	for b in 0 ..< 2 {
 		triangle_pools[b] = make([]Triangle_Pool, launched_tl_threads)
 		for i in 0 ..< launched_tl_threads {
-			triangle_pools[b][i].rgb = make([dynamic]Render_Triangle, 0, TL_WORKER_POOL_CAP)
-			triangle_pools[b][i].shadow = make([dynamic]Shadow_Triangle, 0, TL_WORKER_POOL_CAP)
+			pool := &triangle_pools[b][i]
+			frame_array_grow(&pool.vertices, TL_WORKER_POOL_CAP)
+			frame_array_grow(&pool.shadow_vertices, TL_WORKER_POOL_CAP)
+			frame_array_grow(&pool.rgb, TL_WORKER_POOL_CAP)
+			frame_array_grow(&pool.shadow, TL_WORKER_POOL_CAP)
 		}
 	}
 
@@ -308,8 +307,6 @@ main :: proc() {
 		out.trans_bins = make([]Tri_Ref_List, nb)
 		out.shadow_bins = make([]Tri_Ref_List, nb)
 		out.merge_scratch = make([dynamic]Tri_Ref)
-		out.eye_scratch = make([dynamic]Vertex3D)
-		out.clip_scratch = make([dynamic]Vertex3D)
 		ensure_tri_ref_capacity(&out.opaque_list, TL_WORKER_OPAQUE_CAP)
 		ensure_tri_ref_capacity(&out.trans, TL_WORKER_TRANS_CAP)
 		ensure_tri_ref_capacity(&out.shadow, TL_WORKER_SHADOW_CAP)
@@ -348,20 +345,7 @@ main :: proc() {
 		fb                      = fb,
 		screen_width            = screen_width,
 		screen_height           = screen_height,
-		cube_vertices           = &cube_vertices,      cube_faces      = &cube_faces,
-		sphere_vertices         = &sphere_vertices,    sphere_faces    = &sphere_faces,
-		torus_vertices          = &torus_vertices,     torus_faces     = &torus_faces,
-		teapot_vertices         = &teapot_vertices,    teapot_faces    = &teapot_faces,
-		smallball_vertices      = &smallball_vertices, smallball_faces = &smallball_faces,
-		ground_vertices         = &ground_vertices,    ground_faces    = &ground_faces,
-		lamp_vertices           = &lamp_vertices,      lamp_faces      = &lamp_faces,
-		cube_bound_radius       = cube_bound_radius,
-		sphere_bound_radius     = sphere_bound_radius,
-		torus_bound_radius      = torus_bound_radius,
-		teapot_bound_radius     = teapot_bound_radius,
-		smallball_bound_radius  = smallball_bound_radius,
-		ground_bound_radius     = ground_bound_radius,
-		lamp_bound_radius       = lamp_bound_radius,
+		meshes                  = &meshes,
 		lamp_instance_index     = lamp_instance_index,
 		instances               = &instances,
 		initial_instance_states = &initial_instance_states,

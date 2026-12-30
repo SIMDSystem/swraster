@@ -812,9 +812,6 @@ pub unsafe fn draw_triangle_fixed(
     depth_write: bool,
 ) {
     unsafe {
-        if !setup.valid {
-            return;
-        }
         let Some(rect) = tile.clip(setup.x_min, setup.x_max, setup.y_min, setup.y_max) else { return };
         let Some(edges) = Edges::new([v0, v1, v2].map(|v| (v.x, v.y))) else { return };
 
@@ -826,7 +823,7 @@ pub unsafe fn draw_triangle_fixed(
                 .map(|t| draw::select_texture_footprint(t, setup, v0, v1, v2, rect.x_min, rect.x_max, rect.y_min, rect.y_max)),
             tap_u: [0; 4],
             tap_v: [0; 4],
-            blend: !setup.opaque,
+            blend: setup.opaque == 0,
             has_shadow: !light.shadow_depth.is_null() && light.shadow_size > 0,
             depth_write,
             swap_rb: target.format.r_shift == 0, // web canvas order
@@ -891,21 +888,15 @@ pub unsafe fn draw_triangle_fixed(
 /// Volumetric spotlight cone, added over the lit image; depth-tested, no depth write.
 pub unsafe fn draw_cone_fixed(target: &FixedTarget, cone: &LuminaireConeBuffer, light_pos: Vec3, spot_dir: Vec3, tile: Rect) {
     unsafe {
-        if !cone.valid {
-            return;
-        }
         let axis = spot_dir.normalized();
         let rgb_bits = set32(target.format.r_mask | target.format.g_mask | target.format.b_mask);
         for tri in &cone.tris {
-            let v = [&tri.v0, &tri.v1, &tri.v2];
-            let setup = draw::build_raster_triangle_setup(v[0], v[1], v[2], target.width, target.height);
-            if !setup.valid {
-                continue;
-            }
+            let v = tri.indices.v.map(|v| &cone.vertices[v as usize]);
+            let setup = &tri.setup;
             let Some(rect) = tile.clip(setup.x_min, setup.x_max, setup.y_min, setup.y_max) else { continue };
             let Some(edges) = Edges::new(v.map(|v| (v.x, v.y))) else { continue };
             walk_blocks(
-                target, &edges, v, &setup, rect, tile.x_max,
+                target, &edges, v, setup, rect, tile.x_max,
                 |lerp, corners| {
                     // Brightness is smooth, so the whole falloff is evaluated at the
                     // corners and only its result (Q10.5) is interpolated.

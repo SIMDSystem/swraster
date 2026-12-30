@@ -10,10 +10,11 @@ const SHADOW_MAP_SIZE = config.SHADOW_MAP_SIZE;
 const SHADOW_DEPTH_BIAS_U16 = config.SHADOW_DEPTH_BIAS_U16;
 const Vec4 = la.Vec4;
 
-pub const ShadowVertex = struct {
+pub const ShadowVertex = extern struct {
     x: f32 = 0,
     y: f32 = 0,
     z: f32 = 0,
+    unused: f32 = 0, // four floats, so SIMD moves one whole
 };
 
 pub inline fn shadowVertexFromHomogeneous(v: Vec4, out: *ShadowVertex) bool {

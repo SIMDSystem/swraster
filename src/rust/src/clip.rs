@@ -1,7 +1,6 @@
 //! Vertex transform, near-plane clipping, screen-space projection, matrix builders.
 
-use crate::geometry::{RenderVertexList, Vertex3D};
-use crate::linalg::{Mat3, Mat4, Vec3, Vec4};
+use crate::linalg::{Mat4, Vec3, Vec4};
 use std::f32::consts::PI;
 
 /// Projected vertex plus attributes interpolated across pixels.
@@ -221,64 +220,6 @@ pub fn build_spot_shadow_tex_matrix(light_view_eye: &Mat4, fov_degrees: f32, nea
     bias.mul(&light_proj).mul(light_view_eye)
 }
 
-pub fn transform_vertices(
-    source_vertices: &RenderVertexList,
-    transformed_vertices: &mut RenderVertexList,
-    transform: &Mat4,
-) {
-    let n = source_vertices.len();
-    transformed_vertices.resize(n, Vertex3D::default());
-    // Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix
-    // and preserves length. Source mesh normals are already unit, so the result
-    // is unit too -- no per-vertex renormalize needed (the per-pixel shade
-    // renormalizes after interpolation regardless).
-    let normal_matrix: Mat3 = transform.block33();
-
-    for i in 0..n {
-        let src = source_vertices[i];
-        let dst = &mut transformed_vertices[i];
-        dst.position = transform.mul_vec4(src.position);
-        dst.normal = normal_matrix.mul_vec3(src.normal);
-        dst.u = src.u;
-        dst.v = src.v;
-        dst.r = src.r;
-        dst.g = src.g;
-        dst.b = src.b;
-    }
-}
-
-pub fn project_vertex(v3d: &Vertex3D, screen_width: i32, screen_height: i32) -> VertexVaryings {
-    let w = v3d.position.w;
-    let inv_w = 1.0 / w;
-    let x = v3d.position.x * inv_w;
-    let y = v3d.position.y * inv_w;
-    let z = v3d.position.z * inv_w;
-
-    let mut v2d = VertexVaryings::default();
-    v2d.x = (x + 1.0) * 0.5 * screen_width as f32;
-    v2d.y = (1.0 - y) * 0.5 * screen_height as f32;
-    v2d.z = z;
-    v2d.inv_w = inv_w;
-    v2d.r = v3d.r;
-    v2d.g = v3d.g;
-    v2d.b = v3d.b;
-    v2d.u = v3d.u;
-    v2d.v = v3d.v;
-    v2d.nx = v3d.normal.x;
-    v2d.ny = v3d.normal.y;
-    v2d.nz = v3d.normal.z;
-    v2d.sq = 1.0;
-    v2d
-}
-
-pub fn is_back_face(v0: &Vertex3D, v1: &Vertex3D, v2: &Vertex3D) -> bool {
-    let p0 = v0.position.head3();
-    let p1 = v1.position.head3();
-    let p2 = v2.position.head3();
-    let normal = p1.sub(p0).cross(p2.sub(p0));
-    normal.dot(p0.neg()) < 0.0
-}
-
 #[inline]
 fn near_plane_distance(v: &ClipVertex, view_matrix: &Mat4, near_plane: f32) -> f32 {
     let p = view_matrix.mul_vec4(v.position);
@@ -351,26 +292,29 @@ pub fn project_clip_vertex(
     screen_width: i32,
     screen_height: i32,
 ) -> VertexVaryings {
-    let mut projected = Vertex3D::default();
-    projected.position = projection.mul_vec4(v.position);
-    projected.r = v.r;
-    projected.g = v.g;
-    projected.b = v.b;
-    projected.u = v.u;
-    projected.v = v.v;
-
-    let mut out = project_vertex(&projected, screen_width, screen_height);
-    out.a = v.a;
-    out.nx = v.normal.x;
-    out.ny = v.normal.y;
-    out.nz = v.normal.z;
-    out.ex = v.position.x;
-    out.ey = v.position.y;
-    out.ez = v.position.z;
+    let clip = projection.mul_vec4(v.position);
     let shadow = shadow_matrix.mul_vec4(v.position);
-    out.ss = shadow.x;
-    out.st = shadow.y;
-    out.sr = shadow.z;
-    out.sq = shadow.w;
-    out
+    let inv_w = 1.0 / clip.w;
+    VertexVaryings {
+        x: (clip.x * inv_w + 1.0) * 0.5 * screen_width as f32,
+        y: (1.0 - clip.y * inv_w) * 0.5 * screen_height as f32,
+        z: clip.z * inv_w,
+        inv_w,
+        r: v.r,
+        g: v.g,
+        b: v.b,
+        a: v.a,
+        u: v.u,
+        v: v.v,
+        nx: v.normal.x,
+        ny: v.normal.y,
+        nz: v.normal.z,
+        ex: v.position.x,
+        ey: v.position.y,
+        ez: v.position.z,
+        ss: shadow.x,
+        st: shadow.y,
+        sr: shadow.z,
+        sq: shadow.w,
+    }
 }
