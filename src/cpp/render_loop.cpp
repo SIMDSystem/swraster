@@ -482,6 +482,8 @@ void run_render_loop(RendererContext& ctx) {
             ctx.depth_buffer->assign((size_t)ctx.screen_width * (size_t)ctx.screen_height, 1.0f);
             ctx.normal_buffer->assign((size_t)ctx.screen_width * (size_t)ctx.screen_height * 3, 0.0f);
             ctx.linear_z_buffer->assign((size_t)ctx.screen_width * (size_t)ctx.screen_height, LINEAR_Z_SKY);
+            ctx.fixed_depth_buffer->assign((size_t)ctx.screen_width * (size_t)ctx.screen_height, FIXED_DEPTH_SKY);
+            ctx.fixed_normal_buffer->assign((size_t)ctx.screen_width * (size_t)ctx.screen_height * 3, 0);
             last_physics_time = Platform::TicksMs();
         }
         ctx.fb = fb;
