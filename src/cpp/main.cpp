@@ -309,6 +309,14 @@ int main(int argc, char** argv) {
 
     TLSharedData tl_shared;
     std::vector<TLThreadOutput> tl_thread_outputs(launched_tl_threads);
+    std::vector<TrianglePool> triangle_pools[2];
+    for (auto& pools : triangle_pools) {
+        pools.resize(launched_tl_threads);
+        for (auto& pool : pools) {
+            pool.rgb.reserve(4096);
+            pool.shadow.reserve(4096);
+        }
+    }
     for (auto& out : tl_thread_outputs) {
         out.opaque.reserve(1000);
         out.trans .reserve(1000);
@@ -381,6 +389,7 @@ int main(int argc, char** argv) {
     ctx.opaque_strip_buffers = opaque_strip_buffers;
     ctx.trans_strip_buffers  = trans_strip_buffers;
     ctx.shadow_strip_buffers = shadow_strip_buffers;
+    ctx.triangle_pools       = triangle_pools;
     ctx.cone_buffers         = cone_buffers;
 
     ctx.shadow_box_buffers    = shadow_box_buffers;

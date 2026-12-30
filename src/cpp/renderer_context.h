@@ -71,6 +71,7 @@ struct RendererContext {
     StripTriangleBuffer* opaque_strip_buffers = nullptr; // [2]
     StripTriangleBuffer* trans_strip_buffers  = nullptr; // [2]
     StripTriangleBuffer* shadow_strip_buffers = nullptr; // [2]
+    std::vector<TrianglePool>* triangle_pools = nullptr; // [2], one pool per T&L worker
     LuminaireConeBuffer* cone_buffers         = nullptr; // [2] spotlight cone fan
 
     // ----- Per-frame staging ring (2 slots, indexed by raster_buf_idx) -----

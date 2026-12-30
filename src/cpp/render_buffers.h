@@ -17,7 +17,6 @@
 #include "draw.h"
 #include "shadow.h"
 #include "texture.h"
-#include "keysort.h"
 #include "raster_fixed.h"
 
 struct CubeInstance;
@@ -27,20 +26,43 @@ struct RenderTriangle {
     VertexVaryings v0, v1, v2;
     RasterTriangleSetup rgb_setup;
     const PackedTexture* texture;
-    float sort_z;
-    bool  debug_unlit_red;
-    bool  shadow_backface;
-    int   shadow_screendoor_mask; // -1 = solid, 0..7 = 4x4 50% mask
+    bool debug_unlit_red;
 };
 
+// One shadow-map triangle, already divided through to shadow-map pixels.
+struct ShadowTriangle {
+    ShadowVertex v0, v1, v2;
+    int screendoor_mask; // -1 = solid, 0..7 = 4x4 50% mask
+};
+
+// Triangles written once by one T&L worker and read in place by raster. Cache-line
+// aligned: every append writes the vector ends, which neighbours must not share.
+struct alignas(64) TrianglePool {
+    std::vector<RenderTriangle> rgb;
+    std::vector<ShadowTriangle> shadow;
+};
+
+// What the bins, sorts and merges move instead of the triangle: sort key plus
+// (worker, index) into that worker's TrianglePool.
+struct TriRef {
+    float    sort_z;
+    uint32_t id;
+};
+constexpr int TRI_REF_INDEX_BITS = 22;
+static inline TriRef make_tri_ref(float sort_z, int worker, size_t index) {
+    return {sort_z, ((uint32_t)worker << TRI_REF_INDEX_BITS) | (uint32_t)index};
+}
+static inline uint32_t tri_ref_worker(TriRef r) { return r.id >> TRI_REF_INDEX_BITS; }
+static inline uint32_t tri_ref_index(TriRef r)  { return r.id & ((1u << TRI_REF_INDEX_BITS) - 1); }
+
 struct TriangleBuffer {
-    std::vector<RenderTriangle> triangles;
+    std::vector<TriRef> triangles;
     size_t count; // valid-triangle count published by T&L
 };
 
 // Per-tile bins (NUM_TILE_BINS) for the tile-binned raster dispatch.
 struct StripTriangleBuffer {
-    std::vector<std::vector<RenderTriangle>> bins;
+    std::vector<std::vector<TriRef>> bins;
 };
 
 // Camera near box projected into shadow space; filled by T&L, read by the shadow stage.
@@ -88,9 +110,9 @@ struct TLSharedData {
     const std::vector<Face>* ground_faces;
     const RenderVertexList* lamp_vertices;
     const std::vector<Face>* lamp_faces;
-    std::vector<RenderTriangle>* opaque_triangles;
-    std::vector<RenderTriangle>* trans_triangles;
-    std::vector<RenderTriangle>* shadow_triangles;
+    std::vector<TriRef>* opaque_triangles;
+    std::vector<TriRef>* trans_triangles;
+    std::vector<TriRef>* shadow_triangles;
     StripTriangleBuffer* opaque_strip_triangles;
     StripTriangleBuffer* trans_strip_triangles;
     StripTriangleBuffer* shadow_strip_triangles;
@@ -125,23 +147,21 @@ struct TLSharedData {
 
 // Per-T&L-thread scratch output, allocated once and cleared each frame.
 struct TLThreadOutput {
-    std::vector<RenderTriangle> opaque;
-    std::vector<RenderTriangle> trans;
-    std::vector<RenderTriangle> shadow;
-    std::vector<std::vector<RenderTriangle>> opaque_bins;
-    std::vector<std::vector<RenderTriangle>> trans_bins;
-    std::vector<std::vector<RenderTriangle>> shadow_bins;
-    // Per-worker key-sort scratch (keysort.h); retains capacity across frames.
-    std::vector<KeyIdx>         sort_keys;
-    std::vector<RenderTriangle> sort_gather;
+    std::vector<TriRef> opaque;
+    std::vector<TriRef> trans;
+    std::vector<TriRef> shadow;
+    std::vector<std::vector<TriRef>> opaque_bins;
+    std::vector<std::vector<TriRef>> trans_bins;
+    std::vector<std::vector<TriRef>> shadow_bins;
 };
 
 // Read-only inputs for every raster worker; double-buffered so frame N+1's setup
 // can publish while frame N's raster drains.
 struct RasterSharedData {
-    const std::vector<RenderTriangle>* opaque_triangles;
-    const std::vector<RenderTriangle>* trans_triangles;
-    const std::vector<RenderTriangle>* shadow_triangles;
+    const TrianglePool* triangle_pools; // indexed by T&L worker; TriRef resolves here
+    const std::vector<TriRef>* opaque_triangles;
+    const std::vector<TriRef>* trans_triangles;
+    const std::vector<TriRef>* shadow_triangles;
     const StripTriangleBuffer*         opaque_strip_triangles;
     const StripTriangleBuffer*         trans_strip_triangles;
     const StripTriangleBuffer*         shadow_strip_triangles;

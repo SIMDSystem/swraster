@@ -35,6 +35,7 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
     auto& local_shadow_bins = output.shadow_bins;
 
     TLSharedData& tl_shared = *ctx.tl_shared;
+    TrianglePool& pool = ctx.triangle_pools[current_frame % 2][worker_id];
 
     {
         Uint64 work_start_ts = Platform::PerfCounter();
@@ -43,6 +44,8 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
         local_opaque.clear();
         local_trans.clear();
         local_shadow.clear();
+        pool.rgb.clear();
+        pool.shadow.clear();
         for (int s = 0; s < NUM_TILE_BINS; s++) {
             local_opaque_bins[s].clear();
             local_trans_bins[s].clear();
@@ -74,24 +77,23 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
             if (last_strip >= NUM_STRIPS) last_strip = NUM_STRIPS - 1;
             return first_col <= last_col && first_strip <= last_strip;
         };
-        auto rgb_tile_range = [&](const RenderTriangle& tri,
-                                  int& first_col, int& last_col, int& first_strip, int& last_strip) {
-            return screen_tile_range(tri.v0.x, tri.v1.x, tri.v2.x,
-                                     tri.v0.y, tri.v1.y, tri.v2.y,
-                                     tl_shared.screen_width, tl_shared.screen_height,
-                                     first_col, last_col, first_strip, last_strip);
-        };
-        auto shadow_tile_range = [&](const RenderTriangle& tri,
-                                     int& first_col, int& last_col, int& first_strip, int& last_strip) {
-            ShadowVertex sv0, sv1, sv2;
-            if (!shadow_vertex_from_varying(tri.v0, sv0) ||
-                !shadow_vertex_from_varying(tri.v1, sv1) ||
-                !shadow_vertex_from_varying(tri.v2, sv2)) {
-                return false;
+        // File a triangle under each tile it touches, or in the global list when it
+        // spans more than 4.
+        auto bin_triangle = [&](TriRef ref, const auto& v0, const auto& v1, const auto& v2,
+                                int width, int height,
+                                std::vector<std::vector<TriRef>>& bins, std::vector<TriRef>& global) {
+            int first_col = 0, last_col = -1, first_strip = 0, last_strip = -1;
+            if (screen_tile_range(v0.x, v1.x, v2.x, v0.y, v1.y, v2.y, width, height,
+                                  first_col, last_col, first_strip, last_strip) &&
+                ((last_col - first_col + 1) * (last_strip - first_strip + 1)) <= 4) {
+                for (int cc = first_col; cc <= last_col; cc++) {
+                    for (int s = first_strip; s <= last_strip; s++) {
+                        bins[cc * NUM_STRIPS + s].push_back(ref);
+                    }
+                }
+            } else {
+                global.push_back(ref);
             }
-            return screen_tile_range(sv0.x, sv1.x, sv2.x, sv0.y, sv1.y, sv2.y,
-                                     SHADOW_MAP_SIZE, SHADOW_MAP_SIZE,
-                                     first_col, last_col, first_strip, last_strip);
         };
 
         RenderVertexList eye_space_vertices;
@@ -279,35 +281,18 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
                 }
                 if (shadow_visible && shadow_backface && !cone_culled) {
                     auto emit_shadow_triangle = [&](const ClipVertex& a, const ClipVertex& b, const ClipVertex& c) {
-                        RenderTriangle shadow_tri{};
-                        shadow_tri.debug_unlit_red = false;
-                        Vector4f sh0 = tl_shared.shadow_matrix * a.position;
-                        Vector4f sh1 = tl_shared.shadow_matrix * b.position;
-                        Vector4f sh2 = tl_shared.shadow_matrix * c.position;
-                        shadow_tri.v0.ss = sh0.x(); shadow_tri.v0.st = sh0.y(); shadow_tri.v0.sr = sh0.z(); shadow_tri.v0.sq = sh0.w();
-                        shadow_tri.v1.ss = sh1.x(); shadow_tri.v1.st = sh1.y(); shadow_tri.v1.sr = sh1.z(); shadow_tri.v1.sq = sh1.w();
-                        shadow_tri.v2.ss = sh2.x(); shadow_tri.v2.st = sh2.y(); shadow_tri.v2.sr = sh2.z(); shadow_tri.v2.sq = sh2.w();
-                        shadow_tri.shadow_backface = true;
-                        shadow_tri.shadow_screendoor_mask = inst.shadow_screendoor_mask;
-                        ShadowVertex sv0, sv1, sv2;
-                        if (shadow_vertex_from_varying(shadow_tri.v0, sv0) &&
-                            shadow_vertex_from_varying(shadow_tri.v1, sv1) &&
-                            shadow_vertex_from_varying(shadow_tri.v2, sv2)) {
-                            shadow_tri.sort_z = (sv0.z + sv1.z + sv2.z) * (1.0f / 3.0f);
-                        } else {
-                            shadow_tri.sort_z = 1.0f;
+                        ShadowTriangle tri;
+                        if (!shadow_vertex_from_homogeneous(tl_shared.shadow_matrix * a.position, tri.v0) ||
+                            !shadow_vertex_from_homogeneous(tl_shared.shadow_matrix * b.position, tri.v1) ||
+                            !shadow_vertex_from_homogeneous(tl_shared.shadow_matrix * c.position, tri.v2)) {
+                            return;
                         }
-                        int first_col = 0, last_col = -1, first_strip = 0, last_strip = -1;
-                        if (shadow_tile_range(shadow_tri, first_col, last_col, first_strip, last_strip) &&
-                            ((last_col - first_col + 1) * (last_strip - first_strip + 1)) <= 4) {
-                            for (int cc = first_col; cc <= last_col; cc++) {
-                                for (int s = first_strip; s <= last_strip; s++) {
-                                    local_shadow_bins[cc * NUM_STRIPS + s].push_back(shadow_tri);
-                                }
-                            }
-                        } else {
-                            local_shadow.push_back(shadow_tri);
-                        }
+                        tri.screendoor_mask = inst.shadow_screendoor_mask;
+                        TriRef ref = make_tri_ref((tri.v0.z + tri.v1.z + tri.v2.z) * (1.0f / 3.0f),
+                                                  worker_id, pool.shadow.size());
+                        pool.shadow.push_back(tri);
+                        bin_triangle(ref, tri.v0, tri.v1, tri.v2, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE,
+                                     local_shadow_bins, local_shadow);
                     };
 
                     ClipVertex shadow_in[3] = {
@@ -338,43 +323,18 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
                 // shadow/lighting/texture work for any pixel already covered.
                 const float ground_sort_bias = (inst.type == 5) ? 1.0e6f : 0.0f;
 
-                auto add_triangle = [&](VertexVaryings v0, VertexVaryings v1, VertexVaryings v2) {
-                    RenderTriangle tri;
-                    tri.v0 = v0; tri.v1 = v1; tri.v2 = v2;
-                    tri.texture = inst.texture;
-                    tri.sort_z = (v0.z + v1.z + v2.z) / 3.0f + ground_sort_bias;
-                    tri.debug_unlit_red = debug_unlit_red;
-                    tri.shadow_backface = shadow_backface;
-                    tri.shadow_screendoor_mask = -1;
-                    tri.rgb_setup = build_raster_triangle_setup(v0, v1, v2,
-                                                                tl_shared.screen_width,
-                                                                tl_shared.screen_height);
-                    if (!tri.rgb_setup.valid) return;
-                    int first_col = 0, last_col = -1, first_strip = 0, last_strip = -1;
-                    bool use_strip_bins = rgb_tile_range(tri, first_col, last_col, first_strip, last_strip) &&
-                        ((last_col - first_col + 1) * (last_strip - first_strip + 1)) <= 4;
-
-                    if (inst.type == 2) {
-                        if (use_strip_bins) {
-                            for (int cc = first_col; cc <= last_col; cc++) {
-                                for (int s = first_strip; s <= last_strip; s++) {
-                                    local_trans_bins[cc * NUM_STRIPS + s].push_back(tri);
-                                }
-                            }
-                        } else {
-                            local_trans.push_back(tri);
-                        }
-                    } else {
-                        if (use_strip_bins) {
-                            for (int cc = first_col; cc <= last_col; cc++) {
-                                for (int s = first_strip; s <= last_strip; s++) {
-                                    local_opaque_bins[cc * NUM_STRIPS + s].push_back(tri);
-                                }
-                            }
-                        } else {
-                            local_opaque.push_back(tri);
-                        }
-                    }
+                auto add_triangle = [&](const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2) {
+                    RasterTriangleSetup setup = build_raster_triangle_setup(v0, v1, v2,
+                                                                            tl_shared.screen_width,
+                                                                            tl_shared.screen_height);
+                    if (!setup.valid) return;
+                    TriRef ref = make_tri_ref((v0.z + v1.z + v2.z) / 3.0f + ground_sort_bias,
+                                              worker_id, pool.rgb.size());
+                    pool.rgb.push_back({v0, v1, v2, setup, inst.texture, debug_unlit_red});
+                    const bool trans = inst.type == 2;
+                    bin_triangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height,
+                                 trans ? local_trans_bins : local_opaque_bins,
+                                 trans ? local_trans : local_opaque);
                 };
 
                 if (!needs_near_clip) {
@@ -435,22 +395,21 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
         profiler_record_tl(*ctx.profiler, worker_id, work_start_ts, sort_start_ts, per_instance_cpu_ns,
                            (uint8_t)TLJobTag::PerInstance);
 
-        // Key-sort (keysort.h): ascending = front-to-back, descending = back-to-front.
-        auto tri_z = [](const RenderTriangle& t) { return t.sort_z; };
-        auto& sort_keys   = output.sort_keys;
-        auto& sort_gather = output.sort_gather;
+        // Ascending = front-to-back, descending = back-to-front.
+        auto front_to_back = [](TriRef a, TriRef b) { return a.sort_z < b.sort_z; };
+        auto back_to_front = [](TriRef a, TriRef b) { return a.sort_z > b.sort_z; };
         if (ENABLE_RGB_TRIANGLE_SORT) {
-            sort_by_key(local_opaque, true,  sort_keys, sort_gather, tri_z);
-            sort_by_key(local_trans,  false, sort_keys, sort_gather, tri_z);
+            std::sort(local_opaque.begin(), local_opaque.end(), front_to_back);
+            std::sort(local_trans.begin(),  local_trans.end(),  back_to_front);
             for (int s = 0; s < NUM_TILE_BINS; s++) {
-                sort_by_key(local_opaque_bins[s], true,  sort_keys, sort_gather, tri_z);
-                sort_by_key(local_trans_bins[s],  false, sort_keys, sort_gather, tri_z);
+                std::sort(local_opaque_bins[s].begin(), local_opaque_bins[s].end(), front_to_back);
+                std::sort(local_trans_bins[s].begin(),  local_trans_bins[s].end(),  back_to_front);
             }
         }
         if (ENABLE_SHADOW_TRIANGLE_SORT) {
-            sort_by_key(local_shadow, true, sort_keys, sort_gather, tri_z);
+            std::sort(local_shadow.begin(), local_shadow.end(), front_to_back);
             for (int s = 0; s < NUM_TILE_BINS; s++) {
-                sort_by_key(local_shadow_bins[s], true, sort_keys, sort_gather, tri_z);
+                std::sort(local_shadow_bins[s].begin(), local_shadow_bins[s].end(), front_to_back);
             }
         }
 
@@ -501,10 +460,8 @@ void tl_worker_frame(int worker_id, int active_tl_threads, RendererContext& ctx,
         auto&   opaque_strip   = ctx.opaque_strip_buffers[tl_buf_idx];
         auto&   trans_strip    = ctx.trans_strip_buffers [tl_buf_idx];
         auto&   shadow_strip   = ctx.shadow_strip_buffers[tl_buf_idx];
-        auto front_to_back = [](const RenderTriangle& a, const RenderTriangle& b) { return a.sort_z < b.sort_z; };
-        auto back_to_front = [](const RenderTriangle& a, const RenderTriangle& b) { return a.sort_z > b.sort_z; };
-        auto append_bin = [](std::vector<RenderTriangle>& dst,
-                             const std::vector<RenderTriangle>& src,
+        auto append_bin = [](std::vector<TriRef>& dst,
+                             const std::vector<TriRef>& src,
                              bool keep_sorted, auto less_than) {
             if (src.empty()) return;
             size_t old_size = dst.size();

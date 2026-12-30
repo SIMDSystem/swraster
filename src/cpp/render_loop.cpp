@@ -115,8 +115,8 @@ static void merge_tl_globals(RendererContext& ctx, int tl_buf_idx) {
     size_t dropped_trans = 0;
     size_t dropped_shadow = 0;
 
-    auto append_limited = [](std::vector<RenderTriangle>& dst, size_t& dst_count,
-                             const std::vector<RenderTriangle>& src, size_t& dropped_count) {
+    auto append_limited = [](std::vector<TriRef>& dst, size_t& dst_count,
+                             const std::vector<TriRef>& src, size_t& dropped_count) {
         size_t room = (dst_count < dst.size()) ? (dst.size() - dst_count) : 0;
         size_t write_count = std::min(room, src.size());
         for (size_t i = 0; i < write_count; i++) {
@@ -125,8 +125,8 @@ static void merge_tl_globals(RendererContext& ctx, int tl_buf_idx) {
         dst_count += write_count;
         dropped_count += src.size() - write_count;
     };
-    auto append_sorted_limited = [](std::vector<RenderTriangle>& dst, size_t& dst_count,
-                                    const std::vector<RenderTriangle>& src, size_t& dropped_count,
+    auto append_sorted_limited = [](std::vector<TriRef>& dst, size_t& dst_count,
+                                    const std::vector<TriRef>& src, size_t& dropped_count,
                                     auto less_than) {
         size_t room = (dst_count < dst.size()) ? (dst.size() - dst_count) : 0;
         size_t write_count = std::min(room, src.size());
@@ -141,8 +141,8 @@ static void merge_tl_globals(RendererContext& ctx, int tl_buf_idx) {
         }
         dropped_count += src.size() - write_count;
     };
-    auto front_to_back = [](const RenderTriangle& a, const RenderTriangle& b) { return a.sort_z < b.sort_z; };
-    auto back_to_front = [](const RenderTriangle& a, const RenderTriangle& b) { return a.sort_z > b.sort_z; };
+    auto front_to_back = [](const TriRef& a, const TriRef& b) { return a.sort_z < b.sort_z; };
+    auto back_to_front = [](const TriRef& a, const TriRef& b) { return a.sort_z > b.sort_z; };
 
     // Only the first k_eff workers ran T&L; clamp so stale slots aren't folded in.
     int k_eff = active_tl_job_thread_count;
@@ -180,12 +180,16 @@ static void merge_tl_globals(RendererContext& ctx, int tl_buf_idx) {
 // can exhaust wasm32's address space. Periodically reclaim any bin grown >4x its
 // current size.
 static void periodic_capacity_shrink(RendererContext& ctx) {
-    auto shrink_if_bloated = [](std::vector<RenderTriangle>& v) {
+    auto shrink_if_bloated = [](auto& v) {
         if (v.capacity() > v.size() * 4 + 32) {
-            std::vector<RenderTriangle>(v).swap(v);
+            std::decay_t<decltype(v)>(v).swap(v);
         }
     };
     for (int b = 0; b < 2; b++) {
+        for (auto& pool : ctx.triangle_pools[b]) {
+            shrink_if_bloated(pool.rgb);
+            shrink_if_bloated(pool.shadow);
+        }
         for (int s = 0; s < NUM_TILE_BINS; s++) {
             shrink_if_bloated(ctx.opaque_strip_buffers[b].bins[s]);
             shrink_if_bloated(ctx.trans_strip_buffers [b].bins[s]);
@@ -708,6 +712,7 @@ void run_render_loop(RendererContext& ctx) {
         if (do_raster) {
             uint32_t clear_color = pack_rgb_fast(fb->format, 45, 45, 45);
             RasterSharedData& rs = ctx.raster_shared[raster_buf_idx];
+            rs.triangle_pools          = ctx.triangle_pools[raster_buf_idx].data();
             rs.opaque_triangles        = &ctx.opaque_buffers[raster_buf_idx].triangles;
             rs.trans_triangles         = &ctx.trans_buffers [raster_buf_idx].triangles;
             rs.shadow_triangles        = &ctx.shadow_buffers[raster_buf_idx].triangles;

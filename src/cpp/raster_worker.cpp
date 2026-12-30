@@ -88,7 +88,8 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
             fixed_light = {rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight,
                            rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size};
         }
-        auto draw_color_tri = [&](const RenderTriangle& tri, bool depth_write) {
+        auto draw_color_tri = [&](TriRef ref, bool depth_write) {
+            const RenderTriangle& tri = rs.triangle_pools[tri_ref_worker(ref)].rgb[tri_ref_index(ref)];
             if (rs.fixed_point) {
                 draw_triangle_fixed(rs.fixed, fixed_light, tri.v0, tri.v1, tri.v2, tri.rgb_setup, tri.texture,
                                     x_min, x_max, y_min, y_max, depth_write);
@@ -119,7 +120,7 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
             }
         } else {
             for (size_t ti = 0; ti < rs.opaque_count; ti++) draw_color_tri((*rs.opaque_triangles)[ti], rs.depth_write_enabled);
-            for (const auto& tri : opaque_strip) draw_color_tri(tri, rs.depth_write_enabled);
+            for (TriRef ref : opaque_strip) draw_color_tri(ref, rs.depth_write_enabled);
         }
 
         // Transparent back-to-front, depth writes off.
@@ -133,7 +134,7 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
             }
         } else {
             for (size_t ti = 0; ti < rs.trans_count; ti++) draw_color_tri((*rs.trans_triangles)[ti], false);
-            for (const auto& tri : trans_strip) draw_color_tri(tri, false);
+            for (TriRef ref : trans_strip) draw_color_tri(ref, false);
         }
 
         Uint64 c1 = Platform::ThreadCpuNs();
@@ -349,21 +350,17 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                               SHADOW_DEPTH_CLEAR);
                 }
 
-                auto draw_shadow_tri = [&](const RenderTriangle& tri) {
-                    ShadowVertex sv0, sv1, sv2;
-                    if (shadow_vertex_from_varying(tri.v0, sv0) &&
-                        shadow_vertex_from_varying(tri.v1, sv1) &&
-                        shadow_vertex_from_varying(tri.v2, sv2)) {
-                        if (rs.fixed_point) {
-                            draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, sv0, sv1, sv2,
-                                                       x_min, x_max, y_min, y_max, tri.shadow_screendoor_mask);
-                            return;
-                        }
-                        draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size,
-                                                   sv0, sv1, sv2,
-                                                   x_min, x_max, y_min, y_max,
-                                                   tri.shadow_screendoor_mask);
+                auto draw_shadow_tri = [&](TriRef ref) {
+                    const ShadowTriangle& tri = rs.triangle_pools[tri_ref_worker(ref)].shadow[tri_ref_index(ref)];
+                    if (rs.fixed_point) {
+                        draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, tri.v0, tri.v1, tri.v2,
+                                                   x_min, x_max, y_min, y_max, tri.screendoor_mask);
+                        return;
                     }
+                    draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size,
+                                               tri.v0, tri.v1, tri.v2,
+                                               x_min, x_max, y_min, y_max,
+                                               tri.screendoor_mask);
                 };
                 const auto& shadow_strip = rs.shadow_strip_triangles->bins[tile_idx];
                 if (ENABLE_SHADOW_TRIANGLE_SORT) {
@@ -375,7 +372,7 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                     }
                 } else {
                     for (size_t ti = 0; ti < rs.shadow_count; ti++) draw_shadow_tri((*rs.shadow_triangles)[ti]);
-                    for (const auto& tri : shadow_strip) draw_shadow_tri(tri);
+                    for (TriRef ref : shadow_strip) draw_shadow_tri(ref);
                 }
 
                 static const int edges[12][2] = {

@@ -11,12 +11,12 @@ struct ShadowVertex {
 };
 
 // Homogeneous shadow texcoords -> shadow-map pixel space. False if w is zero.
-static inline bool shadow_vertex_from_varying(const VertexVaryings& v, ShadowVertex& out) {
-    if (v.sq == 0.0f) return false;
-    float inv_q = 1.0f / v.sq;
-    out.x = v.ss * inv_q * (SHADOW_MAP_SIZE - 1);
-    out.y = v.st * inv_q * (SHADOW_MAP_SIZE - 1);
-    out.z = v.sr * inv_q;
+static inline bool shadow_vertex_from_homogeneous(const Eigen::Vector4f& v, ShadowVertex& out) {
+    if (v.w() == 0.0f) return false;
+    float inv_q = 1.0f / v.w();
+    out.x = v.x() * inv_q * (SHADOW_MAP_SIZE - 1);
+    out.y = v.y() * inv_q * (SHADOW_MAP_SIZE - 1);
+    out.z = v.z() * inv_q;
     return true;
 }
 
