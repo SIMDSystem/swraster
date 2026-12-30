@@ -410,16 +410,26 @@ web-cpp: $(WEB_TARGET) $(WEB_BUILD_DIR)/index.html
 web-zig: $(ZIG_WEB_TARGET) $(WEB_BUILD_DIR)/index.html
 	@echo "Zig web build written to $(ZIG_WEB_DIR)/"
 
+# $(call odin_ir,<ir-dir>,<out.ll>,<clang command>): collect Odin's IR with the data
+# layout replaced by clang's own, the only one clang accepts. The two differ in
+# alignments that depend on each side's LLVM version (wide vectors, f128); Odin's
+# loads and stores carry explicit alignments, so they do not rely on the layout.
+define odin_ir
+	@layout="$$(echo | $(3) -x c -S -emit-llvm -o - - | grep '^target datalayout')"; \
+	[ -n "$$layout" ] || { echo "Error: could not read clang's data layout."; exit 1; }; \
+	sed "s/^target datalayout = .*/$$layout/" "$$(find $(1) -name '*.ll' | head -n 1)" > $(2)
+endef
+
 # Odin wasm: emit freestanding_wasm32 IR -> emcc lowers -> emcc link + joltc + Jolt.
-$(ODIN_WEB_BC): $(ODIN_SOURCES)
+$(ODIN_WEB_BC): $(ODIN_SOURCES) Makefile
 	@command -v $(EMCC) >/dev/null 2>&1 || { echo "Error: Emscripten not found. Activate/install emsdk first."; exit 1; }
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
-	@mkdir -p $(ODIN_OBJ_WEB_DIR)/ir
+	@rm -rf $(ODIN_OBJ_WEB_DIR)/ir && mkdir -p $(ODIN_OBJ_WEB_DIR)/ir
 	@echo "Emitting Odin wasm LLVM IR ($(ODIN_WEB_OPT))..."
 	$(ODIN) build $(ODIN_SRC_DIR) -target:freestanding_wasm32 -build-mode:llvm-ir \
 		-out:$(ODIN_OBJ_WEB_DIR)/ir $(ODIN_WEB_OPT) -strict-target-features \
 		-target-features:+atomics,+bulk-memory,+simd128,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+extended-const
-	@mv -f "$$(find $(ODIN_OBJ_WEB_DIR)/ir -name '*.ll' | head -n 1)" $(ODIN_WEB_BC)
+	$(call odin_ir,$(ODIN_OBJ_WEB_DIR)/ir,$(ODIN_WEB_BC),$(EMCC) $(ODIN_WEB_LLVM_FEATURES))
 
 $(ODIN_WEB_OBJ): $(ODIN_WEB_BC) Makefile
 	@echo "Lowering Odin wasm IR with emcc -O3..."
@@ -546,7 +556,7 @@ $(ODIN_BIN): $(ODIN_NATIVE_OBJ) $(JOLT_LIB) $(JOLTC_LIB)
 
 # --- Odin native via LLVM 23 (split IR interchange): Odin -o:speed IR, clang-23
 # does the final NEON codegen. ~1% over Odin's own LLVM 22 backend. (llvm-ir
-# emits into the ir/ scratch dir -> mv; see ODIN_WEB_BC.)
+# emits into the ir/ scratch dir; see odin_ir.)
 ODIN_LLVM23_DIR = $(ODIN_BUILD_DIR)/obj-llvm23
 ODIN_LLVM23_BIN = $(ODIN_BUILD_DIR)/bin/raster-llvm23
 ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
@@ -554,10 +564,10 @@ ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
 $(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
-	@mkdir -p $(ODIN_LLVM23_DIR)/ir
+	@rm -rf $(ODIN_LLVM23_DIR)/ir && mkdir -p $(ODIN_LLVM23_DIR)/ir
 	@echo "Emitting Odin native LLVM IR ($(ODIN_OPT) $(ODIN_MICROARCH))..."
 	$(ODIN) build $(ODIN_SRC_DIR) -build-mode:llvm-ir -out:$(ODIN_LLVM23_DIR)/ir $(ODIN_OPT) $(ODIN_MICROARCH)
-	@mv -f "$$(find $(ODIN_LLVM23_DIR)/ir -name '*.ll' | head -n 1)" $(ODIN_NATIVE_LL)
+	$(call odin_ir,$(ODIN_LLVM23_DIR)/ir,$(ODIN_NATIVE_LL),$(LLVM23_CLANG) -target arm64-apple-macos)
 
 $(ODIN_LLVM23_DIR)/swraster_native.o: $(ODIN_NATIVE_LL)
 	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=apple-m4)..."
