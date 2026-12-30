@@ -10,10 +10,10 @@ import "core:sync"
 merge_warned := false
 
 @(private="file")
-merge_scratch: Render_Triangle_List
+merge_scratch: Tri_Ref_List
 
 init_global_merge_scratch :: proc() {
-	merge_scratch = make([dynamic]Render_Triangle)
+	merge_scratch = make([dynamic]Tri_Ref)
 }
 
 reset_animation :: proc(ctx: ^Renderer_Context, sim_time: ^f32, frame_num: ^i32, frame_sequence: ^i32, last_physics_time: ^u64) {
@@ -56,9 +56,9 @@ reset_animation :: proc(ctx: ^Renderer_Context, sim_time: ^f32, frame_num: ^i32,
 		ctx.trans_buffers[b].count = 0
 		ctx.shadow_buffers[b].count = 0
 		for s in 0 ..< int(NUM_TILE_BINS) {
-			clear_render_triangle_list(&ctx.opaque_strip_buffers[b].bins[s])
-			clear_render_triangle_list(&ctx.trans_strip_buffers[b].bins[s])
-			clear_render_triangle_list(&ctx.shadow_strip_buffers[b].bins[s])
+			clear_tri_ref_list(&ctx.opaque_strip_buffers[b].bins[s])
+			clear_tri_ref_list(&ctx.trans_strip_buffers[b].bins[s])
+			clear_tri_ref_list(&ctx.shadow_strip_buffers[b].bins[s])
 		}
 	}
 	tl0, raster0 := frame_buffer_indices(1)
@@ -90,13 +90,13 @@ reset_animation :: proc(ctx: ^Renderer_Context, sim_time: ^f32, frame_num: ^i32,
 
 // Fixed slots: copy into dst[dst_count..], never append/realloc.
 append_limited :: proc(
-	dst: ^Render_Triangle_List,
+	dst: ^Tri_Ref_List,
 	slot_cap: int,
 	dst_count: ^int,
-	src: []Render_Triangle,
+	src: []Tri_Ref,
 	dropped: ^int,
 	keep_sorted, ascending: bool,
-	scratch: ^Render_Triangle_List,
+	scratch: ^Tri_Ref_List,
 ) {
 	if slot_cap <= 0 {
 		dropped^ += len(src)
@@ -112,9 +112,9 @@ append_limited :: proc(
 	if keep_sorted && write_count > 0 && mid > 0 {
 		n := dst_count^
 		if ascending {
-			merge_sorted_runs_render_triangle(dst, mid, scratch, n)
+			merge_sorted_runs_tri_ref(dst, mid, scratch, n)
 		} else {
-			merge_sorted_runs_render_triangle_desc(dst, mid, scratch, n)
+			merge_sorted_runs_tri_ref_desc(dst, mid, scratch, n)
 		}
 	}
 	dropped^ += len(src) - write_count
@@ -150,7 +150,7 @@ merge_tl_globals :: proc(ctx: ^Renderer_Context, tl_buf_idx: int, k_eff: i32) {
 
 // Runs on main with the pool drained (after wait_for_pool_workers_done), so no
 // worker holds a slice into any of these lists.
-shrink_if_bloated :: proc(v: ^Render_Triangle_List) {
+shrink_if_bloated :: proc(v: ^[dynamic]$T) {
 	if cap(v^) > len(v^) * 4 + 32 {
 		shrink(v, len(v^))
 	}
@@ -159,6 +159,10 @@ shrink_if_bloated :: proc(v: ^Render_Triangle_List) {
 periodic_capacity_shrink :: proc(ctx: ^Renderer_Context) {
 	nb := int(NUM_TILE_BINS)
 	for b in 0 ..< 2 {
+		for &pool in ctx.triangle_pools[b] {
+			shrink_if_bloated(&pool.rgb)
+			shrink_if_bloated(&pool.shadow)
+		}
 		for s in 0 ..< nb {
 			shrink_if_bloated(&ctx.opaque_strip_buffers[b].bins[s])
 			shrink_if_bloated(&ctx.trans_strip_buffers[b].bins[s])
@@ -485,9 +489,9 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 
 		tl_buf_idx, raster_buf_idx := frame_buffer_indices(frame_num)
 		for s in 0 ..< int(NUM_TILE_BINS) {
-			clear_render_triangle_list(&ctx.opaque_strip_buffers[tl_buf_idx].bins[s])
-			clear_render_triangle_list(&ctx.trans_strip_buffers[tl_buf_idx].bins[s])
-			clear_render_triangle_list(&ctx.shadow_strip_buffers[tl_buf_idx].bins[s])
+			clear_tri_ref_list(&ctx.opaque_strip_buffers[tl_buf_idx].bins[s])
+			clear_tri_ref_list(&ctx.trans_strip_buffers[tl_buf_idx].bins[s])
+			clear_tri_ref_list(&ctx.shadow_strip_buffers[tl_buf_idx].bins[s])
 		}
 
 		tl_shared := ctx.tl_shared
@@ -560,6 +564,7 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 		if do_raster {
 			clear_color := pack_rgb_fast(fb.format, 45, 45, 45)
 			rs := &ctx.raster_shared[raster_buf_idx]
+			rs.triangle_pools = ctx.triangle_pools[raster_buf_idx]
 			rs.opaque_triangles = &ctx.opaque_buffers[raster_buf_idx].triangles
 			rs.trans_triangles = &ctx.trans_buffers[raster_buf_idx].triangles
 			rs.shadow_triangles = &ctx.shadow_buffers[raster_buf_idx].triangles

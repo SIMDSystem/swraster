@@ -21,7 +21,6 @@ const pool_worker = @import("pool_worker.zig");
 const render_loop = @import("render_loop.zig");
 const cull = @import("cull.zig");
 const jolt = @import("jolt.zig");
-const keysort = @import("keysort.zig");
 const thread = @import("thread.zig");
 const dbg = @import("dbg.zig");
 
@@ -291,9 +290,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try trans_buffers[b].triangles.appendNTimes(alloc, .{}, 100000);
         try shadow_buffers[b].triangles.appendNTimes(alloc, .{}, 200000);
 
-        opaque_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.RenderTriangleList, nb) };
-        trans_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.RenderTriangleList, nb) };
-        shadow_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.RenderTriangleList, nb) };
+        opaque_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.TriRefList, nb) };
+        trans_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.TriRefList, nb) };
+        shadow_strip_buffers[b] = .{ .bins = try alloc.alloc(buffers.TriRefList, nb) };
         for (0..nb) |s| {
             opaque_strip_buffers[b].bins[s] = .empty;
             trans_strip_buffers[b].bins[s] = .empty;
@@ -322,17 +321,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const launched_raster_threads: i32 = if (thread_perf.enabled) thread_perf.launched_raster_threads else config.NUM_RASTER_THREADS;
 
     var tl_shared = buffers.TLSharedData{};
+    var triangle_pools: [2][]buffers.TrianglePool = undefined;
+    for (&triangle_pools) |*pools| {
+        pools.* = try alloc.alloc(buffers.TrianglePool, @intCast(launched_tl_threads));
+        for (pools.*) |*pool| {
+            pool.* = .{};
+            try pool.rgb.ensureTotalCapacity(alloc, 4096);
+            try pool.shadow.ensureTotalCapacity(alloc, 4096);
+        }
+    }
     var tl_thread_outputs: std.ArrayList(buffers.TLThreadOutput) = .empty;
     for (0..@intCast(launched_tl_threads)) |_| {
         var out = buffers.TLThreadOutput{
             .opaque_list = .empty,
             .trans = .empty,
             .shadow = .empty,
-            .opaque_bins = try alloc.alloc(buffers.RenderTriangleList, nb),
-            .trans_bins = try alloc.alloc(buffers.RenderTriangleList, nb),
-            .shadow_bins = try alloc.alloc(buffers.RenderTriangleList, nb),
+            .opaque_bins = try alloc.alloc(buffers.TriRefList, nb),
+            .trans_bins = try alloc.alloc(buffers.TriRefList, nb),
+            .shadow_bins = try alloc.alloc(buffers.TriRefList, nb),
             .merge_scratch = .empty,
-            .sort_keys = .empty,
             .eye_scratch = .empty,
             .clip_scratch = .empty,
         };
@@ -340,7 +347,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try out.trans.ensureTotalCapacity(alloc, 1000);
         try out.shadow.ensureTotalCapacity(alloc, 1000);
         try out.merge_scratch.ensureTotalCapacity(alloc, 2000);
-        try out.sort_keys.ensureTotalCapacity(alloc, 2000);
         for (0..nb) |s| {
             out.opaque_bins[s] = .empty;
             out.trans_bins[s] = .empty;
@@ -396,6 +402,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .opaque_strip_buffers = &opaque_strip_buffers,
         .trans_strip_buffers = &trans_strip_buffers,
         .shadow_strip_buffers = &shadow_strip_buffers,
+        .triangle_pools = &triangle_pools,
         .cone_buffers = &cone_buffers,
 
         .shadow_box_buffers = &shadow_box_buffers,

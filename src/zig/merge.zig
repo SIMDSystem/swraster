@@ -1,8 +1,7 @@
 // merge — O(n) in-place merge of two already-sorted runs.
 //
-// Not std.mem.sort: that stack-allocates [512]T per call (~240 KB for the
-// ~480-byte RenderTriangle) and re-sorts the whole concatenation. This merges
-// linearly with one scratch buffer sized to the smaller run.
+// Merges linearly with one scratch buffer sized to the smaller run, rather than
+// re-sorting the whole concatenation.
 
 const std = @import("std");
 

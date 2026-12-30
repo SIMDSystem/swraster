@@ -244,28 +244,28 @@ main :: proc() {
 	opaque_strip_buffers, trans_strip_buffers, shadow_strip_buffers: [2]Strip_Triangle_Buffer
 	for b in 0 ..< 2 {
 		// Field-wise init — struct literals with [dynamic] fields double-free at scope end.
-		opaque_buffers[b].triangles = make([dynamic]Render_Triangle)
+		opaque_buffers[b].triangles = make([dynamic]Tri_Ref)
 		opaque_buffers[b].count = 0
-		trans_buffers[b].triangles = make([dynamic]Render_Triangle)
+		trans_buffers[b].triangles = make([dynamic]Tri_Ref)
 		trans_buffers[b].count = 0
-		shadow_buffers[b].triangles = make([dynamic]Render_Triangle)
+		shadow_buffers[b].triangles = make([dynamic]Tri_Ref)
 		shadow_buffers[b].count = 0
-		init_render_triangle_slots(&opaque_buffers[b].triangles, IPC_OPAQUE_TRI_CAP)
+		init_tri_ref_slots(&opaque_buffers[b].triangles, IPC_OPAQUE_TRI_CAP)
 		opaque_buffers[b].slots = IPC_OPAQUE_TRI_CAP
-		init_render_triangle_slots(&trans_buffers[b].triangles, IPC_TRANS_TRI_CAP)
+		init_tri_ref_slots(&trans_buffers[b].triangles, IPC_TRANS_TRI_CAP)
 		trans_buffers[b].slots = IPC_TRANS_TRI_CAP
-		init_render_triangle_slots(&shadow_buffers[b].triangles, IPC_SHADOW_TRI_CAP)
+		init_tri_ref_slots(&shadow_buffers[b].triangles, IPC_SHADOW_TRI_CAP)
 		shadow_buffers[b].slots = IPC_SHADOW_TRI_CAP
-		opaque_strip_buffers[b].bins = make([]Render_Triangle_List, nb)
-		trans_strip_buffers[b].bins = make([]Render_Triangle_List, nb)
-		shadow_strip_buffers[b].bins = make([]Render_Triangle_List, nb)
+		opaque_strip_buffers[b].bins = make([]Tri_Ref_List, nb)
+		trans_strip_buffers[b].bins = make([]Tri_Ref_List, nb)
+		shadow_strip_buffers[b].bins = make([]Tri_Ref_List, nb)
 		for s in 0 ..< int(nb) {
-			opaque_strip_buffers[b].bins[s] = make([dynamic]Render_Triangle)
-			trans_strip_buffers[b].bins[s] = make([dynamic]Render_Triangle)
-			shadow_strip_buffers[b].bins[s] = make([dynamic]Render_Triangle)
-			ensure_render_triangle_capacity(&opaque_strip_buffers[b].bins[s], IPC_STRIP_BIN_OPAQUE_CAP)
-			ensure_render_triangle_capacity(&trans_strip_buffers[b].bins[s], IPC_STRIP_BIN_TRANS_CAP)
-			ensure_render_triangle_capacity(&shadow_strip_buffers[b].bins[s], IPC_STRIP_BIN_SHADOW_CAP)
+			opaque_strip_buffers[b].bins[s] = make([dynamic]Tri_Ref)
+			trans_strip_buffers[b].bins[s] = make([dynamic]Tri_Ref)
+			shadow_strip_buffers[b].bins[s] = make([dynamic]Tri_Ref)
+			ensure_tri_ref_capacity(&opaque_strip_buffers[b].bins[s], IPC_STRIP_BIN_OPAQUE_CAP)
+			ensure_tri_ref_capacity(&trans_strip_buffers[b].bins[s], IPC_STRIP_BIN_TRANS_CAP)
+			ensure_tri_ref_capacity(&shadow_strip_buffers[b].bins[s], IPC_STRIP_BIN_SHADOW_CAP)
 		}
 	}
 
@@ -284,36 +284,41 @@ main :: proc() {
 	launched_tl_threads := thread_perf.enabled ? thread_perf.launched_tl_threads : NUM_TL_THREADS
 	launched_raster_threads := thread_perf.enabled ? thread_perf.launched_raster_threads : NUM_RASTER_THREADS
 
+	triangle_pools: [2][]Triangle_Pool
+	for b in 0 ..< 2 {
+		triangle_pools[b] = make([]Triangle_Pool, launched_tl_threads)
+		for i in 0 ..< launched_tl_threads {
+			triangle_pools[b][i].rgb = make([dynamic]Render_Triangle, 0, TL_WORKER_POOL_CAP)
+			triangle_pools[b][i].shadow = make([dynamic]Shadow_Triangle, 0, TL_WORKER_POOL_CAP)
+		}
+	}
+
 	tl_shared: TL_Shared_Data
 	// Heap-allocated per worker — Odin must never memcpy a struct that embeds [dynamic]T.
 	tl_thread_outputs := make([]^TL_Thread_Output, launched_tl_threads)
 	for i in 0 ..< launched_tl_threads {
 		out := new(TL_Thread_Output)
 		tl_thread_outputs[i] = out
-		out.opaque_list = make([dynamic]Render_Triangle)
-		out.trans = make([dynamic]Render_Triangle)
-		out.shadow = make([dynamic]Render_Triangle)
-		out.opaque_bins = make([]Render_Triangle_List, nb)
-		out.trans_bins = make([]Render_Triangle_List, nb)
-		out.shadow_bins = make([]Render_Triangle_List, nb)
-		out.merge_scratch = make([dynamic]Render_Triangle)
-		out.sort_keys = make([dynamic]Key_Idx)
-		out.sort_gather = make([dynamic]Render_Triangle)
+		out.opaque_list = make([dynamic]Tri_Ref)
+		out.trans = make([dynamic]Tri_Ref)
+		out.shadow = make([dynamic]Tri_Ref)
+		out.opaque_bins = make([]Tri_Ref_List, nb)
+		out.trans_bins = make([]Tri_Ref_List, nb)
+		out.shadow_bins = make([]Tri_Ref_List, nb)
+		out.merge_scratch = make([dynamic]Tri_Ref)
 		out.eye_scratch = make([dynamic]Vertex3D)
 		out.clip_scratch = make([dynamic]Vertex3D)
-		ensure_render_triangle_capacity(&out.opaque_list, TL_WORKER_OPAQUE_CAP)
-		ensure_render_triangle_capacity(&out.trans, TL_WORKER_TRANS_CAP)
-		ensure_render_triangle_capacity(&out.shadow, TL_WORKER_SHADOW_CAP)
-		ensure_render_triangle_capacity(&out.merge_scratch, TL_WORKER_MERGE_SCRATCH_CAP)
-		ensure_render_triangle_capacity(&out.sort_gather, TL_WORKER_SORT_KEYS_CAP)
-		ensure_key_index_capacity(&out.sort_keys, TL_WORKER_SORT_KEYS_CAP)
+		ensure_tri_ref_capacity(&out.opaque_list, TL_WORKER_OPAQUE_CAP)
+		ensure_tri_ref_capacity(&out.trans, TL_WORKER_TRANS_CAP)
+		ensure_tri_ref_capacity(&out.shadow, TL_WORKER_SHADOW_CAP)
+		ensure_tri_ref_capacity(&out.merge_scratch, TL_WORKER_MERGE_SCRATCH_CAP)
 		for s in 0 ..< int(nb) {
-			out.opaque_bins[s] = make([dynamic]Render_Triangle)
-			out.trans_bins[s] = make([dynamic]Render_Triangle)
-			out.shadow_bins[s] = make([dynamic]Render_Triangle)
-			ensure_render_triangle_capacity(&out.opaque_bins[s], TL_WORKER_BIN_OPAQUE_CAP)
-			ensure_render_triangle_capacity(&out.trans_bins[s], TL_WORKER_BIN_TRANS_CAP)
-			ensure_render_triangle_capacity(&out.shadow_bins[s], TL_WORKER_BIN_SHADOW_CAP)
+			out.opaque_bins[s] = make([dynamic]Tri_Ref)
+			out.trans_bins[s] = make([dynamic]Tri_Ref)
+			out.shadow_bins[s] = make([dynamic]Tri_Ref)
+			ensure_tri_ref_capacity(&out.opaque_bins[s], TL_WORKER_BIN_OPAQUE_CAP)
+			ensure_tri_ref_capacity(&out.trans_bins[s], TL_WORKER_BIN_TRANS_CAP)
+			ensure_tri_ref_capacity(&out.shadow_bins[s], TL_WORKER_BIN_SHADOW_CAP)
 		}
 	}
 	raster_shared: [2]Raster_Shared_Data
@@ -366,6 +371,7 @@ main :: proc() {
 		opaque_strip_buffers    = &opaque_strip_buffers,
 		trans_strip_buffers     = &trans_strip_buffers,
 		shadow_strip_buffers    = &shadow_strip_buffers,
+		triangle_pools          = &triangle_pools,
 		cone_buffers            = &cone_buffers,
 		shadow_box_buffers      = &shadow_box_buffers,
 		light_dir_buffers       = &light_dir_buffers,

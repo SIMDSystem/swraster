@@ -26,16 +26,9 @@ const Vec3 = la.Vec3;
 const Vec4 = la.Vec4;
 const Mat4 = la.Mat4;
 const RendererContext = renderer_context.RendererContext;
-const RenderTriangle = buffers.RenderTriangle;
-const RenderTriangleList = buffers.RenderTriangleList;
+const TriRef = buffers.TriRef;
+const TriRefList = buffers.TriRefList;
 const PoseSnapshot = buffers.PoseSnapshot;
-
-fn lessZ(_: void, a: RenderTriangle, b: RenderTriangle) bool {
-    return a.sort_z < b.sort_z;
-}
-fn greaterZ(_: void, a: RenderTriangle, b: RenderTriangle) bool {
-    return a.sort_z > b.sort_z;
-}
 
 fn resetAnimation(ctx: *RendererContext, sim_time: *f32, frame_num: *i32, last_physics_time: *u64) void {
     const pp = ctx.physics;
@@ -106,9 +99,9 @@ fn resetAnimation(ctx: *RendererContext, sim_time: *f32, frame_num: *i32, last_p
 
 var merge_warned = false;
 // mergeTlGlobals is single-threaded, so one reusable merge scratch suffices.
-var g_merge_scratch: RenderTriangleList = .empty;
+var g_merge_scratch: TriRefList = .empty;
 
-fn appendLimited(dst: *RenderTriangleList, dst_count: *usize, src: []const RenderTriangle, dropped: *usize, keep_sorted: bool, scratch: *RenderTriangleList, comptime less: fn (void, RenderTriangle, RenderTriangle) bool) void {
+fn appendLimited(dst: *TriRefList, dst_count: *usize, src: []const TriRef, dropped: *usize, keep_sorted: bool, scratch: *TriRefList, comptime less: fn (void, TriRef, TriRef) bool) void {
     const room = if (dst_count.* < dst.items.len) dst.items.len - dst_count.* else 0;
     const write_count = @min(room, src.len);
     const mid = dst_count.*;
@@ -116,7 +109,7 @@ fn appendLimited(dst: *RenderTriangleList, dst_count: *usize, src: []const Rende
     dst_count.* += write_count;
     if (keep_sorted and write_count > 0 and mid > 0) {
         // Both runs already sorted: single O(n) merge, not a re-sort.
-        merge.mergeSortedRuns(RenderTriangle, dst.items[0..dst_count.*], mid, scratch, {}, less);
+        merge.mergeSortedRuns(TriRef, dst.items[0..dst_count.*], mid, scratch, {}, less);
     }
     dropped.* += src.len - write_count;
 }
@@ -135,9 +128,9 @@ fn mergeTlGlobals(ctx: *RendererContext, tl_buf_idx: usize) void {
     var tid: i32 = 0;
     while (tid < k_eff) : (tid += 1) {
         const out = &ctx.tl_thread_outputs.items[@intCast(tid)];
-        appendLimited(&ctx.opaque_buffers[tl_buf_idx].triangles, &count_opaque, out.opaque_list.items, &dropped_opaque, config.ENABLE_RGB_TRIANGLE_SORT, scratch, lessZ);
-        appendLimited(&ctx.trans_buffers[tl_buf_idx].triangles, &count_trans, out.trans.items, &dropped_trans, config.ENABLE_RGB_TRIANGLE_SORT, scratch, greaterZ);
-        appendLimited(&ctx.shadow_buffers[tl_buf_idx].triangles, &count_shadow, out.shadow.items, &dropped_shadow, config.ENABLE_SHADOW_TRIANGLE_SORT, scratch, lessZ);
+        appendLimited(&ctx.opaque_buffers[tl_buf_idx].triangles, &count_opaque, out.opaque_list.items, &dropped_opaque, config.ENABLE_RGB_TRIANGLE_SORT, scratch, TriRef.frontToBack);
+        appendLimited(&ctx.trans_buffers[tl_buf_idx].triangles, &count_trans, out.trans.items, &dropped_trans, config.ENABLE_RGB_TRIANGLE_SORT, scratch, TriRef.backToFront);
+        appendLimited(&ctx.shadow_buffers[tl_buf_idx].triangles, &count_shadow, out.shadow.items, &dropped_shadow, config.ENABLE_SHADOW_TRIANGLE_SORT, scratch, TriRef.frontToBack);
     }
 
     if (dropped_opaque != 0 or dropped_trans != 0 or dropped_shadow != 0) {
@@ -152,7 +145,7 @@ fn mergeTlGlobals(ctx: *RendererContext, tl_buf_idx: usize) void {
     ctx.shadow_buffers[tl_buf_idx].count = count_shadow;
 }
 
-fn shrinkIfBloated(v: *RenderTriangleList) void {
+fn shrinkIfBloated(v: anytype) void {
     if (v.capacity > v.items.len * 4 + 32) {
         v.shrinkAndFree(std.heap.c_allocator, v.items.len);
     }
@@ -161,6 +154,10 @@ fn shrinkIfBloated(v: *RenderTriangleList) void {
 fn periodicCapacityShrink(ctx: *RendererContext) void {
     const nb: usize = @intCast(config.NUM_TILE_BINS);
     for (0..2) |b| {
+        for (ctx.triangle_pools[b]) |*pool| {
+            shrinkIfBloated(&pool.rgb);
+            shrinkIfBloated(&pool.shadow);
+        }
         for (0..nb) |s| {
             shrinkIfBloated(&ctx.opaque_strip_buffers[b].bins[s]);
             shrinkIfBloated(&ctx.trans_strip_buffers[b].bins[s]);
@@ -618,6 +615,7 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
         if (do_raster) {
             const clear_color = pixel.packRgbFast(fb.format.?, 45, 45, 45);
             const rs = &ctx.raster_shared[raster_buf_idx];
+            rs.triangle_pools = ctx.triangle_pools[raster_buf_idx];
             rs.opaque_triangles = &ctx.opaque_buffers[raster_buf_idx].triangles;
             rs.trans_triangles = &ctx.trans_buffers[raster_buf_idx].triangles;
             rs.shadow_triangles = &ctx.shadow_buffers[raster_buf_idx].triangles;

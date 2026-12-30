@@ -46,8 +46,9 @@ raster_cs_tile_rect :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) -> (
 	return
 }
 
-raster_draw_color_tri :: proc(frame: ^Raster_Frame, tri: ^Render_Triangle, depth_write: bool, x_min, x_max, y_min, y_max: i32) {
+raster_draw_color_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, depth_write: bool, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
+	tri := &rs.triangle_pools[tri_ref_worker(ref)].rgb[tri_ref_index(ref)]
 	draw_triangle_barycentric_strip(
 		rs.pixels, rs.pitch, rs.depth_buffer, rs.normal_buffer, rs.linear_z,
 		rs.screen_width, rs.screen_height, &tri.v0, &tri.v1, &tri.v2, rs.format, tri.texture,
@@ -91,19 +92,19 @@ raster_do_color_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) {
 			take_global := os >= len(opaque_bin) ||
 				(og < rs.opaque_count && rs.opaque_triangles[og].sort_z <= opaque_bin[os].sort_z)
 			if take_global {
-				raster_draw_color_tri(frame, &rs.opaque_triangles[og], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
+				raster_draw_color_tri(frame, rs.opaque_triangles[og], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
 				og += 1
 			} else {
-				raster_draw_color_tri(frame, &opaque_bin[os], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
+				raster_draw_color_tri(frame, opaque_bin[os], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
 				os += 1
 			}
 		}
 	} else {
 		for i in 0 ..< rs.opaque_count {
-			raster_draw_color_tri(frame, &rs.opaque_triangles[i], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
+			raster_draw_color_tri(frame, rs.opaque_triangles[i], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
 		}
 		for i in 0 ..< len(opaque_bin) {
-			raster_draw_color_tri(frame, &opaque_bin[i], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
+			raster_draw_color_tri(frame, opaque_bin[i], rs.depth_write_enabled, x_min, x_max, y_min, y_max)
 		}
 	}
 
@@ -114,19 +115,19 @@ raster_do_color_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) {
 			take_global := ts >= len(trans_bin) ||
 				(tg < rs.trans_count && rs.trans_triangles[tg].sort_z >= trans_bin[ts].sort_z)
 			if take_global {
-				raster_draw_color_tri(frame, &rs.trans_triangles[tg], false, x_min, x_max, y_min, y_max)
+				raster_draw_color_tri(frame, rs.trans_triangles[tg], false, x_min, x_max, y_min, y_max)
 				tg += 1
 			} else {
-				raster_draw_color_tri(frame, &trans_bin[ts], false, x_min, x_max, y_min, y_max)
+				raster_draw_color_tri(frame, trans_bin[ts], false, x_min, x_max, y_min, y_max)
 				ts += 1
 			}
 		}
 	} else {
 		for i in 0 ..< rs.trans_count {
-			raster_draw_color_tri(frame, &rs.trans_triangles[i], false, x_min, x_max, y_min, y_max)
+			raster_draw_color_tri(frame, rs.trans_triangles[i], false, x_min, x_max, y_min, y_max)
 		}
 		for i in 0 ..< len(trans_bin) {
-			raster_draw_color_tri(frame, &trans_bin[i], false, x_min, x_max, y_min, y_max)
+			raster_draw_color_tri(frame, trans_bin[i], false, x_min, x_max, y_min, y_max)
 		}
 	}
 
@@ -237,14 +238,10 @@ raster_ssao_drain :: proc(frame: ^Raster_Frame) {
 	}
 }
 
-raster_draw_shadow_tri :: proc(frame: ^Raster_Frame, tri: ^Render_Triangle, x_min, x_max, y_min, y_max: i32) {
+raster_draw_shadow_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
-	sv0, ok0 := shadow_vertex_from_varying(&tri.v0)
-	sv1, ok1 := shadow_vertex_from_varying(&tri.v1)
-	sv2, ok2 := shadow_vertex_from_varying(&tri.v2)
-	if ok0 && ok1 && ok2 {
-		draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size, &sv0, &sv1, &sv2, x_min, x_max, y_min, y_max, tri.shadow_screendoor_mask)
-	}
+	tri := &rs.triangle_pools[tri_ref_worker(ref)].shadow[tri_ref_index(ref)]
+	draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
 }
 
 raster_do_shadow_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx, cols_total, strips_total: i32) {
@@ -272,19 +269,19 @@ raster_do_shadow_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx, cols_to
 			take_global := si >= len(shadow_bin) ||
 				(gi < rs.shadow_count && rs.shadow_triangles[gi].sort_z <= shadow_bin[si].sort_z)
 			if take_global {
-				raster_draw_shadow_tri(frame, &rs.shadow_triangles[gi], x_min, x_max, y_min, y_max)
+				raster_draw_shadow_tri(frame, rs.shadow_triangles[gi], x_min, x_max, y_min, y_max)
 				gi += 1
 			} else {
-				raster_draw_shadow_tri(frame, &shadow_bin[si], x_min, x_max, y_min, y_max)
+				raster_draw_shadow_tri(frame, shadow_bin[si], x_min, x_max, y_min, y_max)
 				si += 1
 			}
 		}
 	} else {
 		for i in 0 ..< rs.shadow_count {
-			raster_draw_shadow_tri(frame, &rs.shadow_triangles[i], x_min, x_max, y_min, y_max)
+			raster_draw_shadow_tri(frame, rs.shadow_triangles[i], x_min, x_max, y_min, y_max)
 		}
 		for i in 0 ..< len(shadow_bin) {
-			raster_draw_shadow_tri(frame, &shadow_bin[i], x_min, x_max, y_min, y_max)
+			raster_draw_shadow_tri(frame, shadow_bin[i], x_min, x_max, y_min, y_max)
 		}
 	}
 

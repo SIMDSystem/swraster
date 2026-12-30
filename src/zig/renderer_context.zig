@@ -54,6 +54,7 @@ pub const RendererContext = struct {
     opaque_strip_buffers: *[2]buffers.StripTriangleBuffer,
     trans_strip_buffers: *[2]buffers.StripTriangleBuffer,
     shadow_strip_buffers: *[2]buffers.StripTriangleBuffer,
+    triangle_pools: *[2][]buffers.TrianglePool, // one pool per T&L worker
     cone_buffers: *[2]buffers.LuminaireConeBuffer,
 
     shadow_box_buffers: *[2]buffers.ShadowBoxBuffer,

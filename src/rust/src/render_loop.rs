@@ -16,7 +16,7 @@ use crate::physics::PhysicsPipeline;
 use crate::physics_setup;
 use crate::pixel;
 use crate::platform::{PixelFormat, FB_FORMAT};
-use crate::render_buffers::{InstanceDepth, InstancePose, LuminaireConeBuffer, PoseSnapshot, RenderTriangle, ShadowBoxBuffer};
+use crate::render_buffers::{InstanceDepth, InstancePose, LuminaireConeBuffer, PoseSnapshot, RenderTriangle, ShadowBoxBuffer, ShadowTriangle, TriRef, TrianglePool};
 use crate::render_config as config;
 use crate::scene::{self, CubeInstance, InitialInstanceState, WallData};
 use crate::profiler::{self, Interval, Profiler};
@@ -84,19 +84,19 @@ pub struct RenderState {
     // Double-buffered T&L output: frame N's T&L writes [tl_idx] while raster
     // consumes frame N-1's output in [raster_idx] — the pipeline lag that lets
     // T&L(N) ‖ raster(N-1) ‖ physics(N) overlap.
-    opaque: [Vec<RenderTriangle>; 2],
-    trans: [Vec<RenderTriangle>; 2],
-    shadow: [Vec<RenderTriangle>; 2],
+    opaque: [Vec<TriRef>; 2],
+    trans: [Vec<TriRef>; 2],
+    shadow: [Vec<TriRef>; 2],
     cone: [LuminaireConeBuffer; 2],
     shadow_box: [ShadowBoxBuffer; 2],
     frame_params: [FrameParams; 2],
     // Double-buffered per-tile triangle bins, parallel to the flat lists above.
     bins: [TriBins; 2],
+    // One pool per T&L worker, double-buffered with the bins that refer into them.
+    pools: [Vec<TrianglePool>; 2],
 
     instance_depths: Vec<InstanceDepth>,
     occluders: Vec<OccluderEye>,
-    sort_keys: Vec<KeyIdx>,
-    sort_gather: Vec<RenderTriangle>,
 
     // Stable storage so the worker plan can hold a pointer across the two-phase
     // kick (raster fires before setup fills these; T&L gated until publish_tl).
@@ -213,12 +213,6 @@ const SORT_SCRATCH_RESERVE: usize = 2000;
 #[cfg(target_os = "emscripten")]
 const SORT_SCRATCH_RESERVE: usize = 0;
 
-#[derive(Clone, Copy)]
-struct KeyIdx {
-    key: f32,
-    idx: u32,
-}
-
 #[inline]
 fn ensure_vec_capacity<T>(v: &mut Vec<T>, target_capacity: usize) {
     if v.capacity() < target_capacity {
@@ -226,40 +220,24 @@ fn ensure_vec_capacity<T>(v: &mut Vec<T>, target_capacity: usize) {
     }
 }
 
+// Unstable pdq sort: allocation-free, and matches the C++/Zig lanes. Ties between
+// equal keys may permute.
 #[inline]
-fn sort_triangles_by_key(items: &mut [RenderTriangle], ascending: bool, keys: &mut Vec<KeyIdx>, gather: &mut Vec<RenderTriangle>) {
-    let n = items.len();
-    if n < 2 {
-        return;
-    }
-    keys.clear();
-    ensure_vec_capacity(keys, n);
-    for (idx, item) in items.iter().enumerate() {
-        keys.push(KeyIdx { key: item.sort_z, idx: idx as u32 });
-    }
-    // Unstable pdq sort: allocation-free (stable sort_by heap-allocates scratch
-    // per call) and matches the C++/Zig pdqsort lanes. Ties between equal keys
-    // may permute, same as the pdq siblings; the gather below re-copies anyway.
+fn sort_refs(items: &mut [TriRef], ascending: bool) {
     if ascending {
-        keys.sort_unstable_by(|a, b| a.key.total_cmp(&b.key));
+        items.sort_unstable_by(|a, b| a.sort_z.total_cmp(&b.sort_z));
     } else {
-        keys.sort_unstable_by(|a, b| b.key.total_cmp(&a.key));
+        items.sort_unstable_by(|a, b| b.sort_z.total_cmp(&a.sort_z));
     }
-    gather.clear();
-    ensure_vec_capacity(gather, n);
-    for ki in keys.iter() {
-        gather.push(items[ki.idx as usize]);
-    }
-    items.copy_from_slice(&gather[..n]);
 }
 
 // Per-tile triangle bins. Small triangles (covering <=4 tiles) are binned per
 // tile; larger triangles fall back to the flat global lists.
 #[derive(Default)]
 struct TileBins {
-    opaque: Vec<RenderTriangle>,
-    trans: Vec<RenderTriangle>,
-    shadow: Vec<RenderTriangle>,
+    opaque: Vec<TriRef>,
+    trans: Vec<TriRef>,
+    shadow: Vec<TriRef>,
 }
 
 // Published scatter-merge target, one Mutex per tile. Writers (tl_phase scatter)
@@ -295,13 +273,13 @@ impl TriBins {
 // Worker-local category-major bins (single-owner scratch; no locks needed).
 #[derive(Default)]
 struct LocalBins {
-    opaque: Vec<Vec<RenderTriangle>>,
-    trans: Vec<Vec<RenderTriangle>>,
-    shadow: Vec<Vec<RenderTriangle>>,
+    opaque: Vec<Vec<TriRef>>,
+    trans: Vec<Vec<TriRef>>,
+    shadow: Vec<Vec<TriRef>>,
 }
 impl LocalBins {
     fn worker() -> LocalBins {
-        let make_bins = |cap: usize| -> Vec<Vec<RenderTriangle>> {
+        let make_bins = |cap: usize| -> Vec<Vec<TriRef>> {
             (0..NTILES).map(|_| Vec::with_capacity(cap)).collect()
         };
         LocalBins {
@@ -327,14 +305,13 @@ impl LocalBins {
 // sorted), plus this worker's profiler intervals.
 #[derive(Default)]
 struct WorkerLocal {
-    opaque: Vec<RenderTriangle>,
-    trans: Vec<RenderTriangle>,
-    shadow: Vec<RenderTriangle>,
+    opaque: Vec<TriRef>,
+    trans: Vec<TriRef>,
+    shadow: Vec<TriRef>,
     bins: LocalBins,
     eye_scratch: RenderVertexList,
     clip_scratch: RenderVertexList,
-    sort_keys: Vec<KeyIdx>,
-    sort_gather: Vec<RenderTriangle>,
+    merge_scratch: Vec<TriRef>,
     tl_ivs: Vec<Interval>,
     r_ivs: Vec<Interval>,
 }
@@ -347,12 +324,18 @@ impl WorkerLocal {
             bins: LocalBins::worker(),
             eye_scratch: RenderVertexList::new(),
             clip_scratch: RenderVertexList::new(),
-            sort_keys: Vec::with_capacity(SORT_SCRATCH_RESERVE),
-            sort_gather: Vec::with_capacity(SORT_SCRATCH_RESERVE),
+            merge_scratch: Vec::with_capacity(SORT_SCRATCH_RESERVE),
             tl_ivs: Vec::with_capacity(8),
             r_ivs: Vec::with_capacity(64),
         }
     }
+}
+
+// Where one worker's finished triangles go this frame.
+struct TlSink<'a> {
+    worker_id: usize,
+    pool: &'a mut TrianglePool,
+    local: &'a mut WorkerLocal,
 }
 
 // Tile coverage of a screen/shadow-space triangle. Returns inclusive
@@ -397,21 +380,20 @@ fn screen_tile_range(
     }
 }
 
-// Bin a triangle into `bins` if it covers <=4 tiles, else push to `flat`.
-// Returns whether it was binned. `desc` selects back-to-front local insert.
+// File a triangle under each tile it covers when that is <=4, else in `flat`.
 #[inline]
-fn bin_or_flat(tri: RenderTriangle, sx: [f32; 3], sy: [f32; 3], width: i32, height: i32, flat: &mut Vec<RenderTriangle>, bins: &mut [Vec<RenderTriangle>]) {
+fn bin_or_flat(r: TriRef, sx: [f32; 3], sy: [f32; 3], width: i32, height: i32, flat: &mut Vec<TriRef>, bins: &mut [Vec<TriRef>]) {
     if let Some((fc, lc, fr, lr)) = screen_tile_range(sx[0], sx[1], sx[2], sy[0], sy[1], sy[2], width, height) {
         if ((lc - fc + 1) * (lr - fr + 1)) <= 4 {
             for cc in fc..=lc {
                 for rr in fr..=lr {
-                    bins[(rr as usize) * X + cc as usize].push(tri);
+                    bins[(rr as usize) * X + cc as usize].push(r);
                 }
             }
             return;
         }
     }
-    flat.push(tri);
+    flat.push(r);
 }
 
 impl RenderState {
@@ -565,10 +547,9 @@ impl RenderState {
             shadow_box: [ShadowBoxBuffer::default(), ShadowBoxBuffer::default()],
             frame_params: [FrameParams::default(), FrameParams::default()],
             bins: [TriBins::published(), TriBins::published()],
+            pools: std::array::from_fn(|_| (0..num_threads).map(|_| TrianglePool::default()).collect()),
             instance_depths,
             occluders,
-            sort_keys: Vec::with_capacity(SORT_SCRATCH_RESERVE),
-            sort_gather: Vec::with_capacity(SORT_SCRATCH_RESERVE),
             frame_tl_params: TlParams::default(),
             num_threads,
             active_workers: 16.min(num_threads),
@@ -685,6 +666,8 @@ impl RenderState {
         let sdepth_ptr = self.shadow_depth.as_mut_ptr();
         let r_bins_ptr = self.bins[raster_idx].tiles.as_mut_ptr();
         let w_bins_ptr = self.bins[tl_idx].tiles.as_mut_ptr();
+        let r_pools_ptr = self.pools[raster_idx].as_ptr();
+        let w_pools_ptr = self.pools[tl_idx].as_mut_ptr();
 
         // Phase 1 kick: fire the previous frame's raster now so its shadow pre-pass
         // overlaps the T&L setup below. The plan's T&L fields are placeholders here;
@@ -716,6 +699,8 @@ impl RenderState {
             r_shadow: self.shadow[raster_idx].as_ptr(),
             r_shadow_len: self.shadow[raster_idx].len(),
             r_bins: r_bins_ptr,
+            r_pools: r_pools_ptr,
+            r_pools_len: self.num_threads,
             r_cone: &self.cone[raster_idx] as *const LuminaireConeBuffer,
             r_box: &self.shadow_box[raster_idx] as *const ShadowBoxBuffer,
             textures: self.textures.as_ptr(),
@@ -723,6 +708,7 @@ impl RenderState {
             // T&L (Phase B) scatter targets + per-instance inputs: filled by
             // publish_tl. Unused by the shadow pre-pass (Phase A).
             w_bins: std::ptr::null_mut(),
+            w_pools: std::ptr::null_mut(),
             w_cone: std::ptr::null_mut(),
             meshes: [std::ptr::null(); 7],
             instances: std::ptr::null(),
@@ -907,11 +893,14 @@ impl RenderState {
             r_shadow: self.shadow[raster_idx].as_ptr(),
             r_shadow_len: self.shadow[raster_idx].len(),
             r_bins: r_bins_ptr,
+            r_pools: r_pools_ptr,
+            r_pools_len: self.num_threads,
             r_cone: &self.cone[raster_idx] as *const LuminaireConeBuffer,
             r_box: &self.shadow_box[raster_idx] as *const ShadowBoxBuffer,
             textures: self.textures.as_ptr(),
             textures_len: self.textures.len(),
             w_bins: w_bins_ptr,
+            w_pools: w_pools_ptr,
             w_cone: w_cone_ptr,
             meshes: [
                 &self.cube as *const Mesh,
@@ -1008,17 +997,13 @@ impl RenderState {
             self.trans[idx].extend_from_slice(&lo.trans);
             self.shadow[idx].extend_from_slice(&lo.shadow);
         }
-        let mut keys = std::mem::take(&mut self.sort_keys);
-        let mut gather = std::mem::take(&mut self.sort_gather);
         if config::ENABLE_RGB_TRIANGLE_SORT {
-            sort_triangles_by_key(&mut self.opaque[idx], true, &mut keys, &mut gather);
-            sort_triangles_by_key(&mut self.trans[idx], false, &mut keys, &mut gather);
+            sort_refs(&mut self.opaque[idx], true);
+            sort_refs(&mut self.trans[idx], false);
         }
         if config::ENABLE_SHADOW_TRIANGLE_SORT {
-            sort_triangles_by_key(&mut self.shadow[idx], true, &mut keys, &mut gather);
+            sort_refs(&mut self.shadow[idx], true);
         }
-        self.sort_keys = keys;
-        self.sort_gather = gather;
     }
 
     // Spotlight glare + tumbling-box wireframe, drawn after the raster completes.
@@ -1129,7 +1114,7 @@ impl RenderState {
         p: &TlParams,
         di_start: usize,
         di_end: usize,
-        local: &mut WorkerLocal,
+        sink: &mut TlSink,
         eye_space: &mut RenderVertexList,
         clip_space: &mut RenderVertexList,
         width: i32,
@@ -1305,13 +1290,13 @@ impl RenderState {
                     if p.use_spotlight {
                         let (shadow_clipped, shadow_count) = clip::clip_triangle_near(&shadow_in, &p.shadow_view, p.shadow_near);
                         if shadow_count >= 3 {
-                            emit_shadow_triangle(p, local, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
+                            emit_shadow_triangle(p, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
                             if shadow_count == 4 {
-                                emit_shadow_triangle(p, local, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
+                                emit_shadow_triangle(p, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
                             }
                         }
                     } else {
-                        emit_shadow_triangle(p, local, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
+                        emit_shadow_triangle(p, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
                     }
                 }
 
@@ -1340,7 +1325,7 @@ impl RenderState {
                     set_shadow(&mut v0, &p.shadow_matrix, v0_eye.position);
                     set_shadow(&mut v1, &p.shadow_matrix, v1_eye.position);
                     set_shadow(&mut v2, &p.shadow_matrix, v2_eye.position);
-                    add_triangle(p, local, v0, v1, v2, inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, shadow_backface, width, height);
+                    add_triangle(p, sink, v0, v1, v2, inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
                 } else {
                     let input = [
                         ClipVertex { position: v0_eye.position, normal: v0_eye.normal, r: s0.x, g: s0.y, b: s0.z, a: face.a, u: v0_eye.u, v: v0_eye.v },
@@ -1352,9 +1337,9 @@ impl RenderState {
                     if clipped_count < 3 {
                         continue;
                     }
-                    emit_clipped(p, local, clipped[0], clipped[1], clipped[2], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, shadow_backface, width, height);
+                    emit_clipped(p, sink, clipped[0], clipped[1], clipped[2], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
                     if clipped_count == 4 {
-                        emit_clipped(p, local, clipped[0], clipped[2], clipped[3], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, shadow_backface, width, height);
+                        emit_clipped(p, sink, clipped[0], clipped[2], clipped[3], inst.texture_id, inst.kind, ground_sort_bias, debug_unlit_red, width, height);
                     }
                 }
             }
@@ -1437,10 +1422,10 @@ unsafe fn slice_from<'a, T>(p: *const T, len: usize) -> &'a [T] {
 // the smaller run, then merges from the end it can't clobber.
 #[inline]
 fn merge_sorted_runs(
-    items: &mut [RenderTriangle],
+    items: &mut [TriRef],
     mid: usize,
     ascending: bool,
-    scratch: &mut Vec<RenderTriangle>,
+    scratch: &mut Vec<TriRef>,
 ) {
     let n = items.len();
     if mid == 0 || mid >= n {
@@ -1509,11 +1494,11 @@ fn merge_sorted_runs(
 
 #[inline]
 fn append_bin(
-    dst: &mut Vec<RenderTriangle>,
-    src: &[RenderTriangle],
+    dst: &mut Vec<TriRef>,
+    src: &[TriRef],
     keep_sorted: bool,
     ascending: bool,
-    gather: &mut Vec<RenderTriangle>,
+    gather: &mut Vec<TriRef>,
 ) {
     if src.is_empty() {
         return;
@@ -1548,20 +1533,25 @@ struct FramePlan {
     format: PixelFormat,
     fp: FrameParams,
     hard_barrier: bool,
-    r_opaque: *const RenderTriangle,
+    r_opaque: *const TriRef,
     r_opaque_len: usize,
-    r_trans: *const RenderTriangle,
+    r_trans: *const TriRef,
     r_trans_len: usize,
-    r_shadow: *const RenderTriangle,
+    r_shadow: *const TriRef,
     r_shadow_len: usize,
     // Previous frame's completed per-tile bins; read lock-free via get_mut.
     r_bins: *mut std::sync::Mutex<TileBins>,
+    // Previous frame's triangles, one pool per T&L worker; TriRef resolves here.
+    r_pools: *const TrianglePool,
+    r_pools_len: usize,
     r_cone: *const LuminaireConeBuffer,
     r_box: *const ShadowBoxBuffer,
     textures: *const PackedTexture,
     textures_len: usize,
     // Scatter-merge target: this frame's tile bins (locked per tile when written).
     w_bins: *mut std::sync::Mutex<TileBins>,
+    // This frame's pools; worker i writes only entry i.
+    w_pools: *mut TrianglePool,
     // This frame's luminaire cone, built by worker 0 during T&L.
     w_cone: *mut LuminaireConeBuffer,
     meshes: [*const Mesh; 7],
@@ -1606,11 +1596,14 @@ impl Default for FramePlan {
             r_shadow: std::ptr::null(),
             r_shadow_len: 0,
             r_bins: std::ptr::null_mut(),
+            r_pools: std::ptr::null(),
+            r_pools_len: 0,
             r_cone: std::ptr::null(),
             r_box: std::ptr::null(),
             textures: std::ptr::null(),
             textures_len: 0,
             w_bins: std::ptr::null_mut(),
+            w_pools: std::ptr::null_mut(),
             w_cone: std::ptr::null_mut(),
             meshes: [std::ptr::null(); 7],
             instances: std::ptr::null(),
@@ -1884,16 +1877,20 @@ impl<'a> WorkerCtx<'a> {
         &self.shared.sched
     }
     #[inline]
-    fn r_opaque(&self) -> &[RenderTriangle] {
+    fn r_opaque(&self) -> &[TriRef] {
         unsafe { slice_from(self.plan.r_opaque, self.plan.r_opaque_len) }
     }
     #[inline]
-    fn r_trans(&self) -> &[RenderTriangle] {
+    fn r_trans(&self) -> &[TriRef] {
         unsafe { slice_from(self.plan.r_trans, self.plan.r_trans_len) }
     }
     #[inline]
-    fn r_shadow(&self) -> &[RenderTriangle] {
+    fn r_shadow(&self) -> &[TriRef] {
         unsafe { slice_from(self.plan.r_shadow, self.plan.r_shadow_len) }
+    }
+    #[inline]
+    fn r_pools(&self) -> &[TrianglePool] {
+        unsafe { slice_from(self.plan.r_pools, self.plan.r_pools_len) }
     }
     #[inline]
     fn textures(&self) -> &[PackedTexture] {
@@ -1936,33 +1933,29 @@ impl<'a> WorkerCtx<'a> {
             for y in y0..=y1 {
                 std::slice::from_raw_parts_mut(sd.add((y * ss + x0) as usize), (x1 - x0 + 1) as usize).fill(config::SHADOW_DEPTH_CLEAR);
             }
-            let draw_tri = |tri: &RenderTriangle| {
-                if let (Some(sv0), Some(sv1), Some(sv2)) = (
-                    shadow::shadow_vertex_from_varying(&tri.v0),
-                    shadow::shadow_vertex_from_varying(&tri.v1),
-                    shadow::shadow_vertex_from_varying(&tri.v2),
-                ) {
-                    shadow::draw_shadow_triangle_strip(sd, ss, &sv0, &sv1, &sv2, x0, x1, y0, y1, tri.shadow_screendoor_mask);
-                }
+            let pools = self.r_pools();
+            let draw_tri = |r: TriRef| {
+                let tri = &pools[r.worker()].shadow[r.index()];
+                shadow::draw_shadow_triangle_strip(sd, ss, &tri.v0, &tri.v1, &tri.v2, x0, x1, y0, y1, tri.screendoor_mask);
             };
             if config::ENABLE_SHADOW_TRIANGLE_SORT {
                 let (mut gi, mut si) = (0usize, 0usize);
                 while gi < global.len() || si < bin.len() {
                     let take_global = si >= bin.len() || (gi < global.len() && global[gi].sort_z <= bin[si].sort_z);
                     if take_global {
-                        draw_tri(&global[gi]);
+                        draw_tri(global[gi]);
                         gi += 1;
                     } else {
-                        draw_tri(&bin[si]);
+                        draw_tri(bin[si]);
                         si += 1;
                     }
                 }
             } else {
-                for tri in global {
-                    draw_tri(tri);
+                for &r in global {
+                    draw_tri(r);
                 }
-                for tri in bin {
-                    draw_tri(tri);
+                for &r in bin {
+                    draw_tri(r);
                 }
             }
             for e in SHADOW_BOX_EDGES.iter() {
@@ -2000,7 +1993,9 @@ impl<'a> WorkerCtx<'a> {
                 std::slice::from_raw_parts_mut(depth.add((y * w + x0) as usize), nx).fill(1.0);
                 std::slice::from_raw_parts_mut(linz.add((y * w + x0) as usize), nx).fill(config::LINEAR_Z_SKY);
             }
-            let draw = |tri: &RenderTriangle, depth_write: bool| {
+            let pools = self.r_pools();
+            let draw = |r: TriRef, depth_write: bool| {
+                let tri = &pools[r.worker()].rgb[r.index()];
                 let shader = if tri.debug_unlit_red { TriangleShader::DebugUnlitRed } else { TriangleShader::Lit };
                 draw::draw_triangle_barycentric_strip(
                     pix, pitch, depth, normal, linz, w, h, &tri.v0, &tri.v1, &tri.v2, &fmt, tex_opt(textures, tri.texture_id),
@@ -2016,19 +2011,19 @@ impl<'a> WorkerCtx<'a> {
                 while gi < go.len() || si < bo.len() {
                     let take_global = si >= bo.len() || (gi < go.len() && go[gi].sort_z <= bo[si].sort_z);
                     if take_global {
-                        draw(&go[gi], true);
+                        draw(go[gi], true);
                         gi += 1;
                     } else {
-                        draw(&bo[si], true);
+                        draw(bo[si], true);
                         si += 1;
                     }
                 }
             } else {
-                for tri in go {
-                    draw(tri, true);
+                for &r in go {
+                    draw(r, true);
                 }
-                for tri in bo {
-                    draw(tri, true);
+                for &r in bo {
+                    draw(r, true);
                 }
             }
             // Transparent back-to-front: merge the global flat list with the bin.
@@ -2039,19 +2034,19 @@ impl<'a> WorkerCtx<'a> {
                 while gi < gt.len() || si < bt.len() {
                     let take_global = si >= bt.len() || (gi < gt.len() && gt[gi].sort_z >= bt[si].sort_z);
                     if take_global {
-                        draw(&gt[gi], false);
+                        draw(gt[gi], false);
                         gi += 1;
                     } else {
-                        draw(&bt[si], false);
+                        draw(bt[si], false);
                         si += 1;
                     }
                 }
             } else {
-                for tri in gt {
-                    draw(tri, false);
+                for &r in gt {
+                    draw(r, false);
                 }
-                for tri in bt {
-                    draw(tri, false);
+                for &r in bt {
+                    draw(r, false);
                 }
             }
         }
@@ -2323,6 +2318,11 @@ impl<'a> WorkerCtx<'a> {
         let per = n.div_ceil(nt).max(1);
         let start = worker_id * per;
         let t0 = self.ts();
+        // SAFETY: worker i is the only one touching this frame's pool i, and raster
+        // reads the other buffer.
+        let pool = unsafe { &mut *self.plan.w_pools.add(worker_id) };
+        pool.rgb.clear();
+        pool.shadow.clear();
         if start < n {
             let end = (start + per).min(n);
             let meshes = self.meshes_array();
@@ -2338,7 +2338,7 @@ impl<'a> WorkerCtx<'a> {
                     &*self.plan.tl,
                     start,
                     end,
-                    local,
+                    &mut TlSink { worker_id, pool, local: &mut *local },
                     &mut eye,
                     &mut clp,
                     self.plan.w,
@@ -2353,23 +2353,23 @@ impl<'a> WorkerCtx<'a> {
         // Local sort of this worker's flat lists + each of its bins (parallel).
         if config::ENABLE_RGB_TRIANGLE_SORT {
             let s0 = self.ts();
-            sort_triangles_by_key(&mut local.opaque, true, &mut local.sort_keys, &mut local.sort_gather);
-            sort_triangles_by_key(&mut local.trans, false, &mut local.sort_keys, &mut local.sort_gather);
+            sort_refs(&mut local.opaque, true);
+            sort_refs(&mut local.trans, false);
             for b in &mut local.bins.opaque {
                 if b.len() > 1 {
-                    sort_triangles_by_key(b, true, &mut local.sort_keys, &mut local.sort_gather);
+                    sort_refs(b, true);
                 }
             }
             for b in &mut local.bins.trans {
                 if b.len() > 1 {
-                    sort_triangles_by_key(b, false, &mut local.sort_keys, &mut local.sort_gather);
+                    sort_refs(b, false);
                 }
             }
             if config::ENABLE_SHADOW_TRIANGLE_SORT {
-                sort_triangles_by_key(&mut local.shadow, true, &mut local.sort_keys, &mut local.sort_gather);
+                sort_refs(&mut local.shadow, true);
                 for b in &mut local.bins.shadow {
                     if b.len() > 1 {
-                        sort_triangles_by_key(b, true, &mut local.sort_keys, &mut local.sort_gather);
+                        sort_refs(b, true);
                     }
                 }
             }
@@ -2409,9 +2409,9 @@ impl<'a> WorkerCtx<'a> {
             // Lock per tile; no reference to the whole bin array is formed, so
             // disjoint tiles merge concurrently without aliasing.
             let mut tile = unsafe { &*self.plan.w_bins.add(s) }.lock().unwrap();
-            append_bin(&mut tile.opaque, so, config::ENABLE_RGB_TRIANGLE_SORT, true, &mut local.sort_gather);
-            append_bin(&mut tile.trans, st, config::ENABLE_RGB_TRIANGLE_SORT, false, &mut local.sort_gather);
-            append_bin(&mut tile.shadow, ssd, config::ENABLE_SHADOW_TRIANGLE_SORT, true, &mut local.sort_gather);
+            append_bin(&mut tile.opaque, so, config::ENABLE_RGB_TRIANGLE_SORT, true, &mut local.merge_scratch);
+            append_bin(&mut tile.trans, st, config::ENABLE_RGB_TRIANGLE_SORT, false, &mut local.merge_scratch);
+            append_bin(&mut tile.shadow, ssd, config::ENABLE_SHADOW_TRIANGLE_SORT, true, &mut local.merge_scratch);
         }
         local.tl_ivs.push(Interval { start: s1, end: self.ts(), tag: profiler::TL_BIN_MERGE });
     }
@@ -2484,7 +2484,7 @@ fn compute_vertex_color(v: &Vertex3D, p: &TlParams, base_color: Vec3) -> Vec3 {
 #[allow(clippy::too_many_arguments)]
 fn add_triangle(
     p: &TlParams,
-    local: &mut WorkerLocal,
+    sink: &mut TlSink,
     v0: VertexVaryings,
     v1: VertexVaryings,
     v2: VertexVaryings,
@@ -2492,36 +2492,29 @@ fn add_triangle(
     kind: i32,
     ground_sort_bias: f32,
     debug_unlit_red: bool,
-    shadow_backface: bool,
     width: i32,
     height: i32,
 ) {
-    let mut tri = RenderTriangle::default();
-    tri.v0 = v0;
-    tri.v1 = v1;
-    tri.v2 = v2;
-    tri.texture_id = texture_id;
-    tri.sort_z = (v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias;
-    tri.debug_unlit_red = debug_unlit_red;
-    tri.shadow_backface = shadow_backface;
-    tri.shadow_screendoor_mask = -1;
-    tri.rgb_setup = draw::build_raster_triangle_setup(&v0, &v1, &v2, p.screen_width, p.screen_height);
-    if !tri.rgb_setup.valid {
+    let rgb_setup = draw::build_raster_triangle_setup(&v0, &v1, &v2, p.screen_width, p.screen_height);
+    if !rgb_setup.valid {
         return;
     }
+    let r = TriRef::new((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, sink.pool.rgb.len());
+    sink.pool.rgb.push(RenderTriangle { v0, v1, v2, rgb_setup, texture_id, debug_unlit_red });
     let sx = [v0.x, v1.x, v2.x];
     let sy = [v0.y, v1.y, v2.y];
+    let local = &mut *sink.local;
     if kind == 2 {
-        bin_or_flat(tri, sx, sy, width, height, &mut local.trans, &mut local.bins.trans);
+        bin_or_flat(r, sx, sy, width, height, &mut local.trans, &mut local.bins.trans);
     } else {
-        bin_or_flat(tri, sx, sy, width, height, &mut local.opaque, &mut local.bins.opaque);
+        bin_or_flat(r, sx, sy, width, height, &mut local.opaque, &mut local.bins.opaque);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_clipped(
     p: &TlParams,
-    local: &mut WorkerLocal,
+    sink: &mut TlSink,
     a: ClipVertex,
     b: ClipVertex,
     c: ClipVertex,
@@ -2529,7 +2522,6 @@ fn emit_clipped(
     kind: i32,
     ground_sort_bias: f32,
     debug_unlit_red: bool,
-    shadow_backface: bool,
     width: i32,
     height: i32,
 ) {
@@ -2539,46 +2531,28 @@ fn emit_clipped(
     let p0 = clip::project_clip_vertex(&a, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
     let p1 = clip::project_clip_vertex(&b, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
     let p2 = clip::project_clip_vertex(&c, &p.projection, &p.shadow_matrix, p.screen_width, p.screen_height);
-    add_triangle(p, local, p0, p1, p2, texture_id, kind, ground_sort_bias, debug_unlit_red, shadow_backface, width, height);
+    add_triangle(p, sink, p0, p1, p2, texture_id, kind, ground_sort_bias, debug_unlit_red, width, height);
 }
 
 fn emit_shadow_triangle(
     p: &TlParams,
-    local: &mut WorkerLocal,
+    sink: &mut TlSink,
     a: ClipVertex,
     b: ClipVertex,
     c: ClipVertex,
     inst_shadow_screendoor_mask: i32,
 ) {
-    let mut shadow_tri = RenderTriangle::default();
-    let sh0 = p.shadow_matrix.mul_vec4(a.position);
-    let sh1 = p.shadow_matrix.mul_vec4(b.position);
-    let sh2 = p.shadow_matrix.mul_vec4(c.position);
-    shadow_tri.v0.ss = sh0.x;
-    shadow_tri.v0.st = sh0.y;
-    shadow_tri.v0.sr = sh0.z;
-    shadow_tri.v0.sq = sh0.w;
-    shadow_tri.v1.ss = sh1.x;
-    shadow_tri.v1.st = sh1.y;
-    shadow_tri.v1.sr = sh1.z;
-    shadow_tri.v1.sq = sh1.w;
-    shadow_tri.v2.ss = sh2.x;
-    shadow_tri.v2.st = sh2.y;
-    shadow_tri.v2.sr = sh2.z;
-    shadow_tri.v2.sq = sh2.w;
-    shadow_tri.shadow_backface = true;
-    shadow_tri.shadow_screendoor_mask = inst_shadow_screendoor_mask;
-    if let (Some(sv0), Some(sv1), Some(sv2)) = (
-        shadow::shadow_vertex_from_varying(&shadow_tri.v0),
-        shadow::shadow_vertex_from_varying(&shadow_tri.v1),
-        shadow::shadow_vertex_from_varying(&shadow_tri.v2),
-    ) {
-        shadow_tri.sort_z = (sv0.z + sv1.z + sv2.z) * (1.0 / 3.0);
-        // Bin by shadow-map tile (shadow space, SHADOW_MAP_SIZE square).
-        let sm = config::SHADOW_MAP_SIZE;
-        bin_or_flat(shadow_tri, [sv0.x, sv1.x, sv2.x], [sv0.y, sv1.y, sv2.y], sm, sm, &mut local.shadow, &mut local.bins.shadow);
-    } else {
-        shadow_tri.sort_z = 1.0;
-        local.shadow.push(shadow_tri);
-    }
+    let (Some(v0), Some(v1), Some(v2)) = (
+        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(a.position)),
+        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(b.position)),
+        shadow::shadow_vertex_from_homogeneous(p.shadow_matrix.mul_vec4(c.position)),
+    ) else {
+        return;
+    };
+    let r = TriRef::new((v0.z + v1.z + v2.z) * (1.0 / 3.0), sink.worker_id, sink.pool.shadow.len());
+    sink.pool.shadow.push(ShadowTriangle { v0, v1, v2, screendoor_mask: inst_shadow_screendoor_mask });
+    // Bin by shadow-map tile (shadow space, SHADOW_MAP_SIZE square).
+    let sm = config::SHADOW_MAP_SIZE;
+    let local = &mut *sink.local;
+    bin_or_flat(r, [v0.x, v1.x, v2.x], [v0.y, v1.y, v2.y], sm, sm, &mut local.shadow, &mut local.bins.shadow);
 }

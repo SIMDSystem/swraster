@@ -12,10 +12,9 @@ const profiler = @import("thread_profiler.zig");
 const renderer_context = @import("renderer_context.zig");
 
 const RasterSharedData = buffers.RasterSharedData;
-const RenderTriangle = buffers.RenderTriangle;
+const TriRef = buffers.TriRef;
 const RendererContext = renderer_context.RendererContext;
 const RasterJobMode = threading.RasterJobMode;
-const ShadowVertex = shadow.ShadowVertex;
 const Pixel32 = config.Pixel32;
 const TriangleShader = draw.TriangleShader;
 
@@ -96,17 +95,17 @@ const Frame = struct {
                 const take_global = (os >= opaque_strip.items.len) or
                     (og < rs.opaque_count and rs.opaque_triangles.?.items[og].sort_z <= opaque_strip.items[os].sort_z);
                 if (take_global) {
-                    self.drawColorTri(&rs.opaque_triangles.?.items[og], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
+                    self.drawColorTri(rs.opaque_triangles.?.items[og], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
                     og += 1;
                 } else {
-                    self.drawColorTri(&opaque_strip.items[os], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
+                    self.drawColorTri(opaque_strip.items[os], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
                     os += 1;
                 }
             }
         } else {
             var ti: usize = 0;
-            while (ti < rs.opaque_count) : (ti += 1) self.drawColorTri(&rs.opaque_triangles.?.items[ti], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
-            for (opaque_strip.items) |*tri| self.drawColorTri(tri, rs.depth_write_enabled, x_min, x_max, y_min, y_max);
+            while (ti < rs.opaque_count) : (ti += 1) self.drawColorTri(rs.opaque_triangles.?.items[ti], rs.depth_write_enabled, x_min, x_max, y_min, y_max);
+            for (opaque_strip.items) |ref| self.drawColorTri(ref, rs.depth_write_enabled, x_min, x_max, y_min, y_max);
         }
 
         const trans_strip = rs.trans_strip_triangles.?.bins[tile_idx];
@@ -117,25 +116,26 @@ const Frame = struct {
                 const take_global = (ts >= trans_strip.items.len) or
                     (tg < rs.trans_count and rs.trans_triangles.?.items[tg].sort_z >= trans_strip.items[ts].sort_z);
                 if (take_global) {
-                    self.drawColorTri(&rs.trans_triangles.?.items[tg], false, x_min, x_max, y_min, y_max);
+                    self.drawColorTri(rs.trans_triangles.?.items[tg], false, x_min, x_max, y_min, y_max);
                     tg += 1;
                 } else {
-                    self.drawColorTri(&trans_strip.items[ts], false, x_min, x_max, y_min, y_max);
+                    self.drawColorTri(trans_strip.items[ts], false, x_min, x_max, y_min, y_max);
                     ts += 1;
                 }
             }
         } else {
             var ti: usize = 0;
-            while (ti < rs.trans_count) : (ti += 1) self.drawColorTri(&rs.trans_triangles.?.items[ti], false, x_min, x_max, y_min, y_max);
-            for (trans_strip.items) |*tri| self.drawColorTri(tri, false, x_min, x_max, y_min, y_max);
+            while (ti < rs.trans_count) : (ti += 1) self.drawColorTri(rs.trans_triangles.?.items[ti], false, x_min, x_max, y_min, y_max);
+            for (trans_strip.items) |ref| self.drawColorTri(ref, false, x_min, x_max, y_min, y_max);
         }
 
         const c1 = platform.threadCpuNs();
         profiler.profilerRecordRaster(self.ctx.profiler, self.worker_id, t0, platform.perfCounter(), if (c1 > c0) c1 - c0 else 0, @intFromEnum(RasterJobMode.Color));
     }
 
-    fn drawColorTri(self: *Frame, tri: *const RenderTriangle, depth_write: bool, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
+    fn drawColorTri(self: *Frame, ref: TriRef, depth_write: bool, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
+        const tri = &rs.triangle_pools[ref.worker()].rgb.items[ref.index()];
         draw.drawTriangleBarycentricStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.normal_buffer, rs.linear_z, rs.screen_width, rs.screen_height, tri.v0, tri.v1, tri.v2, rs.format.?, tri.texture, rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write, if (tri.debug_unlit_red) TriangleShader.DebugUnlitRed else TriangleShader.Lit, &tri.rgb_setup);
     }
 
@@ -277,17 +277,17 @@ const Frame = struct {
                 const take_global = (si >= shadow_strip.items.len) or
                     (gi < rs.shadow_count and rs.shadow_triangles.?.items[gi].sort_z <= shadow_strip.items[si].sort_z);
                 if (take_global) {
-                    self.drawShadowTri(&rs.shadow_triangles.?.items[gi], x_min, x_max, y_min, y_max);
+                    self.drawShadowTri(rs.shadow_triangles.?.items[gi], x_min, x_max, y_min, y_max);
                     gi += 1;
                 } else {
-                    self.drawShadowTri(&shadow_strip.items[si], x_min, x_max, y_min, y_max);
+                    self.drawShadowTri(shadow_strip.items[si], x_min, x_max, y_min, y_max);
                     si += 1;
                 }
             }
         } else {
             var ti: usize = 0;
-            while (ti < rs.shadow_count) : (ti += 1) self.drawShadowTri(&rs.shadow_triangles.?.items[ti], x_min, x_max, y_min, y_max);
-            for (shadow_strip.items) |*tri| self.drawShadowTri(tri, x_min, x_max, y_min, y_max);
+            while (ti < rs.shadow_count) : (ti += 1) self.drawShadowTri(rs.shadow_triangles.?.items[ti], x_min, x_max, y_min, y_max);
+            for (shadow_strip.items) |ref| self.drawShadowTri(ref, x_min, x_max, y_min, y_max);
         }
 
         if (rs.shadow_box) |box| {
@@ -305,17 +305,10 @@ const Frame = struct {
         profiler.profilerRecordRaster(self.ctx.profiler, self.worker_id, tile_start_ts, platform.perfCounter(), tile_cpu_ns, @intFromEnum(RasterJobMode.ShadowDepth));
     }
 
-    fn drawShadowTri(self: *Frame, tri: *const RenderTriangle, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
+    fn drawShadowTri(self: *Frame, ref: TriRef, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
-        var sv0: ShadowVertex = undefined;
-        var sv1: ShadowVertex = undefined;
-        var sv2: ShadowVertex = undefined;
-        if (shadow.shadowVertexFromVarying(&tri.v0, &sv0) and
-            shadow.shadowVertexFromVarying(&tri.v1, &sv1) and
-            shadow.shadowVertexFromVarying(&tri.v2, &sv2))
-        {
-            shadow.drawShadowTriangleStrip(rs.shadow_depth_write.?, rs.shadow_size, &sv0, &sv1, &sv2, x_min, x_max, y_min, y_max, tri.shadow_screendoor_mask);
-        }
+        const tri = &rs.triangle_pools[ref.worker()].shadow.items[ref.index()];
+        shadow.drawShadowTriangleStrip(rs.shadow_depth_write.?, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask);
     }
 };
 

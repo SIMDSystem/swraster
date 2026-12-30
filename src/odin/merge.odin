@@ -56,43 +56,47 @@ merge_sorted_runs :: proc($T: typeid, items: []T, mid: int, scratch: ^[dynamic]T
 }
 
 @(private)
-render_triangle_less :: proc(a, b: Render_Triangle) -> bool {
+tri_ref_less :: proc(a, b: Tri_Ref) -> bool {
 	return a.sort_z < b.sort_z
 }
 
 @(private)
-render_triangle_greater :: proc(a, b: Render_Triangle) -> bool {
+tri_ref_greater :: proc(a, b: Tri_Ref) -> bool {
 	return a.sort_z > b.sort_z
 }
 
-merge_sorted_runs_render_triangle :: proc(items: ^Render_Triangle_List, mid: int, scratch: ^Render_Triangle_List, count: int = -1) {
-	n := count >= 0 ? count : len(items^)
-	merge_sorted_runs(Render_Triangle, items[:n], mid, scratch, render_triangle_less)
+sort_tri_refs :: proc(items: ^Tri_Ref_List, ascending: bool) {
+	slice.sort_by(items[:], ascending ? tri_ref_less : tri_ref_greater)
 }
 
-merge_sorted_runs_render_triangle_desc :: proc(items: ^Render_Triangle_List, mid: int, scratch: ^Render_Triangle_List, count: int = -1) {
+merge_sorted_runs_tri_ref :: proc(items: ^Tri_Ref_List, mid: int, scratch: ^Tri_Ref_List, count: int = -1) {
 	n := count >= 0 ? count : len(items^)
-	merge_sorted_runs(Render_Triangle, items[:n], mid, scratch, render_triangle_greater)
+	merge_sorted_runs(Tri_Ref, items[:n], mid, scratch, tri_ref_less)
 }
 
-append_render_triangle :: proc(list: ^Render_Triangle_List, tri: Render_Triangle) {
+merge_sorted_runs_tri_ref_desc :: proc(items: ^Tri_Ref_List, mid: int, scratch: ^Tri_Ref_List, count: int = -1) {
+	n := count >= 0 ? count : len(items^)
+	merge_sorted_runs(Tri_Ref, items[:n], mid, scratch, tri_ref_greater)
+}
+
+append_tri_ref :: proc(list: ^Tri_Ref_List, tri: Tri_Ref) {
 	append(list, tri)
 }
 
-clear_render_triangle_list :: proc(list: ^Render_Triangle_List) {
+clear_tri_ref_list :: proc(list: ^Tri_Ref_List) {
 	clear(list)
 }
 
-append_render_triangles :: proc(list: ^Render_Triangle_List, src: []Render_Triangle) {
+append_tri_refs :: proc(list: ^Tri_Ref_List, src: []Tri_Ref) {
 	append(list, ..src)
 }
 
-ensure_render_triangle_capacity :: proc(list: ^Render_Triangle_List, n: int) {
+ensure_tri_ref_capacity :: proc(list: ^Tri_Ref_List, n: int) {
 	if cap(list^) < n do reserve(list, n)
 }
 
-init_render_triangle_slots :: proc(list: ^Render_Triangle_List, n: int) {
-	ensure_render_triangle_capacity(list, n)
+init_tri_ref_slots :: proc(list: ^Tri_Ref_List, n: int) {
+	ensure_tri_ref_capacity(list, n)
 	resize(list, n)
 }
 

@@ -2,7 +2,7 @@
 
 package main
 
-Render_Triangle_List :: [dynamic]Render_Triangle
+Tri_Ref_List :: [dynamic]Tri_Ref
 Render_Vertex_List :: [dynamic]Vertex3D
 Face_List :: [dynamic]Face
 
@@ -10,20 +10,49 @@ Render_Triangle :: struct {
 	v0, v1, v2:                   Vertex_Varyings,
 	rgb_setup:                    Raster_Triangle_Setup,
 	texture:                      ^Packed_Texture,
-	sort_z:                       f32,
 	debug_unlit_red:              bool,
-	shadow_backface:              bool,
-	shadow_screendoor_mask:       i32,
+}
+
+// One shadow-map triangle, already divided through to shadow-map pixels.
+Shadow_Triangle :: struct {
+	v0, v1, v2:      Shadow_Vertex,
+	screendoor_mask: i32, // -1 = solid, 0..7 = 4x4 50% mask
+}
+
+// Triangles written once by one T&L worker and read in place by raster. Cache-line
+// aligned: every append writes the array lengths, which neighbours must not share.
+Triangle_Pool :: struct #align(64) {
+	rgb:    [dynamic]Render_Triangle,
+	shadow: [dynamic]Shadow_Triangle,
+}
+
+// What the bins, sorts and merges move instead of the triangle: sort key plus
+// (worker, index) into that worker's Triangle_Pool.
+Tri_Ref :: struct {
+	sort_z: f32,
+	id:     u32,
+}
+
+TRI_REF_INDEX_BITS :: 22
+
+make_tri_ref :: #force_inline proc(sort_z: f32, worker_id: i32, index: int) -> Tri_Ref {
+	return {sort_z, (u32(worker_id) << TRI_REF_INDEX_BITS) | u32(index)}
+}
+tri_ref_worker :: #force_inline proc(ref: Tri_Ref) -> u32 {
+	return ref.id >> TRI_REF_INDEX_BITS
+}
+tri_ref_index :: #force_inline proc(ref: Tri_Ref) -> u32 {
+	return ref.id & ((1 << TRI_REF_INDEX_BITS) - 1)
 }
 
 Triangle_Buffer :: struct {
-	triangles: Render_Triangle_List,
+	triangles: Tri_Ref_List,
 	count:     int,
 	slots:     int, // fixed IPC slot count; count is the active length within it
 }
 
 Strip_Triangle_Buffer :: struct {
-	bins: []Render_Triangle_List,
+	bins: []Tri_Ref_List,
 }
 
 Shadow_Box_Buffer :: struct {
@@ -73,9 +102,9 @@ TL_Shared_Data :: struct {
 	ground_faces:           ^[dynamic]Face,
 	lamp_vertices:          ^Render_Vertex_List,
 	lamp_faces:             ^[dynamic]Face,
-	opaque_triangles:       ^Render_Triangle_List,
-	trans_triangles:        ^Render_Triangle_List,
-	shadow_triangles:       ^Render_Triangle_List,
+	opaque_triangles:       ^Tri_Ref_List,
+	trans_triangles:        ^Tri_Ref_List,
+	shadow_triangles:       ^Tri_Ref_List,
 	opaque_strip_triangles: ^Strip_Triangle_Buffer,
 	trans_strip_triangles:  ^Strip_Triangle_Buffer,
 	shadow_strip_triangles: ^Strip_Triangle_Buffer,
@@ -104,23 +133,22 @@ TL_Shared_Data :: struct {
 }
 
 TL_Thread_Output :: struct {
-	opaque_list:   Render_Triangle_List,
-	trans:         Render_Triangle_List,
-	shadow:        Render_Triangle_List,
-	opaque_bins:   []Render_Triangle_List,
-	trans_bins:    []Render_Triangle_List,
-	shadow_bins:   []Render_Triangle_List,
-	merge_scratch: Render_Triangle_List,
-	sort_keys:     [dynamic]Key_Idx,
-	sort_gather:   Render_Triangle_List,
+	opaque_list:   Tri_Ref_List,
+	trans:         Tri_Ref_List,
+	shadow:        Tri_Ref_List,
+	opaque_bins:   []Tri_Ref_List,
+	trans_bins:    []Tri_Ref_List,
+	shadow_bins:   []Tri_Ref_List,
+	merge_scratch: Tri_Ref_List,
 	eye_scratch:   [dynamic]Vertex3D,
 	clip_scratch:  [dynamic]Vertex3D,
 }
 
 Raster_Shared_Data :: struct {
-	opaque_triangles:       ^Render_Triangle_List,
-	trans_triangles:        ^Render_Triangle_List,
-	shadow_triangles:       ^Render_Triangle_List,
+	triangle_pools:         []Triangle_Pool, // indexed by T&L worker; Tri_Ref resolves here
+	opaque_triangles:       ^Tri_Ref_List,
+	trans_triangles:        ^Tri_Ref_List,
+	shadow_triangles:       ^Tri_Ref_List,
 	opaque_strip_triangles: ^Strip_Triangle_Buffer,
 	trans_strip_triangles:  ^Strip_Triangle_Buffer,
 	shadow_strip_triangles: ^Strip_Triangle_Buffer,

@@ -13,25 +13,49 @@ pub struct RenderTriangle {
     pub rgb_setup: RasterTriangleSetup,
     /// Texture-table index (-1 = untextured); an index keeps RenderTriangle Send/Sync.
     pub texture_id: i32,
-    pub sort_z: f32,
     pub debug_unlit_red: bool,
-    pub shadow_backface: bool,
-    pub shadow_screendoor_mask: i32,
 }
 
-impl Default for RenderTriangle {
-    fn default() -> Self {
-        Self {
-            v0: VertexVaryings::default(),
-            v1: VertexVaryings::default(),
-            v2: VertexVaryings::default(),
-            rgb_setup: RasterTriangleSetup::default(),
-            texture_id: -1,
-            sort_z: 0.0,
-            debug_unlit_red: false,
-            shadow_backface: false,
-            shadow_screendoor_mask: -1,
-        }
+/// One shadow-map triangle, already divided through to shadow-map pixels.
+#[derive(Clone, Copy)]
+pub struct ShadowTriangle {
+    pub v0: ShadowVertex,
+    pub v1: ShadowVertex,
+    pub v2: ShadowVertex,
+    /// -1 = solid, 0..7 = 4x4 50% mask.
+    pub screendoor_mask: i32,
+}
+
+/// Triangles written once by one T&L worker and read in place by raster.
+/// Cache-line aligned: every push writes the vector lengths, which neighbours
+/// must not share.
+#[derive(Default)]
+#[repr(align(64))]
+pub struct TrianglePool {
+    pub rgb: Vec<RenderTriangle>,
+    pub shadow: Vec<ShadowTriangle>,
+}
+
+/// What the bins, sorts and merges move instead of the triangle: sort key plus
+/// (worker, index) into that worker's TrianglePool.
+#[derive(Clone, Copy)]
+pub struct TriRef {
+    pub sort_z: f32,
+    id: u32,
+}
+impl TriRef {
+    const INDEX_BITS: u32 = 22;
+    #[inline]
+    pub fn new(sort_z: f32, worker: usize, index: usize) -> TriRef {
+        TriRef { sort_z, id: ((worker as u32) << Self::INDEX_BITS) | index as u32 }
+    }
+    #[inline]
+    pub fn worker(self) -> usize {
+        (self.id >> Self::INDEX_BITS) as usize
+    }
+    #[inline]
+    pub fn index(self) -> usize {
+        (self.id & ((1 << Self::INDEX_BITS) - 1)) as usize
     }
 }
 

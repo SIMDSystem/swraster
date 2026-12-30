@@ -46,6 +46,7 @@ Renderer_Context :: struct {
 	opaque_strip_buffers: ^[2]Strip_Triangle_Buffer,
 	trans_strip_buffers:  ^[2]Strip_Triangle_Buffer,
 	shadow_strip_buffers: ^[2]Strip_Triangle_Buffer,
+	triangle_pools:       ^[2][]Triangle_Pool, // one pool per T&L worker
 	cone_buffers:         ^[2]Luminaire_Cone_Buffer,
 
 	shadow_box_buffers:    ^[2]Shadow_Box_Buffer,

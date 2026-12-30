@@ -1,7 +1,6 @@
 //! Shadow-map rasterizer + PCF samplers. The hot functions take raw pointers into
 //! the shared shadow map: raster workers write disjoint tiles/strips concurrently.
 
-use crate::clip::VertexVaryings;
 use crate::draw;
 use crate::linalg::Vec4;
 use crate::render_config as config;
@@ -16,15 +15,15 @@ pub struct ShadowVertex {
 }
 
 #[inline]
-pub fn shadow_vertex_from_varying(v: &VertexVaryings) -> Option<ShadowVertex> {
-    if v.sq == 0.0 {
+pub fn shadow_vertex_from_homogeneous(v: Vec4) -> Option<ShadowVertex> {
+    if v.w == 0.0 {
         return None;
     }
-    let inv_q = 1.0 / v.sq;
+    let inv_q = 1.0 / v.w;
     Some(ShadowVertex {
-        x: v.ss * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
-        y: v.st * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
-        z: v.sr * inv_q,
+        x: v.x * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
+        y: v.y * inv_q * (config::SHADOW_MAP_SIZE - 1) as f32,
+        z: v.z * inv_q,
     })
 }
 

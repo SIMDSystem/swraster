@@ -9,13 +9,13 @@ Shadow_Vertex :: struct {
 	x, y, z: f32,
 }
 
-shadow_vertex_from_varying :: #force_inline proc(v: ^Vertex_Varyings) -> (sv: Shadow_Vertex, ok: bool) {
-	if v.sq == 0.0 do return
-	inv_q := 1.0 / v.sq
+shadow_vertex_from_homogeneous :: #force_inline proc(v: Vec4) -> (sv: Shadow_Vertex, ok: bool) {
+	if v.w == 0.0 do return
+	inv_q := 1.0 / v.w
 	sv = {
-		x = v.ss * inv_q * f32(SHADOW_MAP_SIZE - 1),
-		y = v.st * inv_q * f32(SHADOW_MAP_SIZE - 1),
-		z = v.sr * inv_q,
+		x = v.x * inv_q * f32(SHADOW_MAP_SIZE - 1),
+		y = v.y * inv_q * f32(SHADOW_MAP_SIZE - 1),
+		z = v.z * inv_q,
 	}
 	return sv, true
 }

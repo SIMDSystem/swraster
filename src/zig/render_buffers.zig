@@ -12,7 +12,6 @@ const draw = @import("draw.zig");
 const shadow = @import("shadow.zig");
 const tex = @import("texture.zig");
 const scene = @import("scene.zig");
-const keysort = @import("keysort.zig");
 const renderer_context = @import("renderer_context.zig");
 
 const Vec3 = la.Vec3;
@@ -34,21 +33,58 @@ pub const RenderTriangle = struct {
     v2: VertexVaryings = .{},
     rgb_setup: RasterTriangleSetup = .{},
     texture: ?*const PackedTexture = null,
-    sort_z: f32 = 0,
     debug_unlit_red: bool = false,
-    shadow_backface: bool = false,
-    shadow_screendoor_mask: i32 = -1,
 };
 
-pub const RenderTriangleList = std.ArrayList(RenderTriangle);
+// One shadow-map triangle, already divided through to shadow-map pixels.
+pub const ShadowTriangle = struct {
+    v0: ShadowVertex,
+    v1: ShadowVertex,
+    v2: ShadowVertex,
+    screendoor_mask: i32, // -1 = solid, 0..7 = 4x4 50% mask
+};
+
+// Triangles written once by one T&L worker and read in place by raster. Cache-line
+// aligned: every append writes the list lengths, which neighbours must not share.
+pub const TrianglePool = struct {
+    rgb: std.ArrayList(RenderTriangle) align(64) = .empty,
+    shadow: std.ArrayList(ShadowTriangle) = .empty,
+};
+
+// What the bins, sorts and merges move instead of the triangle: sort key plus
+// (worker, index) into that worker's TrianglePool.
+pub const TriRef = struct {
+    sort_z: f32 = 0,
+    id: u32 = 0,
+
+    const INDEX_BITS = 22;
+
+    pub inline fn init(sort_z: f32, worker_id: i32, idx: usize) TriRef {
+        return .{ .sort_z = sort_z, .id = (@as(u32, @intCast(worker_id)) << INDEX_BITS) | @as(u32, @intCast(idx)) };
+    }
+    pub inline fn worker(self: TriRef) usize {
+        return self.id >> INDEX_BITS;
+    }
+    pub inline fn index(self: TriRef) usize {
+        return self.id & ((1 << INDEX_BITS) - 1);
+    }
+    pub fn frontToBack(_: void, a: TriRef, b: TriRef) bool {
+        return a.sort_z < b.sort_z;
+    }
+    pub fn backToFront(_: void, a: TriRef, b: TriRef) bool {
+        return a.sort_z > b.sort_z;
+    }
+};
+
+pub const TriRefList = std.ArrayList(TriRef);
 
 pub const TriangleBuffer = struct {
-    triangles: RenderTriangleList = undefined,
+    triangles: TriRefList = undefined,
     count: usize = 0,
 };
 
 pub const StripTriangleBuffer = struct {
-    bins: []RenderTriangleList = &.{},
+    bins: []TriRefList = &.{},
 };
 
 pub const ShadowBoxBuffer = struct {
@@ -93,9 +129,9 @@ pub const TLSharedData = struct {
     sorted_instances: ?*const std.ArrayList(InstanceDepth) = null,
     // Per-frame republished copy of RendererContext.meshes.
     meshes: [7]MeshRef = undefined,
-    opaque_triangles: ?*RenderTriangleList = null,
-    trans_triangles: ?*RenderTriangleList = null,
-    shadow_triangles: ?*RenderTriangleList = null,
+    opaque_triangles: ?*TriRefList = null,
+    trans_triangles: ?*TriRefList = null,
+    shadow_triangles: ?*TriRefList = null,
     opaque_strip_triangles: ?*StripTriangleBuffer = null,
     trans_strip_triangles: ?*StripTriangleBuffer = null,
     shadow_strip_triangles: ?*StripTriangleBuffer = null,
@@ -124,24 +160,23 @@ pub const TLSharedData = struct {
 };
 
 pub const TLThreadOutput = struct {
-    opaque_list: RenderTriangleList = undefined,
-    trans: RenderTriangleList = undefined,
-    shadow: RenderTriangleList = undefined,
-    opaque_bins: []RenderTriangleList = &.{},
-    trans_bins: []RenderTriangleList = &.{},
-    shadow_bins: []RenderTriangleList = &.{},
-    // Per-worker reusable scratch (merge + key-sort gather; no contention).
-    merge_scratch: RenderTriangleList = undefined,
-    sort_keys: std.ArrayList(keysort.KeyIdx) = undefined,
+    opaque_list: TriRefList = undefined,
+    trans: TriRefList = undefined,
+    shadow: TriRefList = undefined,
+    opaque_bins: []TriRefList = &.{},
+    trans_bins: []TriRefList = &.{},
+    shadow_bins: []TriRefList = &.{},
+    merge_scratch: TriRefList = undefined, // reusable; no contention
     // Per-worker transform scratch, retained across frames to avoid re-alloc.
     eye_scratch: RenderVertexList = undefined,
     clip_scratch: RenderVertexList = undefined,
 };
 
 pub const RasterSharedData = struct {
-    opaque_triangles: ?*const RenderTriangleList = null,
-    trans_triangles: ?*const RenderTriangleList = null,
-    shadow_triangles: ?*const RenderTriangleList = null,
+    triangle_pools: []const TrianglePool = &.{}, // indexed by T&L worker; TriRef resolves here
+    opaque_triangles: ?*const TriRefList = null,
+    trans_triangles: ?*const TriRefList = null,
+    shadow_triangles: ?*const TriRefList = null,
     opaque_strip_triangles: ?*const StripTriangleBuffer = null,
     trans_strip_triangles: ?*const StripTriangleBuffer = null,
     shadow_strip_triangles: ?*const StripTriangleBuffer = null,

@@ -17,7 +17,6 @@ const renderer_context = @import("renderer_context.zig");
 const scene = @import("scene.zig");
 const geom = @import("geometry.zig");
 const merge = @import("merge.zig");
-const keysort = @import("keysort.zig");
 
 const Vec3 = la.Vec3;
 const Vec4 = la.Vec4;
@@ -26,22 +25,13 @@ const Vertex3D = geom.Vertex3D;
 const VertexVaryings = clip.VertexVaryings;
 const ClipVertex = clip.ClipVertex;
 const ShadowVertex = shadow.ShadowVertex;
-const RenderTriangle = buffers.RenderTriangle;
-const RenderTriangleList = buffers.RenderTriangleList;
+const TriRef = buffers.TriRef;
+const TrianglePool = buffers.TrianglePool;
+const TriRefList = buffers.TriRefList;
 const TLSharedData = buffers.TLSharedData;
 const RendererContext = renderer_context.RendererContext;
 const OccluderEye = cull.OccluderEye;
 const TLJobTag = profiler.TLJobTag;
-
-fn lessZ(_: void, a: RenderTriangle, b: RenderTriangle) bool {
-    return a.sort_z < b.sort_z;
-}
-fn greaterZ(_: void, a: RenderTriangle, b: RenderTriangle) bool {
-    return a.sort_z > b.sort_z;
-}
-fn triSortZ(t: *const RenderTriangle) f32 {
-    return t.sort_z;
-}
 
 // Inclusive tile-bin footprint of a triangle, or null when fully off screen.
 const TileRange = struct {
@@ -77,18 +67,21 @@ fn screenTileRange(x0: f32, x1: f32, x2: f32, y0: f32, y1: f32, y2: f32, width: 
     return range;
 }
 
-fn rgbTileRange(tl_shared: *const TLSharedData, tri: *const RenderTriangle) ?TileRange {
-    return screenTileRange(tri.v0.x, tri.v1.x, tri.v2.x, tri.v0.y, tri.v1.y, tri.v2.y, tl_shared.screen_width, tl_shared.screen_height);
-}
-
-fn shadowTileRange(tri: *const RenderTriangle) ?TileRange {
-    var sv0: ShadowVertex = undefined;
-    var sv1: ShadowVertex = undefined;
-    var sv2: ShadowVertex = undefined;
-    if (!shadow.shadowVertexFromVarying(&tri.v0, &sv0) or
-        !shadow.shadowVertexFromVarying(&tri.v1, &sv1) or
-        !shadow.shadowVertexFromVarying(&tri.v2, &sv2)) return null;
-    return screenTileRange(sv0.x, sv1.x, sv2.x, sv0.y, sv1.y, sv2.y, config.SHADOW_MAP_SIZE, config.SHADOW_MAP_SIZE);
+// File a triangle under each tile it touches, or in the global list when it
+// spans more than 4.
+fn binTriangle(ref: TriRef, v0: anytype, v1: anytype, v2: anytype, width: i32, height: i32, bins: []TriRefList, global: *TriRefList) void {
+    const NS = config.NUM_STRIPS;
+    if (screenTileRange(v0.x, v1.x, v2.x, v0.y, v1.y, v2.y, width, height)) |rg| {
+        if (rg.binCount() <= 4) {
+            var cc = rg.first_col;
+            while (cc <= rg.last_col) : (cc += 1) {
+                var s = rg.first_strip;
+                while (s <= rg.last_strip) : (s += 1) bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, ref) catch @panic("OOM");
+            }
+            return;
+        }
+    }
+    global.append(std.heap.c_allocator, ref) catch @panic("OOM");
 }
 
 fn computeVertexColor(v: *const Vertex3D, tl_shared: *const TLSharedData, base_color: Vec3) Vec3 {
@@ -118,87 +111,40 @@ fn computeVertexColor(v: *const Vertex3D, tl_shared: *const TLSharedData, base_c
     return illumination.cwiseProduct(base_color);
 }
 
-fn addTriangle(tl_shared: *const TLSharedData, output: *buffers.TLThreadOutput, v0: VertexVaryings, v1: VertexVaryings, v2: VertexVaryings, inst_texture: anytype, inst_type: scene.InstanceType, ground_sort_bias: f32, debug_unlit_red: bool, shadow_backface: bool) void {
-    var tri = RenderTriangle{};
-    tri.v0 = v0;
-    tri.v1 = v1;
-    tri.v2 = v2;
-    tri.texture = inst_texture;
-    tri.sort_z = (v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias;
-    tri.debug_unlit_red = debug_unlit_red;
-    tri.shadow_backface = shadow_backface;
-    tri.shadow_screendoor_mask = -1;
-    tri.rgb_setup = draw.buildRasterTriangleSetup(&v0, &v1, &v2, tl_shared.screen_width, tl_shared.screen_height);
-    if (!tri.rgb_setup.valid) return;
+// Where one worker's finished triangles go this frame.
+const Sink = struct {
+    worker_id: i32,
+    pool: *TrianglePool,
+    output: *buffers.TLThreadOutput,
+};
 
+fn addTriangle(tl_shared: *const TLSharedData, sink: Sink, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, inst_texture: anytype, inst_type: scene.InstanceType, ground_sort_bias: f32, debug_unlit_red: bool) void {
+    const setup = draw.buildRasterTriangleSetup(v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height);
+    if (!setup.valid) return;
+    const ref = TriRef.init((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, sink.pool.rgb.items.len);
+    sink.pool.rgb.append(std.heap.c_allocator, .{ .v0 = v0.*, .v1 = v1.*, .v2 = v2.*, .rgb_setup = setup, .texture = inst_texture, .debug_unlit_red = debug_unlit_red }) catch @panic("OOM");
+    const out = sink.output;
     const transparent = inst_type == .torus;
-    const bins = if (transparent) output.trans_bins else output.opaque_bins;
-    const NS = config.NUM_STRIPS;
-    if (rgbTileRange(tl_shared, &tri)) |rg| {
-        if (rg.binCount() <= 4) {
-            var cc = rg.first_col;
-            while (cc <= rg.last_col) : (cc += 1) {
-                var s = rg.first_strip;
-                while (s <= rg.last_strip) : (s += 1) bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, tri) catch @panic("OOM");
-            }
-            return;
-        }
-    }
-    if (transparent) {
-        output.trans.append(std.heap.c_allocator, tri) catch @panic("OOM");
-    } else {
-        output.opaque_list.append(std.heap.c_allocator, tri) catch @panic("OOM");
-    }
+    binTriangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, if (transparent) out.trans_bins else out.opaque_bins, if (transparent) &out.trans else &out.opaque_list);
 }
 
-fn emitShadowTriangle(tl_shared: *const TLSharedData, output: *buffers.TLThreadOutput, a: ClipVertex, b: ClipVertex, c: ClipVertex, inst_shadow_screendoor_mask: i32) void {
-    var shadow_tri = RenderTriangle{};
-    shadow_tri.debug_unlit_red = false;
-    const sh0 = tl_shared.shadow_matrix.mulVec4(a.position);
-    const sh1 = tl_shared.shadow_matrix.mulVec4(b.position);
-    const sh2 = tl_shared.shadow_matrix.mulVec4(c.position);
-    shadow_tri.v0.ss = sh0.x;
-    shadow_tri.v0.st = sh0.y;
-    shadow_tri.v0.sr = sh0.z;
-    shadow_tri.v0.sq = sh0.w;
-    shadow_tri.v1.ss = sh1.x;
-    shadow_tri.v1.st = sh1.y;
-    shadow_tri.v1.sr = sh1.z;
-    shadow_tri.v1.sq = sh1.w;
-    shadow_tri.v2.ss = sh2.x;
-    shadow_tri.v2.st = sh2.y;
-    shadow_tri.v2.sr = sh2.z;
-    shadow_tri.v2.sq = sh2.w;
-    shadow_tri.shadow_backface = true;
-    shadow_tri.shadow_screendoor_mask = inst_shadow_screendoor_mask;
-    var sv0: ShadowVertex = undefined;
-    var sv1: ShadowVertex = undefined;
-    var sv2: ShadowVertex = undefined;
-    if (shadow.shadowVertexFromVarying(&shadow_tri.v0, &sv0) and
-        shadow.shadowVertexFromVarying(&shadow_tri.v1, &sv1) and
-        shadow.shadowVertexFromVarying(&shadow_tri.v2, &sv2))
-    {
-        shadow_tri.sort_z = (sv0.z + sv1.z + sv2.z) * (1.0 / 3.0);
-    } else {
-        shadow_tri.sort_z = 1.0;
-    }
-    const NS = config.NUM_STRIPS;
-    if (shadowTileRange(&shadow_tri)) |rg| {
-        if (rg.binCount() <= 4) {
-            var cc = rg.first_col;
-            while (cc <= rg.last_col) : (cc += 1) {
-                var s = rg.first_strip;
-                while (s <= rg.last_strip) : (s += 1) output.shadow_bins[@intCast(cc * NS + s)].append(std.heap.c_allocator, shadow_tri) catch @panic("OOM");
-            }
-            return;
-        }
-    }
-    output.shadow.append(std.heap.c_allocator, shadow_tri) catch @panic("OOM");
+fn emitShadowTriangle(tl_shared: *const TLSharedData, sink: Sink, a: ClipVertex, b: ClipVertex, c: ClipVertex, screendoor_mask: i32) void {
+    var tri: buffers.ShadowTriangle = undefined;
+    if (!shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(a.position), &tri.v0) or
+        !shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(b.position), &tri.v1) or
+        !shadow.shadowVertexFromHomogeneous(tl_shared.shadow_matrix.mulVec4(c.position), &tri.v2)) return;
+    tri.screendoor_mask = screendoor_mask;
+    const ref = TriRef.init((tri.v0.z + tri.v1.z + tri.v2.z) * (1.0 / 3.0), sink.worker_id, sink.pool.shadow.items.len);
+    sink.pool.shadow.append(std.heap.c_allocator, tri) catch @panic("OOM");
+    binTriangle(ref, tri.v0, tri.v1, tri.v2, config.SHADOW_MAP_SIZE, config.SHADOW_MAP_SIZE, sink.output.shadow_bins, &sink.output.shadow);
 }
 
 pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererContext, current_frame: i32) void {
     const output = &ctx.tl_thread_outputs.items[@intCast(worker_id)];
     const tl_shared = ctx.tl_shared;
+    const tl_buf_idx: usize = @intCast(@mod(current_frame, 2));
+    const pool = &ctx.triangle_pools[tl_buf_idx][@intCast(worker_id)];
+    const sink = Sink{ .worker_id = worker_id, .pool = pool, .output = output };
 
     const work_start_ts = platform.perfCounter();
     const work_start_cpu_ns = platform.threadCpuNs();
@@ -206,6 +152,8 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     output.opaque_list.clearRetainingCapacity();
     output.trans.clearRetainingCapacity();
     output.shadow.clearRetainingCapacity();
+    pool.rgb.clearRetainingCapacity();
+    pool.shadow.clearRetainingCapacity();
     for (output.opaque_bins, output.trans_bins, output.shadow_bins) |*ob, *tb, *sb| {
         ob.clearRetainingCapacity();
         tb.clearRetainingCapacity();
@@ -361,11 +309,11 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
                     var shadow_clipped: [4]ClipVertex = undefined;
                     const shadow_count = clip.clipTriangleNear(&shadow_in, &shadow_clipped, &tl_shared.shadow_view_matrix, tl_shared.shadow_near);
                     if (shadow_count >= 3) {
-                        emitShadowTriangle(tl_shared, output, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
-                        if (shadow_count == 4) emitShadowTriangle(tl_shared, output, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
+                        emitShadowTriangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask);
+                        if (shadow_count == 4) emitShadowTriangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask);
                     }
                 } else {
-                    emitShadowTriangle(tl_shared, output, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
+                    emitShadowTriangle(tl_shared, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask);
                 }
             }
 
@@ -425,7 +373,7 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
                 v2.st = sh2.y;
                 v2.sr = sh2.z;
                 v2.sq = sh2.w;
-                addTriangle(tl_shared, output, v0, v1, v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface);
+                addTriangle(tl_shared, sink, &v0, &v1, &v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
             } else {
                 var in = [3]ClipVertex{
                     .{ .position = v0_eye.position, .normal = v0_eye.normal, .r = s0.x, .g = s0.y, .b = s0.z, .a = face.a, .u = v0_eye.u, .v = v0_eye.v },
@@ -438,16 +386,16 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
                 if (clipped_count < 3) continue;
 
                 const emit = struct {
-                    fn f(tls: *const TLSharedData, out: *buffers.TLThreadOutput, a: ClipVertex, b: ClipVertex, c: ClipVertex, tex2: anytype, itype: scene.InstanceType, gbias: f32, dred: bool, sbf: bool) void {
+                    fn f(tls: *const TLSharedData, out: Sink, a: ClipVertex, b: ClipVertex, c: ClipVertex, tex2: anytype, itype: scene.InstanceType, gbias: f32, dred: bool) void {
                         if (clip.isBackFaceClipVertices(&a, &b, &c)) return;
                         const p0 = clip.projectClipVertex(&a, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
                         const p1 = clip.projectClipVertex(&b, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
                         const p2 = clip.projectClipVertex(&c, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height);
-                        addTriangle(tls, out, p0, p1, p2, tex2, itype, gbias, dred, sbf);
+                        addTriangle(tls, out, &p0, &p1, &p2, tex2, itype, gbias, dred);
                     }
                 }.f;
-                emit(tl_shared, output, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface);
-                if (clipped_count == 4) emit(tl_shared, output, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface);
+                emit(tl_shared, sink, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
+                if (clipped_count == 4) emit(tl_shared, sink, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red);
             }
         }
     }
@@ -457,21 +405,17 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     const per_instance_cpu_ns = if (sort_start_cpu_ns > work_start_cpu_ns) sort_start_cpu_ns - work_start_cpu_ns else 0;
     profiler.profilerRecordTl(ctx.profiler, worker_id, work_start_ts, sort_start_ts, per_instance_cpu_ns, @intFromEnum(TLJobTag.PerInstance));
 
-    // Initial sort of freshly-emitted triangles via keysort (sort_z,index pairs)
-    // rather than swapping the ~480-byte structs in place.
-    const ks = &output.sort_keys;
-    const gb = &output.merge_scratch;
     if (config.ENABLE_RGB_TRIANGLE_SORT) {
-        keysort.sortByKey(RenderTriangle, output.opaque_list.items, true, ks, gb, triSortZ);
-        keysort.sortByKey(RenderTriangle, output.trans.items, false, ks, gb, triSortZ);
+        std.sort.pdq(TriRef, output.opaque_list.items, {}, TriRef.frontToBack);
+        std.sort.pdq(TriRef, output.trans.items, {}, TriRef.backToFront);
         for (output.opaque_bins, output.trans_bins) |ob, tb| {
-            keysort.sortByKey(RenderTriangle, ob.items, true, ks, gb, triSortZ);
-            keysort.sortByKey(RenderTriangle, tb.items, false, ks, gb, triSortZ);
+            std.sort.pdq(TriRef, ob.items, {}, TriRef.frontToBack);
+            std.sort.pdq(TriRef, tb.items, {}, TriRef.backToFront);
         }
     }
     if (config.ENABLE_SHADOW_TRIANGLE_SORT) {
-        keysort.sortByKey(RenderTriangle, output.shadow.items, true, ks, gb, triSortZ);
-        for (output.shadow_bins) |sb| keysort.sortByKey(RenderTriangle, sb.items, true, ks, gb, triSortZ);
+        std.sort.pdq(TriRef, output.shadow.items, {}, TriRef.frontToBack);
+        for (output.shadow_bins) |sb| std.sort.pdq(TriRef, sb.items, {}, TriRef.frontToBack);
     }
 
     const phase1_end_ts = platform.perfCounter();
@@ -499,20 +443,19 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
     const phase2_start_ts = platform.perfCounter();
     const phase2_start_cpu_ns = platform.threadCpuNs();
 
-    const tl_buf_idx: usize = @intCast(@mod(current_frame, 2));
     const opaque_strip = &ctx.opaque_strip_buffers[tl_buf_idx];
     const trans_strip = &ctx.trans_strip_buffers[tl_buf_idx];
     const shadow_strip = &ctx.shadow_strip_buffers[tl_buf_idx];
 
     const appendBin = struct {
-        fn f(dst: *RenderTriangleList, src: []const RenderTriangle, keep_sorted: bool, scratch: *RenderTriangleList, comptime less: fn (void, RenderTriangle, RenderTriangle) bool) void {
+        fn f(dst: *TriRefList, src: []const TriRef, keep_sorted: bool, scratch: *TriRefList, comptime less: fn (void, TriRef, TriRef) bool) void {
             if (src.len == 0) return;
             const old_size = dst.items.len;
             dst.appendSlice(std.heap.c_allocator, src) catch @panic("OOM");
             if (keep_sorted and old_size > 0) {
                 // Both halves already sorted: O(n) merge of the two runs, not a
                 // re-sort of the concatenation.
-                merge.mergeSortedRuns(RenderTriangle, dst.items, old_size, scratch, {}, less);
+                merge.mergeSortedRuns(TriRef, dst.items, old_size, scratch, {}, less);
             }
         }
     }.f;
@@ -530,9 +473,9 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
         if (src_opaque.items.len == 0 and src_trans.items.len == 0 and src_shadow.items.len == 0) continue;
         threading.tile_bin_locks[su].lock();
         defer threading.tile_bin_locks[su].unlock();
-        appendBin(&opaque_strip.bins[su], src_opaque.items, config.ENABLE_RGB_TRIANGLE_SORT, &output.merge_scratch, lessZ);
-        appendBin(&trans_strip.bins[su], src_trans.items, config.ENABLE_RGB_TRIANGLE_SORT, &output.merge_scratch, greaterZ);
-        appendBin(&shadow_strip.bins[su], src_shadow.items, config.ENABLE_SHADOW_TRIANGLE_SORT, &output.merge_scratch, lessZ);
+        appendBin(&opaque_strip.bins[su], src_opaque.items, config.ENABLE_RGB_TRIANGLE_SORT, &output.merge_scratch, TriRef.frontToBack);
+        appendBin(&trans_strip.bins[su], src_trans.items, config.ENABLE_RGB_TRIANGLE_SORT, &output.merge_scratch, TriRef.backToFront);
+        appendBin(&shadow_strip.bins[su], src_shadow.items, config.ENABLE_SHADOW_TRIANGLE_SORT, &output.merge_scratch, TriRef.frontToBack);
     }
 
     const phase2_end_cpu_ns = platform.threadCpuNs();

@@ -24,16 +24,19 @@ tl_screen_tile_range :: proc(x0, x1, x2, y0, y1, y2: f32, width, height: i32) ->
 	return
 }
 
-tl_rgb_tile_range :: proc(tl_shared: ^TL_Shared_Data, tri: ^Render_Triangle) -> (first_col, last_col, first_strip, last_strip: i32, ok: bool) {
-	return tl_screen_tile_range(tri.v0.x, tri.v1.x, tri.v2.x, tri.v0.y, tri.v1.y, tri.v2.y, tl_shared.screen_width, tl_shared.screen_height)
-}
-
-tl_shadow_tile_range :: proc(tri: ^Render_Triangle) -> (first_col, last_col, first_strip, last_strip: i32, ok: bool) {
-	sv0, ok0 := shadow_vertex_from_varying(&tri.v0)
-	sv1, ok1 := shadow_vertex_from_varying(&tri.v1)
-	sv2, ok2 := shadow_vertex_from_varying(&tri.v2)
-	if !ok0 || !ok1 || !ok2 do return
-	return tl_screen_tile_range(sv0.x, sv1.x, sv2.x, sv0.y, sv1.y, sv2.y, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
+// File a triangle under each tile it touches, or in the global list when it
+// spans more than 4.
+tl_bin_triangle :: proc(ref: Tri_Ref, v0, v1, v2: ^$V, width, height: i32, bins: []Tri_Ref_List, global: ^Tri_Ref_List) {
+	first_col, last_col, first_strip, last_strip, in_range := tl_screen_tile_range(v0.x, v1.x, v2.x, v0.y, v1.y, v2.y, width, height)
+	if in_range && (last_col - first_col + 1) * (last_strip - first_strip + 1) <= 4 {
+		for cc in first_col ..= last_col {
+			for s in first_strip ..= last_strip {
+				append_tri_ref(&bins[cc * NUM_STRIPS + s], ref)
+			}
+		}
+	} else {
+		append_tri_ref(global, ref)
+	}
 }
 
 tl_compute_vertex_color :: proc(v: ^Vertex3D, tl_shared: ^TL_Shared_Data, base_color: Vec3) -> Vec3 {
@@ -63,79 +66,38 @@ tl_compute_vertex_color :: proc(v: ^Vertex3D, tl_shared: ^TL_Shared_Data, base_c
 	return vec3_cwise_product(illumination, base_color)
 }
 
+// Where one worker's finished triangles go this frame.
+TL_Sink :: struct {
+	worker_id: i32,
+	pool:      ^Triangle_Pool,
+	output:    ^TL_Thread_Output,
+}
+
 tl_add_triangle :: proc(
-	tl_shared: ^TL_Shared_Data, output: ^TL_Thread_Output,
-	v0, v1, v2: Vertex_Varyings, inst_texture: ^Packed_Texture, inst_type: Instance_Type,
-	ground_sort_bias: f32, debug_unlit_red, shadow_backface: bool,
+	tl_shared: ^TL_Shared_Data, sink: TL_Sink,
+	v0, v1, v2: ^Vertex_Varyings, inst_texture: ^Packed_Texture, inst_type: Instance_Type,
+	ground_sort_bias: f32, debug_unlit_red: bool,
 ) {
-	tri := Render_Triangle{}
-	tri.v0, tri.v1, tri.v2 = v0, v1, v2
-	tri.texture = inst_texture
-	tri.sort_z = (v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias
-	tri.debug_unlit_red = debug_unlit_red
-	tri.shadow_backface = shadow_backface
-	tri.shadow_screendoor_mask = -1
-	v0l, v1l, v2l := v0, v1, v2
-	tri.rgb_setup = build_raster_triangle_setup(&v0l, &v1l, &v2l, tl_shared.screen_width, tl_shared.screen_height)
-	if !tri.rgb_setup.valid do return
-
-	first_col, last_col, first_strip, last_strip, in_range := tl_rgb_tile_range(tl_shared, &tri)
-	use_strip_bins := in_range && ((last_col - first_col + 1) * (last_strip - first_strip + 1)) <= 4
-
-	NS := NUM_STRIPS
+	setup := build_raster_triangle_setup(v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height)
+	if !setup.valid do return
+	ref := make_tri_ref((v0.z + v1.z + v2.z) / 3.0 + ground_sort_bias, sink.worker_id, len(sink.pool.rgb))
+	append(&sink.pool.rgb, Render_Triangle{v0 = v0^, v1 = v1^, v2 = v2^, rgb_setup = setup, texture = inst_texture, debug_unlit_red = debug_unlit_red})
+	out := sink.output
 	if inst_type == .Torus {
-		if use_strip_bins {
-			for cc in first_col ..= last_col {
-				for s in first_strip ..= last_strip {
-					append_render_triangle(&output.trans_bins[cc * NS + s], tri)
-				}
-			}
-		} else {
-			append_render_triangle(&output.trans, tri)
-		}
+		tl_bin_triangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, out.trans_bins, &out.trans)
 	} else {
-		if use_strip_bins {
-			for cc in first_col ..= last_col {
-				for s in first_strip ..= last_strip {
-					append_render_triangle(&output.opaque_bins[cc * NS + s], tri)
-				}
-			}
-		} else {
-			append_render_triangle(&output.opaque_list, tri)
-		}
+		tl_bin_triangle(ref, v0, v1, v2, tl_shared.screen_width, tl_shared.screen_height, out.opaque_bins, &out.opaque_list)
 	}
 }
 
-tl_emit_shadow_triangle :: proc(tl_shared: ^TL_Shared_Data, output: ^TL_Thread_Output, a, b, c: Clip_Vertex, inst_shadow_screendoor_mask: i32) {
-	shadow_tri := Render_Triangle{}
-	shadow_tri.debug_unlit_red = false
-	sh0 := mat4_mul_vec4(&tl_shared.shadow_matrix, a.position)
-	sh1 := mat4_mul_vec4(&tl_shared.shadow_matrix, b.position)
-	sh2 := mat4_mul_vec4(&tl_shared.shadow_matrix, c.position)
-	shadow_tri.v0.ss = sh0.x; shadow_tri.v0.st = sh0.y; shadow_tri.v0.sr = sh0.z; shadow_tri.v0.sq = sh0.w
-	shadow_tri.v1.ss = sh1.x; shadow_tri.v1.st = sh1.y; shadow_tri.v1.sr = sh1.z; shadow_tri.v1.sq = sh1.w
-	shadow_tri.v2.ss = sh2.x; shadow_tri.v2.st = sh2.y; shadow_tri.v2.sr = sh2.z; shadow_tri.v2.sq = sh2.w
-	shadow_tri.shadow_backface = true
-	shadow_tri.shadow_screendoor_mask = inst_shadow_screendoor_mask
-	sv0, ok0 := shadow_vertex_from_varying(&shadow_tri.v0)
-	sv1, ok1 := shadow_vertex_from_varying(&shadow_tri.v1)
-	sv2, ok2 := shadow_vertex_from_varying(&shadow_tri.v2)
-	if ok0 && ok1 && ok2 {
-		shadow_tri.sort_z = (sv0.z + sv1.z + sv2.z) * (1.0 / 3.0)
-	} else {
-		shadow_tri.sort_z = 1.0
-	}
-	first_col, last_col, first_strip, last_strip, in_range := tl_shadow_tile_range(&shadow_tri)
-	NS := NUM_STRIPS
-	if in_range && ((last_col - first_col + 1) * (last_strip - first_strip + 1)) <= 4 {
-		for cc in first_col ..= last_col {
-			for s in first_strip ..= last_strip {
-				append_render_triangle(&output.shadow_bins[cc * NS + s], shadow_tri)
-			}
-		}
-	} else {
-		append_render_triangle(&output.shadow, shadow_tri)
-	}
+tl_emit_shadow_triangle :: proc(tl_shared: ^TL_Shared_Data, sink: TL_Sink, a, b, c: Clip_Vertex, screendoor_mask: i32) {
+	v0, ok0 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, a.position))
+	v1, ok1 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, b.position))
+	v2, ok2 := shadow_vertex_from_homogeneous(mat4_mul_vec4(&tl_shared.shadow_matrix, c.position))
+	if !ok0 || !ok1 || !ok2 do return
+	ref := make_tri_ref((v0.z + v1.z + v2.z) * (1.0 / 3.0), sink.worker_id, len(sink.pool.shadow))
+	append(&sink.pool.shadow, Shadow_Triangle{v0, v1, v2, screendoor_mask})
+	tl_bin_triangle(ref, &v0, &v1, &v2, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, sink.output.shadow_bins, &sink.output.shadow)
 }
 
 @(private="file")
@@ -147,29 +109,33 @@ tl_outside_spot_cone :: proc(p, L2, D2: Vec3, co2_2: f32) -> bool {
 }
 
 @(private="file")
-tl_emit_clipped :: proc(tls: ^TL_Shared_Data, out: ^TL_Thread_Output, a, b, c: Clip_Vertex, tex2: ^Packed_Texture, itype: Instance_Type, gbias: f32, dred, sbf: bool) {
+tl_emit_clipped :: proc(tls: ^TL_Shared_Data, sink: TL_Sink, a, b, c: Clip_Vertex, tex2: ^Packed_Texture, itype: Instance_Type, gbias: f32, dred: bool) {
 	al, bl, cl := a, b, c
 	if is_back_face_clip_vertices(&al, &bl, &cl) do return
 	p0 := project_clip_vertex(&al, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
 	p1 := project_clip_vertex(&bl, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
 	p2 := project_clip_vertex(&cl, &tls.projection, &tls.shadow_matrix, tls.screen_width, tls.screen_height)
-	tl_add_triangle(tls, out, p0, p1, p2, tex2, itype, gbias, dred, sbf)
+	tl_add_triangle(tls, sink, &p0, &p1, &p2, tex2, itype, gbias, dred)
 }
 
 tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Context, tl_buf_idx: i32) {
 	output := ctx.tl_thread_outputs[worker_id]
+	pool := &ctx.triangle_pools[tl_buf_idx][worker_id]
+	sink := TL_Sink{worker_id, pool, output}
 	tl_shared := ctx.tl_shared
 
 	work_start_ts := perf_counter()
 	work_start_cpu_ns := thread_cpu_ns()
 
-	clear_render_triangle_list(&output.opaque_list)
-	clear_render_triangle_list(&output.trans)
-	clear_render_triangle_list(&output.shadow)
+	clear_tri_ref_list(&output.opaque_list)
+	clear_tri_ref_list(&output.trans)
+	clear_tri_ref_list(&output.shadow)
+	clear(&pool.rgb)
+	clear(&pool.shadow)
 	for s in 0 ..< int(NUM_TILE_BINS) {
-		clear_render_triangle_list(&output.opaque_bins[s])
-		clear_render_triangle_list(&output.trans_bins[s])
-		clear_render_triangle_list(&output.shadow_bins[s])
+		clear_tri_ref_list(&output.opaque_bins[s])
+		clear_tri_ref_list(&output.trans_bins[s])
+		clear_tri_ref_list(&output.shadow_bins[s])
 	}
 
 	num_instances := i32(len(tl_shared.sorted_instances))
@@ -309,11 +275,11 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 					shadow_clipped: [4]Clip_Vertex
 					shadow_count := clip_triangle_near(&shadow_in, &shadow_clipped, &tl_shared.shadow_view_matrix, tl_shared.shadow_near)
 					if shadow_count >= 3 {
-						tl_emit_shadow_triangle(tl_shared, output, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask)
-						if shadow_count == 4 do tl_emit_shadow_triangle(tl_shared, output, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask)
+						tl_emit_shadow_triangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[1], shadow_clipped[2], inst.shadow_screendoor_mask)
+						if shadow_count == 4 do tl_emit_shadow_triangle(tl_shared, sink, shadow_clipped[0], shadow_clipped[2], shadow_clipped[3], inst.shadow_screendoor_mask)
 					}
 				} else {
-					tl_emit_shadow_triangle(tl_shared, output, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask)
+					tl_emit_shadow_triangle(tl_shared, sink, shadow_in[0], shadow_in[1], shadow_in[2], inst.shadow_screendoor_mask)
 				}
 			}
 
@@ -343,7 +309,7 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 				v0.ss, v0.st, v0.sr, v0.sq = sh0.x, sh0.y, sh0.z, sh0.w
 				v1.ss, v1.st, v1.sr, v1.sq = sh1.x, sh1.y, sh1.z, sh1.w
 				v2.ss, v2.st, v2.sr, v2.sq = sh2.x, sh2.y, sh2.z, sh2.w
-				tl_add_triangle(tl_shared, output, v0, v1, v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface)
+				tl_add_triangle(tl_shared, sink, &v0, &v1, &v2, inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
 			} else {
 				clip_in := [3]Clip_Vertex{
 					{position = v0_eye.position, normal = v0_eye.normal, r = s0.x, g = s0.y, b = s0.z, a = face.a, u = v0_eye.u, v = v0_eye.v},
@@ -354,8 +320,8 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 				identity := mat4_identity()
 				clipped_count := clip_triangle_near(&clip_in, &clipped, &identity, NEAR_PLANE)
 				if clipped_count < 3 do continue
-				tl_emit_clipped(tl_shared, output, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface)
-				if clipped_count == 4 do tl_emit_clipped(tl_shared, output, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red, shadow_backface)
+				tl_emit_clipped(tl_shared, sink, clipped[0], clipped[1], clipped[2], inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
+				if clipped_count == 4 do tl_emit_clipped(tl_shared, sink, clipped[0], clipped[2], clipped[3], inst.texture, inst.type, ground_sort_bias, debug_unlit_red)
 			}
 		}
 	}
@@ -365,20 +331,18 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 	per_instance_cpu_ns := sort_start_cpu_ns > work_start_cpu_ns ? sort_start_cpu_ns - work_start_cpu_ns : 0
 	profiler_record_tl(ctx.profiler, worker_id, work_start_ts, sort_start_ts, per_instance_cpu_ns, u8(TL_Job_Tag.PerInstance))
 
-	ks := &output.sort_keys
-	gather := &output.sort_gather
 	if ENABLE_RGB_TRIANGLE_SORT {
-		sort_by_key_render_triangles(&output.opaque_list, true, ks, gather)
-		sort_by_key_render_triangles(&output.trans, false, ks, gather)
+		sort_tri_refs(&output.opaque_list, true)
+		sort_tri_refs(&output.trans, false)
 		for s in 0 ..< int(NUM_TILE_BINS) {
-			sort_by_key_render_triangles(&output.opaque_bins[s], true, ks, gather)
-			sort_by_key_render_triangles(&output.trans_bins[s], false, ks, gather)
+			sort_tri_refs(&output.opaque_bins[s], true)
+			sort_tri_refs(&output.trans_bins[s], false)
 		}
 	}
 	if ENABLE_SHADOW_TRIANGLE_SORT {
-		sort_by_key_render_triangles(&output.shadow, true, ks, gather)
+		sort_tri_refs(&output.shadow, true)
 		for s in 0 ..< int(NUM_TILE_BINS) {
-			sort_by_key_render_triangles(&output.shadow_bins[s], true, ks, gather)
+			sort_tri_refs(&output.shadow_bins[s], true)
 		}
 	}
 
@@ -436,15 +400,15 @@ tl_worker_frame :: proc(worker_id, active_tl_threads: i32, ctx: ^Renderer_Contex
 	}
 }
 
-tl_append_bin :: proc(dst: ^Render_Triangle_List, src: []Render_Triangle, keep_sorted: bool, scratch: ^Render_Triangle_List, ascending: bool) {
+tl_append_bin :: proc(dst: ^Tri_Ref_List, src: []Tri_Ref, keep_sorted: bool, scratch: ^Tri_Ref_List, ascending: bool) {
 	if len(src) == 0 do return
 	old_size := len(dst^)
-	append_render_triangles(dst, src)
+	append_tri_refs(dst, src)
 	if keep_sorted && old_size > 0 {
 		if ascending {
-			merge_sorted_runs_render_triangle(dst, old_size, scratch)
+			merge_sorted_runs_tri_ref(dst, old_size, scratch)
 		} else {
-			merge_sorted_runs_render_triangle_desc(dst, old_size, scratch)
+			merge_sorted_runs_tri_ref_desc(dst, old_size, scratch)
 		}
 	}
 }

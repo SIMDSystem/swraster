@@ -2,14 +2,12 @@
 
 const std = @import("std");
 const config = @import("render_config.zig");
-const clip = @import("clip.zig");
 const draw = @import("draw.zig");
 const la = @import("linalg.zig");
 
 const ShadowDepth = config.ShadowDepth;
 const SHADOW_MAP_SIZE = config.SHADOW_MAP_SIZE;
 const SHADOW_DEPTH_BIAS_U16 = config.SHADOW_DEPTH_BIAS_U16;
-const VertexVaryings = clip.VertexVaryings;
 const Vec4 = la.Vec4;
 
 pub const ShadowVertex = struct {
@@ -18,12 +16,12 @@ pub const ShadowVertex = struct {
     z: f32 = 0,
 };
 
-pub inline fn shadowVertexFromVarying(v: *const VertexVaryings, out: *ShadowVertex) bool {
-    if (v.sq == 0.0) return false;
-    const inv_q = 1.0 / v.sq;
-    out.x = v.ss * inv_q * @as(f32, @floatFromInt(SHADOW_MAP_SIZE - 1));
-    out.y = v.st * inv_q * @as(f32, @floatFromInt(SHADOW_MAP_SIZE - 1));
-    out.z = v.sr * inv_q;
+pub inline fn shadowVertexFromHomogeneous(v: Vec4, out: *ShadowVertex) bool {
+    if (v.w == 0.0) return false;
+    const inv_q = 1.0 / v.w;
+    out.x = v.x * inv_q * @as(f32, @floatFromInt(SHADOW_MAP_SIZE - 1));
+    out.y = v.y * inv_q * @as(f32, @floatFromInt(SHADOW_MAP_SIZE - 1));
+    out.z = v.z * inv_q;
     return true;
 }
 
