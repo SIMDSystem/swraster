@@ -13,8 +13,12 @@
 #   make web-all          # build/web/<lang>/
 set -e
 
-ZIG_VERSION=0.16.0
-ZIG_SHA256=68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
+# Zig nightly, plus the release to fall back on if ziglang.org has dropped it
+# (src/zig and the Makefile accept either).
+ZIG_VERSION=0.18.0-dev.2038+a539e62dd
+ZIG_SHA256=d21f32230b7c45851cea551061900820b9f5d9dff00dcd638b7e48883cf564dd
+ZIG_FALLBACK_VERSION=0.16.0
+ZIG_FALLBACK_SHA256=68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
 ODIN_RELEASE=dev-2026-09
 EIGEN_VERSION=5.0.1
 MAKE_VERSION=4.4.1
@@ -30,15 +34,21 @@ fetch() { # fetch <url> <out>
 	[ -s "$2" ] || { echo "  downloading $(basename "$2")..."; curl -sSL -o "$2" "$1"; }
 }
 
-# --- zig (exact version the macOS host vendors, so codegen matches) ----------
-ZIG_DIR=tools/zig-toolchain/zig-x86_64-windows-$ZIG_VERSION
-if [ ! -x "$ZIG_DIR/zig.exe" ]; then
-	echo "zig $ZIG_VERSION"
-	fetch "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-windows-$ZIG_VERSION.zip" "$DL/zig.zip"
-	echo "$ZIG_SHA256 *$DL/zig.zip" | sha256sum -c - >/dev/null
+# --- zig ---------------------------------------------------------------------
+get_zig() { # get_zig <version> <sha256> <url dir>; sets ZIG_DIR
+	ZIG_DIR=tools/zig-toolchain/zig-x86_64-windows-$1
+	[ -x "$ZIG_DIR/zig.exe" ] && return 0
+	echo "zig $1"
+	ZIG_AR="$DL/zig-x86_64-windows-$1.zip"
+	curl -fsSL -o "$ZIG_AR" "$3/zig-x86_64-windows-$1.zip" || { rm -f "$ZIG_AR"; return 1; }
+	echo "$2 *$ZIG_AR" | sha256sum -c - >/dev/null || { rm -f "$ZIG_AR"; return 1; }
 	mkdir -p tools/zig-toolchain
-	unzip -qo "$DL/zig.zip" -d tools/zig-toolchain
-fi
+	unzip -qo "$ZIG_AR" -d tools/zig-toolchain
+}
+get_zig "$ZIG_VERSION" "$ZIG_SHA256" https://ziglang.org/builds || {
+	echo "  zig $ZIG_VERSION is not available; using $ZIG_FALLBACK_VERSION"
+	get_zig "$ZIG_FALLBACK_VERSION" "$ZIG_FALLBACK_SHA256" "https://ziglang.org/download/$ZIG_FALLBACK_VERSION"
+}
 "$ZIG_DIR/zig.exe" version
 
 # --- odin (nightly release; the Windows zip nests everything under dist/) ---

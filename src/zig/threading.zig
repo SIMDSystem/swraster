@@ -30,7 +30,7 @@ pub var g_active_workers = std.atomic.Value(i32).init(0);
 pub var g_tl_workers = std.atomic.Value(i32).init(0);
 
 pub var raster_pass = std.atomic.Value(i32).init(@intCast(RASTER_PASS_COUNT));
-pub var raster_pass_tiles_done = [_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** RASTER_PASS_COUNT;
+pub var raster_pass_tiles_done: [RASTER_PASS_COUNT]std.atomic.Value(i32) = @splat(.init(0));
 pub var raster_hard_barrier = std.atomic.Value(bool).init(false);
 // I-key toggle: int16 raster back end (true) or float32 (false); read once per frame.
 pub var raster_fixed_point = std.atomic.Value(bool).init(true);
@@ -43,12 +43,12 @@ pub var tl_done_counter = std.atomic.Value(i32).init(0);
 // Allocated in initThreadCounts.
 pub var tile_bin_locks: []sync.Mutex = &.{};
 
-pub var raster_row_next_col = [_][MAX_RASTER_STRIPS]std.atomic.Value(i32){[_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** MAX_RASTER_STRIPS} ** RASTER_PASS_COUNT;
+pub var raster_row_next_col: [RASTER_PASS_COUNT][MAX_RASTER_STRIPS]std.atomic.Value(i32) = @splat(@splat(.init(0)));
 
-pub var color_tile_done = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_RASTER_TILES;
-pub var ssao_tile_claimed = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_RASTER_TILES;
-pub var ssao_tile_done = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_RASTER_TILES;
-pub var lum_tile_claimed = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_RASTER_TILES;
+pub var color_tile_done: [MAX_RASTER_TILES]std.atomic.Value(u8) = @splat(.init(0));
+pub var ssao_tile_claimed: [MAX_RASTER_TILES]std.atomic.Value(u8) = @splat(.init(0));
+pub var ssao_tile_done: [MAX_RASTER_TILES]std.atomic.Value(u8) = @splat(.init(0));
+pub var lum_tile_claimed: [MAX_RASTER_TILES]std.atomic.Value(u8) = @splat(.init(0));
 
 // Block until a worker thread sets `predicate` true.
 pub fn waitForMainThreadPredicate(context: anytype, comptime predicate: fn (@TypeOf(context)) bool) void {
@@ -125,7 +125,7 @@ fn win_process_cpu_ms() f64 {
     if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) == 0) return 0.0;
     const ms = struct {
         fn f(t: WinFileTime) f64 {
-            return @as(f64, @floatFromInt(@as(u64, t.hi) << 32 | t.lo)) * 1e-4; // 100ns->ms
+            return @as(f64, @floatFromInt((@as(u64, t.hi) << 32) | t.lo)) * 1e-4; // 100ns->ms
         }
     }.f;
     return ms(k) + ms(u); // kernel + user

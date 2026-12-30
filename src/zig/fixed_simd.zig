@@ -28,7 +28,7 @@ pub const odd_row: V = -%(lane_index >> @splat(3)); // -1 on a vector's second r
 // LLVM has no generic form that selects the instruction, so name it per target:
 // vpmulhrsw, sqrdmulh, i16x8.q15mulr_sat_s.
 const x86 = struct {
-    extern fn @"llvm.x86.avx2.pmul.hr.sw"(V, V) V;
+    extern fn @"llvm.x86.avx2.pmul.hr.sw"(V, V) callconv(.{ .x86_64_sysv = .{} }) V;
 };
 const arm = struct {
     extern fn @"llvm.aarch64.neon.sqrdmulh.v8i16"(V, V) V;

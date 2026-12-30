@@ -303,7 +303,7 @@ pub fn threadCpuNs() u64 {
     var k: FILETIME = .{};
     var u: FILETIME = .{};
     if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u) == 0) return 0;
-    const kn = (@as(u64, k.dwHighDateTime) << 32 | k.dwLowDateTime) * 100;
-    const un = (@as(u64, u.dwHighDateTime) << 32 | u.dwLowDateTime) * 100;
+    const kn = ((@as(u64, k.dwHighDateTime) << 32) | k.dwLowDateTime) * 100;
+    const un = ((@as(u64, u.dwHighDateTime) << 32) | u.dwLowDateTime) * 100;
     return kn + un; // kernel + user, 100ns ticks -> ns
 }

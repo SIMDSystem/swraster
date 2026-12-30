@@ -40,7 +40,7 @@ extern fn emscripten_console_error(str: [*:0]const u8) void;
 
 fn webPanic(msg: []const u8, _: ?usize) noreturn {
     var buf: [1024]u8 = undefined;
-    const s = std.fmt.bufPrintZ(&buf, "PANIC: {s}", .{msg}) catch "PANIC";
+    const s = std.fmt.bufPrintSentinel(&buf, "PANIC: {s}", .{msg}, 0) catch "PANIC";
     emscripten_console_error(s.ptr);
     @trap();
 }

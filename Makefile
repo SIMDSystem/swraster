@@ -19,9 +19,14 @@ else
 HOST := macos
 endif
 
+# Vendored zig: the pinned 0.18 nightly when present, else the 0.16.0 release
+# (src/zig builds with both). Override with `make ZIG=/path/to/zig`.
+ZIG_VERSIONS := 0.18.0-dev.2038+a539e62dd 0.16.0
+find_zig = $(or $(firstword $(wildcard $(foreach v,$(ZIG_VERSIONS),tools/zig-toolchain/zig-$(1)-$(v)/$(2)))),tools/zig-toolchain/zig-$(1)-$(firstword $(ZIG_VERSIONS))/$(2))
+
 ifeq ($(HOST),windows)
 TOOLS_DIR      := tools
-ZIG            ?= $(TOOLS_DIR)/zig-toolchain/zig-x86_64-windows-0.16.0/zig.exe
+ZIG            ?= $(call find_zig,x86_64-windows,zig.exe)
 ODIN           ?= $(TOOLS_DIR)/odin/odin.exe
 EIGEN_INC      ?= $(TOOLS_DIR)/eigen
 PYTHON         ?= python
@@ -32,7 +37,7 @@ export PATH := $(abspath $(TOOLS_DIR)/cmake/bin);$(abspath $(TOOLS_DIR)/ninja);$
 .DEFAULT_GOAL := windows-all
 else ifeq ($(HOST),linux)
 TOOLS_DIR      := tools
-ZIG            ?= $(TOOLS_DIR)/zig-toolchain/zig-x86_64-linux-0.16.0/zig
+ZIG            ?= $(call find_zig,x86_64-linux,zig)
 ODIN           ?= $(TOOLS_DIR)/odin-linux/odin
 EIGEN_INC      ?= $(TOOLS_DIR)/eigen
 PYTHON         ?= python3
@@ -153,7 +158,7 @@ JOLTC_WEB_DIR = $(WEB_BUILD_DIR)/deps/joltc
 JOLTC_WEB_OBJS = $(JOLTC_WEB_DIR)/joltc.o $(JOLTC_WEB_DIR)/physics_setup.o
 
 # --- Zig native build -------------------------------------------------------
-ZIG ?= tools/zig-toolchain/zig-aarch64-macos-0.16.0/zig
+ZIG ?= $(call find_zig,aarch64-macos,zig)
 ZIG_CACHE = tools/zig-cache
 ZIG_SRC_DIR = src/zig
 ZIG_OPT ?= ReleaseFast
@@ -175,14 +180,19 @@ WEB_LDFLAGS_ZIG = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
   -sEXPORTED_FUNCTIONS=_main,_swr_push_key,_swr_push_mouse_button,_swr_push_mouse_motion,_swr_push_wheel,_swr_push_visibility \
   -g2
 
-# --- LLVM 23 codegen backend (from the active emsdk) ------------------------
-# Zig bundles LLVM 21; emsdk ships LLVM 23. The split lanes keep Zig's frontend
-# + optimizer but re-run codegen with clang-23: Zig emits optimized IR, clang-23
-# lowers it. Closed ~all of the web gap; can't touch Zig's LLVM 21 mid-end passes.
+# --- LLVM 23+ codegen backend (from the active emsdk) -----------------------
+# The split lanes keep Zig's frontend + optimizer but re-run codegen with emsdk's
+# clang (LLVM 23 or newer): Zig emits optimized IR, clang lowers it. With Zig 0.16
+# (LLVM 21) that closed ~all of the web gap. With the 0.18 nightly it is what keeps
+# the int16 raster fast on x86: zig's own codegen runs it ~15% slower.
 LLVM23_BIN = $(abspath $(EMSCRIPTEN_ROOT)/../bin)
 LLVM23_CLANG = $(LLVM23_BIN)/clang
+# Same clang for the x86-64 lanes; empty without an emsdk (or one with no x86
+# target), and those lanes then lower with the clang bundled in zig.
+X86_CLANG = $(if $(shell "$(LLVM23_CLANG)" -print-targets 2>/dev/null | grep -w x86-64),$(LLVM23_CLANG))
 # Must match src/zig/build.zig's wasm feature set so IR and codegen agree.
-ZIG_WEB_MCPU = generic+atomics+bulk_memory+simd128+nontrapping_fptoint+sign_ext+mutable_globals+multivalue+extended_const
+# "mvp" + an explicit list: zig 0.18 dropped the "generic" wasm CPU.
+ZIG_WEB_MCPU = mvp+atomics+bulk_memory+simd128+nontrapping_fptoint+sign_ext+mutable_globals+multivalue+extended_const
 ZIG_WEB_LLVM23_FEATURES = $(filter-out -msse4.2,$(WEB_WASM_FEATURES))
 ZIG_WEB_BC = $(ZIG_OBJ_WEB_DIR)/swraster_web.bc
 ZIG_WEB_OBJ = $(ZIG_OBJ_WEB_DIR)/swraster_web.o
@@ -706,19 +716,25 @@ $(WIN_CPP_BIN): $(WIN_CPP_SOURCES) $(CPP_HEADERS) $(WIN_JOLT_LIB) $(WIN_JOLTC_LI
 
 windows-cpp: $(WIN_CPP_BIN)
 
-# --- Zig Windows build (zig build-exe cross, x86-64-v3 / FMA3) ---------------
+# --- Zig Windows build (split codegen, x86-64-v3 / FMA3) ---------------------
+# Zig emits IR, clang lowers it, zig c++ links (see LLVM23_CLANG above).
 WIN_ZIG_BIN = $(WIN_ZIG_DIR)/bin/raster.exe
+WIN_ZIG_BC  = $(WIN_ZIG_DIR)/obj/swraster_win.bc
+WIN_ZIG_OBJ = $(WIN_ZIG_DIR)/obj/swraster_win.o
+WIN_ZIG_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-w64-windows-gnu -march=$(WIN_MARCH),$(WIN_CXX))
 $(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
-	@mkdir -p $(WIN_ZIG_DIR)/bin
-	@echo "Cross-compiling Zig for Windows ($(WIN_MARCH))..."
-	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-exe main.zig \
-		-target x86_64-windows-gnu -mcpu=$(subst -,_,$(WIN_MARCH)) -O$(ZIG_OPT) \
-		-lc -lc++ --subsystem windows \
-		-femit-bin=$(abspath $(WIN_ZIG_BIN)) \
-		$(abspath $(WIN_ICON_OBJ)) \
-		$(abspath $(WIN_JOLTC_LIB)) $(abspath $(WIN_JOLT_LIB)) -lgdi32 -luser32 \
+	@mkdir -p $(WIN_ZIG_DIR)/obj $(WIN_ZIG_DIR)/bin
+	@echo "Emitting Zig LLVM IR for Windows ($(WIN_MARCH))..."
+	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-obj main.zig \
+		$(WIN_ZIG_TGT) -O$(ZIG_OPT) \
+		-lc -lc++ -fno-emit-bin \
+		-femit-llvm-bc=$(abspath $(WIN_ZIG_BC)) \
 		--cache-dir $(abspath $(ZIG_CACHE))/local --global-cache-dir $(abspath $(ZIG_CACHE))/global
+	@echo "Lowering Zig IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
+	$(WIN_ZIG_LOWER) -O3 -w -c $(WIN_ZIG_BC) -o $(WIN_ZIG_OBJ)
+	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O3 -o $@ \
+	  $(WIN_ZIG_OBJ) $(WIN_ICON_OBJ) $(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS) -lntdll
 	@echo "  -> $(WIN_ZIG_BIN)"
 
 windows-zig: $(WIN_ZIG_BIN)
@@ -834,18 +850,23 @@ $(LINUX_CPP_BIN): $(LINUX_CPP_SOURCES) $(CPP_HEADERS) $(LINUX_JOLT_LIB) $(LINUX_
 
 linux-cpp: $(LINUX_CPP_BIN)
 
-# --- Zig Linux build ---------------------------------------------------------
+# --- Zig Linux build (split codegen, like the Windows lane) -------------------
 LINUX_ZIG_BIN = $(LINUX_ZIG_DIR)/bin/raster
+LINUX_ZIG_BC  = $(LINUX_ZIG_DIR)/obj/swraster_linux.bc
+LINUX_ZIG_OBJ = $(LINUX_ZIG_DIR)/obj/swraster_linux.o
+LINUX_ZIG_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-linux-gnu -march=$(LINUX_MARCH),$(LINUX_CXX))
 $(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
-	@mkdir -p $(LINUX_ZIG_DIR)/bin
-	@echo "Compiling Zig for Linux ($(LINUX_MARCH))..."
-	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-exe main.zig \
+	@mkdir -p $(LINUX_ZIG_DIR)/obj $(LINUX_ZIG_DIR)/bin
+	@echo "Emitting Zig LLVM IR for Linux ($(LINUX_MARCH))..."
+	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-obj main.zig \
 		$(LINUX_ZIG_TGT) -O$(ZIG_OPT) \
-		-lc -lc++ \
-		-femit-bin=$(abspath $(LINUX_ZIG_BIN)) \
-		$(abspath $(LINUX_JOLTC_LIB)) $(abspath $(LINUX_JOLT_LIB)) $(LINUX_LIBS) \
+		-lc -lc++ -fno-emit-bin \
+		-femit-llvm-bc=$(abspath $(LINUX_ZIG_BC)) \
 		--cache-dir $(abspath $(ZIG_CACHE))/local --global-cache-dir $(abspath $(ZIG_CACHE))/global
+	@echo "Lowering Zig IR with $(if $(X86_CLANG),emsdk clang,zig's bundled clang)..."
+	$(LINUX_ZIG_LOWER) -O3 -w -c $(LINUX_ZIG_BC) -o $(LINUX_ZIG_OBJ)
+	$(LINUX_CXX) -O3 -o $@ $(LINUX_ZIG_OBJ) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lm -lpthread
 	@echo "  -> $(LINUX_ZIG_BIN)"
 
 linux-zig: $(LINUX_ZIG_BIN)

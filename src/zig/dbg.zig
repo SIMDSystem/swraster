@@ -13,7 +13,7 @@ extern fn emscripten_console_log(str: [*:0]const u8) void;
 pub fn print(comptime fmt: []const u8, args: anytype) void {
     if (is_web) {
         var buf: [1024]u8 = undefined;
-        const s = std.fmt.bufPrintZ(&buf, fmt, args) catch {
+        const s = std.fmt.bufPrintSentinel(&buf, fmt, args, 0) catch {
             emscripten_console_log("[log truncated]");
             return;
         };

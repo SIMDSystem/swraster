@@ -275,7 +275,7 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
     var profiler_unfreeze = false;
     var trace_mode = false;
     const trace_window_size: usize = 10;
-    var trace_ring = [_]f64{0} ** trace_window_size;
+    var trace_ring: [trace_window_size]f64 = @splat(0);
     var trace_ring_count: usize = 0;
     var trace_ring_head: usize = 0;
     var trace_ring_sum: f64 = 0.0;

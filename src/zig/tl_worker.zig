@@ -200,7 +200,7 @@ pub fn tlWorkerFrame(worker_id: i32, active_tl_threads: i32, ctx: *RendererConte
         if (shadow_visible) {
             gatherTriangles(triangles, mesh, visible.shadow.items, first_shadow_vertex);
             for (visible.shadow_clip.items) |t| {
-                var in = [_]ClipVertex{.{}} ** 3;
+                var in: [3]ClipVertex = @splat(.{});
                 for (&in, mesh.triangles[t]) |*v, index| {
                     const e = eye_vertices[index];
                     v.position = Vec4.init(e.x, e.y, e.z, 1.0);

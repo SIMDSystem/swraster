@@ -40,7 +40,7 @@ scripts                                serve_web.py, make_ico.py, setup-{windows
                                        zig-cc-win.{sh,bat}, zig-cc-linux.sh (Rust linker shims)
 assets                                 meshes/textures, icon.png, Info.plist
 third_party/JoltPhysics  third_party/highway   submodules
-tools/                                 vendored toolchains (gitignored): Zig 0.16 on macOS;
+tools/                                 vendored toolchains (gitignored): Zig on macOS;
                                        everything on a Windows or Linux host (scripts/setup-*.sh)
 build/{apple,windows,linux,web}/<lang>/  build output (gitignored)
 ```
@@ -57,6 +57,8 @@ The Zig toolchain is therefore used in two unrelated roles, and only the first i
 
 1. **The Zig port** is written in Zig and compiled by it.
 2. **The C/C++ toolchain for the Windows and Linux builds of every port.** The Zig download bundles clang/LLVM together with the Windows (mingw-w64) and Linux (glibc) C runtimes and libc++, so `zig cc` / `zig c++` is a complete C/C++ compiler and linker for those targets with nothing else to install: no Visual Studio, no gcc, and it cross-compiles Windows from macOS. The build uses it to compile Jolt Physics and the `joltc` wrapper once per platform (shared by all four ports), to compile the C++ port, and to link the Odin and Rust ports.
+
+The Zig source builds with both the 0.16.0 release and the 0.18 nightly. The setup scripts vendor the nightly pinned in the Makefile (`ZIG_VERSIONS`) and fall back to 0.16.0 if it is no longer hosted; the Makefile uses whichever is in `tools/`, and `make ZIG=/path/to/zig` overrides it.
 
 No Zig-language code ends up in the C++, Odin or Rust binaries: Odin and Rust compile their own code with their own compilers and only hand the finished objects to `zig cc` to link, so that all four ports share one C++ runtime and one build of the physics library. macOS-native and web builds of the other ports do not use Zig at all (Apple clang and Emscripten respectively).
 
@@ -147,7 +149,7 @@ make windows-all  # all four
 
 ### Windows (native host)
 
-The same `windows-*` and `web-*` lanes build on a Windows machine through the same toolchain (Zig's LLVM-mingw for the exes, emsdk for wasm). Prerequisites on the host are only **Git for Windows** (its `sh` runs the make recipes) and **Python 3**; `scripts/setup-windows.sh` vendors everything else into `tools/` (Zig 0.16.0, Odin, emsdk, Eigen, GNU make, CMake, Ninja) and installs Rust per-user via rustup with the `x86_64-pc-windows-gnu` host, so no admin rights and no Visual Studio are needed. From Git Bash at the repo root:
+The same `windows-*` and `web-*` lanes build on a Windows machine through the same toolchain (Zig's LLVM-mingw for the exes, emsdk for wasm). Prerequisites on the host are only **Git for Windows** (its `sh` runs the make recipes) and **Python 3**; `scripts/setup-windows.sh` vendors everything else into `tools/` (Zig, Odin, emsdk, Eigen, GNU make, CMake, Ninja) and installs Rust per-user via rustup with the `x86_64-pc-windows-gnu` host, so no admin rights and no Visual Studio are needed. From Git Bash at the repo root:
 
 ```sh
 sh scripts/setup-windows.sh                # once (idempotent); ~2 GB under tools/

@@ -130,8 +130,8 @@ pub const StripTriangleBuffer = struct {
 };
 
 pub const ShadowBoxBuffer = struct {
-    vertices: [8]ShadowVertex = [_]ShadowVertex{.{}} ** 8,
-    visible: [8]bool = [_]bool{false} ** 8,
+    vertices: [8]ShadowVertex = @splat(.{}),
+    visible: [8]bool = @splat(false),
 };
 
 // Pre-T&L'd spotlight cone fan: transformed once per frame by T&L worker 0

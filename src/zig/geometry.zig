@@ -39,7 +39,7 @@ pub const TriangleIndices = [3]u32;
 // never run off the end. Face colours live on the vertices.
 pub const Mesh = struct {
     pub const Stream = enum { px, py, pz, nx, ny, nz, r, g, b, a, u, v };
-    const STREAM_COUNT = @typeInfo(Stream).@"enum".fields.len;
+    const STREAM_COUNT = std.enums.values(Stream).len;
 
     streams: []f32, // STREAM_COUNT runs of `stride`
     triangles: []TriangleIndices,
@@ -346,8 +346,8 @@ pub fn generateTeapot(vertices: *RenderVertexList, faces: *FaceList) void {
     const inv_tolerance: f32 = 1.0 / tolerance;
 
     const alloc = std.heap.c_allocator;
-    var vertex_map = std.AutoHashMap([3]i32, i32).init(alloc);
-    defer vertex_map.deinit();
+    var vertex_map: std.AutoHashMapUnmanaged([3]i32, i32) = .empty;
+    defer vertex_map.deinit(alloc);
     var patch_vertex_indices: std.ArrayList(i32) = .empty;
     defer patch_vertex_indices.deinit(alloc);
 
@@ -384,7 +384,7 @@ pub fn generateTeapot(vertices: *RenderVertexList, faces: *FaceList) void {
                     vert.v = v;
                     const vertex_idx: i32 = @intCast(vertices.items.len);
                     vertices.append(std.heap.c_allocator, vert) catch @panic("OOM");
-                    vertex_map.put(key, vertex_idx) catch @panic("OOM");
+                    vertex_map.put(alloc, key, vertex_idx) catch @panic("OOM");
                     patch_vertex_indices.append(std.heap.c_allocator, vertex_idx) catch @panic("OOM");
                 }
             }

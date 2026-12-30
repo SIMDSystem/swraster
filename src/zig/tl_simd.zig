@@ -27,7 +27,7 @@ pub const LANES = if (has_avx2) 8 else 4;
 const F = @Vector(LANES, f32);
 const I = @Vector(LANES, i32);
 const M = @Vector(LANES, bool);
-const Bits = std.meta.Int(.unsigned, LANES);
+const Bits = @Int(.unsigned, LANES);
 const F4 = @Vector(4, f32);
 
 comptime {

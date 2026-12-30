@@ -108,7 +108,7 @@ pub const Vec4 = struct {
 
 pub const Mat4 = struct {
     // row-major: m[row][col]
-    m: [4][4]f32 = [_][4]f32{[_]f32{0} ** 4} ** 4,
+    m: [4][4]f32 = @splat(@splat(0)),
 
     pub inline fn zero() Mat4 {
         return .{};

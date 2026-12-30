@@ -10,8 +10,12 @@
 # no system C/C++ compiler is used (zig builds everything). Idempotent.
 set -e
 
-ZIG_VERSION=0.16.0
-ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+# Zig nightly, plus the release to fall back on if ziglang.org has dropped it
+# (src/zig and the Makefile accept either).
+ZIG_VERSION=0.18.0-dev.2038+a539e62dd
+ZIG_SHA256=9e2fa13d06ae1b3d8b96bbd35fdb56b9bcac554d3b0dfaa82c5305ede2e09e4e
+ZIG_FALLBACK_VERSION=0.16.0
+ZIG_FALLBACK_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
 ODIN_RELEASE=dev-2026-09
 EIGEN_VERSION=5.0.1
 
@@ -26,15 +30,21 @@ fetch() { # fetch <url> <out>
 # --- X11 headers (the only system dependency) -------------------------------
 [ -f /usr/include/X11/Xlib.h ] || { echo "Error: X11 headers missing (Debian/Ubuntu: sudo apt install libx11-dev)"; exit 1; }
 
-# --- zig (exact version the other hosts vendor, so codegen matches) ---------
-ZIG_DIR=tools/zig-toolchain/zig-x86_64-linux-$ZIG_VERSION
-if [ ! -x "$ZIG_DIR/zig" ]; then
-	echo "zig $ZIG_VERSION"
-	fetch "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" "$DL/zig-linux.tar.xz"
-	echo "$ZIG_SHA256  $DL/zig-linux.tar.xz" | sha256sum -c - >/dev/null
+# --- zig ---------------------------------------------------------------------
+get_zig() { # get_zig <version> <sha256> <url dir>; sets ZIG_DIR
+	ZIG_DIR=tools/zig-toolchain/zig-x86_64-linux-$1
+	[ -x "$ZIG_DIR/zig" ] && return 0
+	echo "zig $1"
+	ZIG_AR="$DL/zig-x86_64-linux-$1.tar.xz"
+	curl -fsSL -o "$ZIG_AR" "$3/zig-x86_64-linux-$1.tar.xz" || { rm -f "$ZIG_AR"; return 1; }
+	echo "$2  $ZIG_AR" | sha256sum -c - >/dev/null || { rm -f "$ZIG_AR"; return 1; }
 	mkdir -p tools/zig-toolchain
-	tar xJf "$DL/zig-linux.tar.xz" -C tools/zig-toolchain
-fi
+	tar xJf "$ZIG_AR" -C tools/zig-toolchain
+}
+get_zig "$ZIG_VERSION" "$ZIG_SHA256" https://ziglang.org/builds || {
+	echo "  zig $ZIG_VERSION is not available; using $ZIG_FALLBACK_VERSION"
+	get_zig "$ZIG_FALLBACK_VERSION" "$ZIG_FALLBACK_SHA256" "https://ziglang.org/download/$ZIG_FALLBACK_VERSION"
+}
 "$ZIG_DIR/zig" version
 
 # --- odin (nightly release; tools/odin is the Windows one) -------------------

@@ -34,7 +34,7 @@ pub const ThreadProfiler = struct {
     frozen_blit_end_ts: u64 = 0,
     frozen_draw_end_ts: u64 = 0,
 
-    present_history: [2]PresentBlit = [_]PresentBlit{.{}} ** 2,
+    present_history: [2]PresentBlit = @splat(.{}),
 
     tl_intervals: []IntervalList = &.{},
     raster_intervals: []IntervalList = &.{},
