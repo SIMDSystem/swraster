@@ -1047,7 +1047,9 @@ apply_ssao_strip :: proc(
 						gzv := simd.from_array(gz)
 						hit := simd.lanes_ge(gzv, spz + simd.f32x4(depth_bias)) & mask
 						if simd.reduce_or(hit) != 0 {
-							rc := min4(simd.f32x4(world_radius) / simd.abs(czv - gzv), vone)
+							// min(radius / |dz|, 1) without dividing by zero: simd.abs(0) can be
+							// -0, whose quotient is -inf and would pass the min.
+							rc := simd.f32x4(world_radius) / max4(simd.abs(czv - gzv), simd.f32x4(world_radius))
 							rc = rc * rc * fma4(simd.f32x4(-2.0), rc, simd.f32x4(3.0))
 							occlusion += simd.reduce_add_ordered(simd.select(hit, rc, vzero))
 						}
