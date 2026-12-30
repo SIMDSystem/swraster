@@ -70,6 +70,9 @@ pub const RendererContext = struct {
     depth_buffer: *std.ArrayList(f32),
     normal_buffer: *std.ArrayList(f32),
     linear_z_buffer: *std.ArrayList(f32),
+    // Fixed-point path: 16-bit linear depth and Q15 normal planes (raster_fixed.zig).
+    fixed_depth_buffer: *std.ArrayList(u16),
+    fixed_normal_buffer: *std.ArrayList(i16),
 
     tl_shared: *buffers.TLSharedData,
     tl_thread_outputs: *std.ArrayList(buffers.TLThreadOutput),

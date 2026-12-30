@@ -10,6 +10,9 @@ import "core:simd"
 Packed_Texture_Level :: struct {
 	w, h: i32,
 	rgb:  []u32, // canonical 0x00RRGGBB
+	// Same texels with column 0 repeated at the end of each row (stride w + 1), so
+	// the fixed-point sampler reads a wrapped pair with one unaligned 64-bit load.
+	rgb_wrap: []u32,
 }
 
 Packed_Texture :: struct {
@@ -20,6 +23,7 @@ Packed_Texture :: struct {
 packed_texture_deinit :: proc(tex: ^Packed_Texture) {
 	for level in tex.levels {
 		delete(level.rgb, tex.allocator)
+		delete(level.rgb_wrap, tex.allocator)
 	}
 	delete(tex.levels, tex.allocator)
 }
@@ -121,6 +125,18 @@ make_packed_texture :: proc(src: ^Surface, allocator := context.allocator) -> ^P
 			}
 		}
 		if _, err := append(&levels, next); err != nil do return nil
+	}
+
+	for &level in levels {
+		wrap, wrap_err := make([]u32, int((level.w + 1) * level.h), allocator)
+		if wrap_err != nil do return nil
+		level.rgb_wrap = wrap
+		for y in 0 ..< int(level.h) {
+			row := level.rgb[y * int(level.w):][:level.w]
+			dst := wrap[y * int(level.w + 1):]
+			copy(dst, row)
+			dst[level.w] = row[0]
+		}
 	}
 
 	cloned, levels_err := slice.clone(levels[:], allocator)

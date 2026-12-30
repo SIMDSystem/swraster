@@ -7,6 +7,8 @@ const platform = @import("platform.zig");
 const buffers = @import("render_buffers.zig");
 const shadow = @import("shadow.zig");
 const draw = @import("draw.zig");
+const raster_fixed = @import("raster_fixed.zig");
+const ssao_fixed = @import("ssao_fixed.zig");
 const threading = @import("threading.zig");
 const profiler = @import("thread_profiler.zig");
 const renderer_context = @import("renderer_context.zig");
@@ -52,9 +54,7 @@ const Frame = struct {
         }
     }
 
-    const TileRect = struct { x_min: i32, x_max: i32, y_min: i32, y_max: i32 };
-
-    fn csTileRect(self: *Frame, tile_col: i32, strip_idx: i32) TileRect {
+    fn csTileRect(self: *Frame, tile_col: i32, strip_idx: i32) raster_fixed.Rect {
         const xs = config.tileSpan(self.rs.screen_width, self.X, tile_col);
         const ys = config.tileSpan(self.rs.screen_height, self.R, strip_idx);
         return .{ .x_min = xs.lo, .x_max = xs.hi, .y_min = ys.lo, .y_max = ys.hi };
@@ -83,6 +83,10 @@ const Frame = struct {
             const xMu: usize = @intCast(x_max);
             var x = xmu;
             while (x <= xMu) : (x += 1) pixel_buffer[yu * pixels_per_row + x] = rs.clear_color;
+            if (rs.fixed_point) {
+                @memset(rs.fixed.depth[yu * sw + xmu .. yu * sw + xMu + 1], raster_fixed.FIXED_DEPTH_SKY);
+                continue;
+            }
             @memset(depth[yu * sw + xmu .. yu * sw + xMu + 1], 1.0);
             @memset(linz[yu * sw + xmu .. yu * sw + xMu + 1], config.LINEAR_Z_SKY);
         }
@@ -136,6 +140,10 @@ const Frame = struct {
     fn drawColorTri(self: *Frame, ref: TriRef, depth_write: bool, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
         const tri = &rs.triangle_pools[ref.worker()].rgb.items[ref.index()];
+        if (rs.fixed_point) {
+            raster_fixed.drawTriangleFixed(&rs.fixed, &rs.fixed_light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tri.texture, .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, depth_write);
+            return;
+        }
         draw.drawTriangleBarycentricStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.normal_buffer, rs.linear_z, rs.screen_width, rs.screen_height, tri.v0, tri.v1, tri.v2, rs.format.?, tri.texture, rs.light_dir, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size, x_min, x_max, y_min, y_max, depth_write, if (tri.debug_unlit_red) TriangleShader.DebugUnlitRed else TriangleShader.Lit, &tri.rgb_setup);
     }
 
@@ -144,7 +152,9 @@ const Frame = struct {
         const c0 = platform.threadCpuNs();
         const tile = self.csTileRect(tile_col, strip_idx);
         const rs = self.rs;
-        if (config.ENABLE_SSAO) {
+        if (config.ENABLE_SSAO and rs.fixed_point) {
+            ssao_fixed.applySsaoFixed(&rs.fixed, tile, rs.frame_index, rs.projection.m[0][0], rs.projection.m[1][1]);
+        } else if (config.ENABLE_SSAO) {
             draw.applySsaoStrip(rs.pixels.?, rs.pitch, rs.linear_z.?, rs.normal_buffer.?, rs.screen_width, rs.screen_height, rs.format.?, tile.x_min, tile.x_max, tile.y_min, tile.y_max, rs.frame_index, rs.projection.m[0][0], rs.projection.m[1][1]);
         }
         const c1 = platform.threadCpuNs();
@@ -159,7 +169,9 @@ const Frame = struct {
         const ys = config.tileSpan(rs.screen_height, self.R * 2, fstrip);
         if (rs.use_spotlight) {
             if (rs.cone_buf_read) |cone| {
-                if (cone.valid) {
+                if (cone.valid and rs.fixed_point) {
+                    raster_fixed.drawConeFixed(&rs.fixed, cone, rs.light_pos, rs.spot_dir, .{ .x_min = xs.lo, .x_max = xs.hi, .y_min = ys.lo, .y_max = ys.hi });
+                } else if (cone.valid) {
                     draw.drawSpotlightConeStrip(rs.pixels.?, rs.pitch, rs.depth_buffer.?, rs.screen_width, rs.screen_height, rs.format.?, cone, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, xs.lo, xs.hi, ys.lo, ys.hi);
                 }
             }
@@ -308,6 +320,10 @@ const Frame = struct {
     fn drawShadowTri(self: *Frame, ref: TriRef, x_min: i32, x_max: i32, y_min: i32, y_max: i32) void {
         const rs = self.rs;
         const tri = &rs.triangle_pools[ref.worker()].shadow.items[ref.index()];
+        if (rs.fixed_point) {
+            raster_fixed.drawShadowTriangleFixed(rs.shadow_depth_write.?, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, .{ .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max }, tri.screendoor_mask);
+            return;
+        }
         shadow.drawShadowTriangleStrip(rs.shadow_depth_write.?, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask);
     }
 };

@@ -9,7 +9,6 @@ import "core:sync"
 
 // FMA helpers: Odin has no fast-math mode, so fuse interpolation chains explicitly.
 // wasm has no FMA instruction (fused_mul_add -> fmaf libcall), so use plain mul+add there.
-@(private="file")
 fma4 :: #force_inline proc(a, b, c: simd.f32x4) -> simd.f32x4 {
 	when IS_WASM {
 		return a * b + c
@@ -191,7 +190,30 @@ clip_line_to_rect :: #force_inline proc(x0, y0, x1, y1, xmin, ymin, xmax, ymax: 
 	return t0, t1, true
 }
 
-draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, x0_in, y0_in: i32, z0_in: f32, x1_in, y1_in: i32, z1_in: f32, color: u32, w, h: i32) {
+// Depth buffer as seen by the overlays main draws after raster: NDC float from
+// the float32 path, or 16-bit linear eye depth from the fixed-point path.
+Depth_View :: struct {
+	ndc:             [^]f32,
+	linear:          [^]u16,
+	p22, p23, scale: f32, // projection terms, steps per unit
+}
+// Eye depth in buffer steps from NDC z: z = -p22 + p23 / depth.
+@(private="file")
+depth_view_steps :: #force_inline proc(d: ^Depth_View, z: f32) -> f32 { return d.scale * d.p23 / (z + d.p22) }
+@(private="file")
+depth_view_passes :: #force_inline proc(d: ^Depth_View, i: i32, z: f32) -> bool {
+	return d.linear != nil ? depth_view_steps(d, z) < f32(d.linear[i]) : z < d.ndc[i]
+}
+@(private="file")
+depth_view_write :: #force_inline proc(d: ^Depth_View, i: i32, z: f32) {
+	if d.linear != nil {
+		d.linear[i] = u16(min(depth_view_steps(d, z), 65534.0))
+	} else {
+		d.ndc[i] = z
+	}
+}
+
+draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth: ^Depth_View, x0_in, y0_in: i32, z0_in: f32, x1_in, y1_in: i32, z1_in: f32, color: u32, w, h: i32) {
 	x0, y0, z0 := x0_in, y0_in, z0_in
 	x1, y1, z1 := x1_in, y1_in, z1_in
 	{
@@ -210,9 +232,9 @@ draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, x0_in, 
 	dz: f32 = steps > 0 ? (z1 - z0) / f32(steps) : 0
 	for {
 		idx := y0 * w + x0
-		if z < depth_buffer[idx] {
+		if depth_view_passes(depth, idx, z) {
 			draw_pixel(pixels, pitch, x0, y0, color, w, h)
-			depth_buffer[idx] = z
+			depth_view_write(depth, idx, z)
 		}
 		if x0 == x1 && y0 == y1 do break
 		e2 := 2 * err
@@ -223,7 +245,7 @@ draw_line_depth :: proc(pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, x0_in, 
 }
 
 draw_lit_shadowed_line_depth :: proc(
-	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32,
+	pixels: [^]u8, pitch: i32, depth: ^Depth_View,
 	x0_in, y0_in: i32, z0_in: f32, p0_eye_in: Vec3, inv_w0_in: f32,
 	x1_in, y1_in: i32, z1_in: f32, p1_eye_in: Vec3, inv_w1_in: f32,
 	w, h: i32, format: ^Pixel_Format,
@@ -263,7 +285,7 @@ draw_lit_shadowed_line_depth :: proc(
 
 	for {
 		idx := y0 * w + x0
-		if z < depth_buffer[idx] {
+		if depth_view_passes(depth, idx, z) {
 			t := f32(step) * inv_steps
 			a := 1.0 - t
 			inv_w := inv_w0 * a + inv_w1 * t
@@ -285,7 +307,7 @@ draw_lit_shadowed_line_depth :: proc(
 			illum := min(1.0, 0.35 + direct * visibility)
 			row_pixels := draw_row_pixels(pixels, pitch, y0)
 			row_pixels[x0] = pack_rgb_fast(format, u8(255.0 * illum), u8(255.0 * illum), 0)
-			depth_buffer[idx] = z
+			depth_view_write(depth, idx, z)
 		}
 		if x0 == x1 && y0 == y1 do break
 		e2 := 2 * err
@@ -296,7 +318,7 @@ draw_lit_shadowed_line_depth :: proc(
 	}
 }
 
-draw_spotlight_luminaire :: proc(pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, screen_width, screen_height: i32, format: ^Pixel_Format, projection: ^Mat4, light_pos: Vec3) {
+draw_spotlight_luminaire :: proc(pixels: [^]u8, pitch: i32, depth: ^Depth_View, screen_width, screen_height: i32, format: ^Pixel_Format, projection: ^Mat4, light_pos: Vec3) {
 	lx, ly, lz, light_ok := project_eye_point(projection, light_pos, screen_width, screen_height)
 	if !light_ok do return
 
@@ -316,7 +338,7 @@ draw_spotlight_luminaire :: proc(pixels: [^]u8, pitch: i32, depth_buffer: [^]f32
 		dy := f32(y) + 0.5 - ly
 		for x in x_min ..= x_max {
 			idx := y * screen_width + x
-			if lz >= depth_buffer[idx] do continue
+			if !depth_view_passes(depth, idx, lz) do continue
 			dx := f32(x) + 0.5 - lx
 			d2 := dx * dx + dy * dy
 			if d2 > disk_radius * disk_radius do continue
@@ -450,6 +472,98 @@ shade_lit_fragment :: #force_inline proc(ctx: ^Lit_Ctx, row_pixels: [^]Pixel32, 
 	}
 }
 
+// Texture level and anisotropic tap axis (in uv) chosen per triangle per tile.
+Texture_Footprint :: struct {
+	level:          ^Packed_Texture_Level,
+	axis_u, axis_v: f32,
+	taps:           i32,
+}
+
+// Mip level + anisotropic tap axis for the part of a triangle inside one tile.
+// Shared by the float and fixed-point back ends so both sample identically.
+select_texture_footprint :: proc(texture: ^Packed_Texture, setup: ^Raster_Triangle_Setup, v0, v1, v2: ^Vertex_Varyings, x_min, x_max, y_min, y_max: i32) -> Texture_Footprint {
+	fp := Texture_Footprint{taps = 1}
+	A0, B0 := setup.A0, setup.B0
+	A1, B1 := setup.A1, setup.B1
+	A2, B2 := setup.A2, setup.B2
+	uw0, uw1, uw2 := setup.uw0, setup.uw1, setup.uw2
+	v0_w, v1_w, v2_w := setup.v0_w, setup.v1_w, setup.v2_w
+	base := &texture.levels[0]
+	mip_level: i32 = 0
+	// Perspective-correct texture footprint, evaluated in tile-local space.
+	// u(x,y) = Un/Wd with the premultiplied numerator and 1/w denominator both
+	// linear in screen (x,y); the Jacobian is taken by the quotient rule at the
+	// tile-center so a large receding triangle's LOD tracks depth instead of
+	// one whole-triangle footprint. (See the C++ port for the derivation.)
+	iw0, iw1, iw2 := v0.inv_w, v1.inv_w, v2.inv_w
+	un_dx := uw0 * A0 + uw1 * A1 + uw2 * A2
+	un_dy := uw0 * B0 + uw1 * B1 + uw2 * B2
+	vn_dx := v0_w * A0 + v1_w * A1 + v2_w * A2
+	vn_dy := v0_w * B0 + v1_w * B1 + v2_w * B2
+	wd_dx := iw0 * A0 + iw1 * A1 + iw2 * A2
+	wd_dy := iw0 * B0 + iw1 * B1 + iw2 * B2
+	xc := 0.5 * f32(x_min + x_max)
+	yc := 0.5 * f32(y_min + y_max)
+	wc0 := A0 * xc + B0 * yc + setup.K0
+	wc1 := A1 * xc + B1 * yc + setup.K1
+	wc2 := A2 * xc + B2 * yc + setup.K2
+	wd_c := iw0 * wc0 + iw1 * wc1 + iw2 * wc2
+	major, minor: f32 = 1.0, 1.0
+	major_vec_u, major_vec_v: f32 = 0.0, 0.0
+	if math.abs(wd_c) > 0.000001 {
+		inv_wd_c := 1.0 / wd_c
+		bw := f32(base.w); bh := f32(base.h)
+		uc := (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c
+		vc := (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c
+		// Cap the texel rates so squaring them twice below stays finite: a
+		// grazing triangle with 1/w near 0 at the tile center reaches +inf
+		// otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+		MAX_RATE :: f32(1.0e6)
+		du_dx := clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
+		du_dy := clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
+		dv_dx := clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
+		dv_dy := clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
+		a := du_dx * du_dx + du_dy * du_dy
+		b := du_dx * dv_dx + du_dy * dv_dy
+		c := dv_dx * dv_dx + dv_dy * dv_dy
+		trace := a + c
+		disc := math.sqrt(max(0.0, (a - c) * (a - c) + 4.0 * b * b))
+		lambda_major := max(0.0, 0.5 * (trace + disc))
+		lambda_minor := max(0.0, 0.5 * (trace - disc))
+		major = math.sqrt(lambda_major)
+		minor = math.sqrt(lambda_minor)
+		if math.abs(b) > 0.000001 {
+			major_vec_u = b; major_vec_v = lambda_major - a
+		} else if a >= c {
+			major_vec_u = 1.0; major_vec_v = 0.0
+		} else {
+			major_vec_u = 0.0; major_vec_v = 1.0
+		}
+		vec_len := math.sqrt(major_vec_u * major_vec_u + major_vec_v * major_vec_v)
+		if vec_len > 0.000001 {
+			major_vec_u /= vec_len; major_vec_v /= vec_len
+		}
+	}
+	lod_footprint := major
+	if major > 1.0 && minor > 0.0 {
+		aniso := major / max(minor, 0.0001)
+		if aniso > 1.5 {
+			filtered_major := min(major, max(minor, 1.0) * 4.0)
+			lod_footprint = max(minor, 1.0)
+			fp.taps = min(4, max(2, i32(math.ceil(filtered_major / lod_footprint))))
+			fp.axis_u = major_vec_u * filtered_major / f32(base.w)
+			fp.axis_v = major_vec_v * filtered_major / f32(base.h)
+		}
+	}
+	if lod_footprint > 1.0 {
+		// floor(log2(f) + 0.5) is the exponent of f * sqrt(2). Finite: see MAX_RATE.
+		exponent := i32(transmute(u32)(lod_footprint * 1.41421356) >> 23) - 127
+		mip_level = min(exponent, i32(len(texture.levels)) - 1)
+	}
+	fp.level = &texture.levels[mip_level]
+	return fp
+}
+
 draw_triangle_barycentric_strip :: proc(
 	pixels: [^]u8, pitch: i32, depth_buffer: [^]f32, normal_buffer, linear_z: [^]f32,
 	screen_width, screen_height: i32,
@@ -511,80 +625,11 @@ draw_triangle_barycentric_strip :: proc(
 	aniso_axis_u, aniso_axis_v: f32 = 0.0, 0.0
 	aniso_taps: i32 = 1
 	if has_texture {
-		base := &texture.levels[0]
-		mip_level: i32 = 0
-		// Perspective-correct texture footprint, evaluated in tile-local space.
-		// u(x,y) = Un/Wd with the premultiplied numerator and 1/w denominator both
-		// linear in screen (x,y); the Jacobian is taken by the quotient rule at the
-		// tile-center so a large receding triangle's LOD tracks depth instead of
-		// one whole-triangle footprint. (See the C++ port for the derivation.)
-		iw0, iw1, iw2 := v0.inv_w, v1.inv_w, v2.inv_w
-		un_dx := uw0 * A0 + uw1 * A1 + uw2 * A2
-		un_dy := uw0 * B0 + uw1 * B1 + uw2 * B2
-		vn_dx := v0_w * A0 + v1_w * A1 + v2_w * A2
-		vn_dy := v0_w * B0 + v1_w * B1 + v2_w * B2
-		wd_dx := iw0 * A0 + iw1 * A1 + iw2 * A2
-		wd_dy := iw0 * B0 + iw1 * B1 + iw2 * B2
-		xc := 0.5 * f32(x_min + x_max)
-		yc := 0.5 * f32(y_min + y_max)
-		wc0 := A0 * xc + B0 * yc + setup.K0
-		wc1 := A1 * xc + B1 * yc + setup.K1
-		wc2 := A2 * xc + B2 * yc + setup.K2
-		wd_c := iw0 * wc0 + iw1 * wc1 + iw2 * wc2
-		major, minor: f32 = 1.0, 1.0
-		major_vec_u, major_vec_v: f32 = 0.0, 0.0
-		if math.abs(wd_c) > 0.000001 {
-			inv_wd_c := 1.0 / wd_c
-			bw := f32(base.w); bh := f32(base.h)
-			uc := (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c
-			vc := (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c
-			// Cap the texel rates so squaring them twice below stays finite: a
-			// grazing triangle with 1/w near 0 at the tile center reaches +inf
-			// otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
-			MAX_RATE :: f32(1.0e6)
-			du_dx := clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
-			du_dy := clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -MAX_RATE, MAX_RATE)
-			dv_dx := clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
-			dv_dy := clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -MAX_RATE, MAX_RATE)
-			a := du_dx * du_dx + du_dy * du_dy
-			b := du_dx * dv_dx + du_dy * dv_dy
-			c := dv_dx * dv_dx + dv_dy * dv_dy
-			trace := a + c
-			disc := math.sqrt(max(0.0, (a - c) * (a - c) + 4.0 * b * b))
-			lambda_major := max(0.0, 0.5 * (trace + disc))
-			lambda_minor := max(0.0, 0.5 * (trace - disc))
-			major = math.sqrt(lambda_major)
-			minor = math.sqrt(lambda_minor)
-			if math.abs(b) > 0.000001 {
-				major_vec_u = b; major_vec_v = lambda_major - a
-			} else if a >= c {
-				major_vec_u = 1.0; major_vec_v = 0.0
-			} else {
-				major_vec_u = 0.0; major_vec_v = 1.0
-			}
-			vec_len := math.sqrt(major_vec_u * major_vec_u + major_vec_v * major_vec_v)
-			if vec_len > 0.000001 {
-				major_vec_u /= vec_len; major_vec_v /= vec_len
-			}
-		}
-		lod_footprint := major
-		if major > 1.0 && minor > 0.0 {
-			aniso := major / max(minor, 0.0001)
-			if aniso > 1.5 {
-				filtered_major := min(major, max(minor, 1.0) * 4.0)
-				lod_footprint = max(minor, 1.0)
-				aniso_taps = min(4, max(2, i32(math.ceil(filtered_major / lod_footprint))))
-				aniso_axis_u = major_vec_u * filtered_major / f32(base.w)
-				aniso_axis_v = major_vec_v * filtered_major / f32(base.h)
-			}
-		}
-		if lod_footprint > 1.0 {
-			// Clamp in float, then convert: an out-of-range i32() is INT_MIN on
-			// x86 but saturates on ARM, so an int-side clamp alone is not portable.
-			max_level := f32(len(texture.levels) - 1)
-			mip_level = i32(min(math.log2(lod_footprint) + 0.5, max_level))
-		}
-		tex_level = &texture.levels[mip_level]
+		fp := select_texture_footprint(texture, setup, v0, v1, v2, x_min, x_max, y_min, y_max)
+		tex_level = fp.level
+		aniso_axis_u = fp.axis_u
+		aniso_axis_v = fp.axis_v
+		aniso_taps = fp.taps
 	}
 
 	ctx := Lit_Ctx{

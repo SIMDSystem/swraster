@@ -19,6 +19,7 @@ Raster_Frame :: struct {
 	hard_barrier: b32,
 	X, R:         i32,
 	total_cs_tiles, total_lum_tiles: i32,
+	fixed_light:  Fixed_Lighting,
 }
 
 raster_advance_pass_to :: proc(next: i32) {
@@ -49,6 +50,10 @@ raster_cs_tile_rect :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) -> (
 raster_draw_color_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, depth_write: bool, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
 	tri := &rs.triangle_pools[tri_ref_worker(ref)].rgb[tri_ref_index(ref)]
+	if rs.fixed_point {
+		draw_triangle_fixed(&rs.fixed, &frame.fixed_light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tri.texture, x_min, x_max, y_min, y_max, depth_write)
+		return
+	}
 	draw_triangle_barycentric_strip(
 		rs.pixels, rs.pitch, rs.depth_buffer, rs.normal_buffer, rs.linear_z,
 		rs.screen_width, rs.screen_height, &tri.v0, &tri.v1, &tri.v2, rs.format, tri.texture,
@@ -79,6 +84,10 @@ raster_do_color_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) {
 		}
 		row_base := int(yu*sw + xmu)
 		row_end := int(yu*sw + xMu + 1)
+		if rs.fixed_point {
+			for i in row_base ..< row_end do rs.fixed.depth[i] = FIXED_DEPTH_SKY
+			continue
+		}
 		for i in row_base ..< row_end {
 			depth[i] = 1.0
 			linz[i] = LINEAR_Z_SKY
@@ -140,7 +149,9 @@ raster_do_ssao_tile :: proc(frame: ^Raster_Frame, tile_col, strip_idx: i32) {
 	c0 := thread_cpu_ns()
 	x_min, x_max, y_min, y_max := raster_cs_tile_rect(frame, tile_col, strip_idx)
 	rs := frame.rs
-	if ENABLE_SSAO {
+	if ENABLE_SSAO && rs.fixed_point {
+		apply_ssao_fixed(&rs.fixed, x_min, x_max, y_min, y_max, rs.frame_index, rs.projection.m[0][0], rs.projection.m[1][1])
+	} else if ENABLE_SSAO {
 		apply_ssao_strip(rs.pixels, rs.pitch, rs.linear_z, rs.normal_buffer, rs.screen_width, rs.screen_height, rs.format, x_min, x_max, y_min, y_max, rs.frame_index, rs.projection.m[0][0], rs.projection.m[1][1])
 	}
 	c1 := thread_cpu_ns()
@@ -154,7 +165,11 @@ raster_do_lum_tile :: proc(frame: ^Raster_Frame, tile_col, fstrip: i32) {
 	x_min, x_max := tile_span(rs.screen_width, frame.X, tile_col)
 	y_min, y_max := tile_span(rs.screen_height, frame.R * 2, fstrip)
 	if rs.use_spotlight && rs.cone_buf_read != nil && rs.cone_buf_read.valid {
-		draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer, rs.screen_width, rs.screen_height, rs.format, rs.cone_buf_read, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, x_min, x_max, y_min, y_max)
+		if rs.fixed_point {
+			draw_cone_fixed(&rs.fixed, rs.cone_buf_read, rs.light_pos, rs.spot_dir, x_min, x_max, y_min, y_max)
+		} else {
+			draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer, rs.screen_width, rs.screen_height, rs.format, rs.cone_buf_read, rs.light_pos, rs.spot_dir, rs.spot_outer_cos, x_min, x_max, y_min, y_max)
+		}
 	}
 	c1 := thread_cpu_ns()
 	profiler_record_raster(frame.ctx.profiler, frame.worker_id, t0, perf_counter(), c1 > c0 ? c1 - c0 : 0, u8(Raster_Job_Mode.Luminaire))
@@ -241,6 +256,10 @@ raster_ssao_drain :: proc(frame: ^Raster_Frame) {
 raster_draw_shadow_tri :: proc(frame: ^Raster_Frame, ref: Tri_Ref, x_min, x_max, y_min, y_max: i32) {
 	rs := frame.rs
 	tri := &rs.triangle_pools[tri_ref_worker(ref)].shadow[tri_ref_index(ref)]
+	if rs.fixed_point {
+		draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
+		return
+	}
 	draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size, &tri.v0, &tri.v1, &tri.v2, x_min, x_max, y_min, y_max, tri.screendoor_mask)
 }
 
@@ -312,6 +331,11 @@ raster_worker_frame :: proc(worker_id: i32, ctx: ^Renderer_Context, shadow_only:
 	frame := Raster_Frame{
 		ctx = ctx, rs = rs, worker_id = worker_id, hard_barrier = hard_barrier,
 		X = X, R = R, total_cs_tiles = R * X, total_lum_tiles = (R * 2) * X,
+		fixed_light = {
+			light_dir = rs.light_dir, light_pos = rs.light_pos, spot_dir = rs.spot_dir,
+			use_spotlight = rs.use_spotlight, spot_inner_cos = rs.spot_inner_cos, spot_outer_cos = rs.spot_outer_cos,
+			shadow_depth = rs.shadow_depth, shadow_size = rs.shadow_size,
+		},
 	}
 
 	for sync.atomic_load_explicit(&pool_threads_running, .Relaxed) {

@@ -10,6 +10,7 @@ const pixel = @import("pixel.zig");
 const tex = @import("texture.zig");
 const geom = @import("geometry.zig");
 const threading = @import("threading.zig");
+const raster_fixed = @import("raster_fixed.zig");
 const buffers = @import("render_buffers.zig");
 const physics_setup = @import("physics_setup.zig");
 const physics_pipeline = @import("physics_pipeline.zig");
@@ -136,6 +137,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     threading.initThreadCounts();
     const args = try init.args.toSlice(alloc);
     defer alloc.free(args);
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--float32")) threading.raster_fixed_point.store(false, .monotonic);
+    }
     var thread_perf = threading.makeThreadPerfSearch(args);
     threading.active_tl_job_thread_count = config.NUM_TL_THREADS;
     threading.active_raster_job_thread_count = config.NUM_RASTER_THREADS;
@@ -364,9 +368,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var depth_buffer: std.ArrayList(f32) = .empty;
     var normal_buffer: std.ArrayList(f32) = .empty;
     var linear_z_buffer: std.ArrayList(f32) = .empty;
+    var fixed_depth_buffer: std.ArrayList(u16) = .empty;
+    var fixed_normal_buffer: std.ArrayList(i16) = .empty;
     try depth_buffer.appendNTimes(alloc, 0.0, @intCast(screen_width * screen_height));
     try normal_buffer.appendNTimes(alloc, 0.0, @intCast(screen_width * screen_height * 3));
     try linear_z_buffer.appendNTimes(alloc, 0.0, @intCast(screen_width * screen_height));
+    try fixed_depth_buffer.appendNTimes(alloc, raster_fixed.FIXED_DEPTH_SKY, @intCast(screen_width * screen_height));
+    try fixed_normal_buffer.appendNTimes(alloc, 0, @intCast(screen_width * screen_height * 3));
     var shadow_depth_buffers: [2]std.ArrayList(ShadowDepth) = .{ .empty, .empty };
     for (&shadow_depth_buffers) |*buf| {
         try buf.appendNTimes(alloc, 0, @intCast(config.SHADOW_MAP_SIZE * config.SHADOW_MAP_SIZE));
@@ -417,6 +425,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .depth_buffer = &depth_buffer,
         .normal_buffer = &normal_buffer,
         .linear_z_buffer = &linear_z_buffer,
+        .fixed_depth_buffer = &fixed_depth_buffer,
+        .fixed_normal_buffer = &fixed_normal_buffer,
 
         .tl_shared = &tl_shared,
         .tl_thread_outputs = &tl_thread_outputs,

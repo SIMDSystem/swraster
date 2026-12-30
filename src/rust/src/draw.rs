@@ -26,16 +26,16 @@ type ShadowDepth = u16;
 
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
-struct F32x4(float32x4_t);
+pub(crate) struct F32x4(pub(crate) float32x4_t);
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy)]
-struct F32x4(v128);
+pub(crate) struct F32x4(pub(crate) v128);
 
 #[cfg(target_arch = "aarch64")]
 impl F32x4 {
     #[inline(always)]
-    unsafe fn splat(v: f32) -> Self {
+    pub(crate) unsafe fn splat(v: f32) -> Self {
         unsafe {
             Self(vdupq_n_f32(v))
         }
@@ -48,7 +48,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn from_array(v: [f32; 4]) -> Self {
+    pub(crate) unsafe fn from_array(v: [f32; 4]) -> Self {
         unsafe {
             Self(vld1q_f32(v.as_ptr()))
         }
@@ -66,7 +66,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn to_array(self) -> [f32; 4] {
+    pub(crate) unsafe fn to_array(self) -> [f32; 4] {
         unsafe {
             let mut out = [0.0f32; 4];
             vst1q_f32(out.as_mut_ptr(), self.0);
@@ -80,13 +80,13 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn min(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn min(self, rhs: Self) -> Self {
         unsafe {
             Self(vminq_f32(self.0, rhs.0))
         }
     }
     #[inline(always)]
-    unsafe fn max(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn max(self, rhs: Self) -> Self {
         unsafe {
             Self(vmaxq_f32(self.0, rhs.0))
         }
@@ -95,7 +95,7 @@ impl F32x4 {
     /// vector and scalar forms read identically (the old self+a*b `fma` order
     /// inverted std and caused two real shading bugs).
     #[inline(always)]
-    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+    pub(crate) unsafe fn mul_add(self, a: Self, b: Self) -> Self {
         unsafe {
             Self(vfmaq_f32(b.0, self.0, a.0))
         }
@@ -119,7 +119,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn gt(self, rhs: Self) -> Mask4 {
+    pub(crate) unsafe fn gt(self, rhs: Self) -> Mask4 {
         unsafe {
             Mask4(vcgtq_f32(self.0, rhs.0))
         }
@@ -128,7 +128,7 @@ impl F32x4 {
     /// scalar `fast_rsqrt` on NEON. vrsqrtsq_f32(a,b) = (3 - a*b)/2, so
     /// e * vrsqrtsq(x*e, e) = e * (1.5 - 0.5*x*e^2).
     #[inline(always)]
-    unsafe fn rsqrt(self) -> Self {
+    pub(crate) unsafe fn rsqrt(self) -> Self {
         unsafe {
             let e = vrsqrteq_f32(self.0);
             Self(vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(self.0, e), e)))
@@ -144,7 +144,7 @@ impl F32x4 {
 
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
-struct Mask4(uint32x4_t);
+pub(crate) struct Mask4(uint32x4_t);
 
 #[cfg(target_arch = "aarch64")]
 impl Mask4 {
@@ -161,7 +161,7 @@ impl Mask4 {
         }
     }
     #[inline(always)]
-    unsafe fn any(self) -> bool {
+    pub(crate) unsafe fn any(self) -> bool {
         unsafe {
             vmaxvq_u32(self.0) != 0
         }
@@ -185,7 +185,7 @@ impl Mask4 {
 #[cfg(target_arch = "wasm32")]
 impl F32x4 {
     #[inline(always)]
-    unsafe fn splat(v: f32) -> Self {
+    pub(crate) unsafe fn splat(v: f32) -> Self {
         unsafe {
             Self(f32x4_splat(v))
         }
@@ -198,7 +198,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn from_array(v: [f32; 4]) -> Self {
+    pub(crate) unsafe fn from_array(v: [f32; 4]) -> Self {
         unsafe {
             Self(v128_load(v.as_ptr().cast::<v128>()))
         }
@@ -216,7 +216,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn to_array(self) -> [f32; 4] {
+    pub(crate) unsafe fn to_array(self) -> [f32; 4] {
         unsafe {
             let mut out = [0.0f32; 4];
             v128_store(out.as_mut_ptr().cast::<v128>(), self.0);
@@ -232,13 +232,13 @@ impl F32x4 {
     // pmin/pmax, not NaN-correct min/max: the NaN-correct forms expand to ~10
     // instructions on x86 hosts vs a single minps. Our lanes are never NaN.
     #[inline(always)]
-    unsafe fn min(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn min(self, rhs: Self) -> Self {
         unsafe {
             Self(f32x4_pmin(self.0, rhs.0))
         }
     }
     #[inline(always)]
-    unsafe fn max(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn max(self, rhs: Self) -> Self {
         unsafe {
             Self(f32x4_pmax(self.0, rhs.0))
         }
@@ -246,7 +246,7 @@ impl F32x4 {
     /// self*a + b — std f32::mul_add argument order (see the NEON impl note).
     /// No FMA instruction in baseline wasm SIMD; plain mul+add.
     #[inline(always)]
-    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+    pub(crate) unsafe fn mul_add(self, a: Self, b: Self) -> Self {
         unsafe {
             Self(f32x4_add(f32x4_mul(self.0, a.0), b.0))
         }
@@ -270,7 +270,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn gt(self, rhs: Self) -> Mask4 {
+    pub(crate) unsafe fn gt(self, rhs: Self) -> Mask4 {
         unsafe {
             Mask4(f32x4_gt(self.0, rhs.0))
         }
@@ -278,7 +278,7 @@ impl F32x4 {
     /// Reciprocal sqrt. wasm SIMD has no rsqrt op; use exact 1/sqrt to match the
     /// scalar `fast_rsqrt` on wasm (which is also exact there).
     #[inline(always)]
-    unsafe fn rsqrt(self) -> Self {
+    pub(crate) unsafe fn rsqrt(self) -> Self {
         unsafe {
             Self(f32x4_div(f32x4_splat(1.0), f32x4_sqrt(self.0)))
         }
@@ -296,7 +296,7 @@ impl F32x4 {
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy)]
-struct Mask4(v128);
+pub(crate) struct Mask4(v128);
 
 #[cfg(target_arch = "wasm32")]
 impl Mask4 {
@@ -313,7 +313,7 @@ impl Mask4 {
         }
     }
     #[inline(always)]
-    unsafe fn any(self) -> bool {
+    pub(crate) unsafe fn any(self) -> bool {
         unsafe {
             v128_any_true(self.0)
         }
@@ -339,12 +339,12 @@ impl Mask4 {
 // intrinsics' features are baseline and need no runtime dispatch.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-struct F32x4(__m128);
+pub(crate) struct F32x4(pub(crate) __m128);
 
 #[cfg(target_arch = "x86_64")]
 impl F32x4 {
     #[inline(always)]
-    unsafe fn splat(v: f32) -> Self {
+    pub(crate) unsafe fn splat(v: f32) -> Self {
         unsafe { Self(_mm_set1_ps(v)) }
     }
     #[inline(always)]
@@ -352,7 +352,7 @@ impl F32x4 {
         unsafe { Self(_mm_setr_ps(0.0, 1.0, 2.0, 3.0)) }
     }
     #[inline(always)]
-    unsafe fn from_array(v: [f32; 4]) -> Self {
+    pub(crate) unsafe fn from_array(v: [f32; 4]) -> Self {
         unsafe { Self(_mm_loadu_ps(v.as_ptr())) }
     }
     #[inline(always)]
@@ -364,7 +364,7 @@ impl F32x4 {
         unsafe { _mm_storeu_ps(p, self.0) }
     }
     #[inline(always)]
-    unsafe fn to_array(self) -> [f32; 4] {
+    pub(crate) unsafe fn to_array(self) -> [f32; 4] {
         unsafe {
             let mut out = [0.0f32; 4];
             _mm_storeu_ps(out.as_mut_ptr(), self.0);
@@ -376,16 +376,16 @@ impl F32x4 {
         unsafe { Self(_mm_andnot_ps(_mm_set1_ps(-0.0), self.0)) }
     }
     #[inline(always)]
-    unsafe fn min(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn min(self, rhs: Self) -> Self {
         unsafe { Self(_mm_min_ps(self.0, rhs.0)) }
     }
     #[inline(always)]
-    unsafe fn max(self, rhs: Self) -> Self {
+    pub(crate) unsafe fn max(self, rhs: Self) -> Self {
         unsafe { Self(_mm_max_ps(self.0, rhs.0)) }
     }
     /// self*a + b, fused (FMA3); std's f32::mul_add argument order.
     #[inline(always)]
-    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+    pub(crate) unsafe fn mul_add(self, a: Self, b: Self) -> Self {
         unsafe { Self(_mm_fmadd_ps(self.0, a.0, b.0)) }
     }
     #[inline(always)]
@@ -401,13 +401,13 @@ impl F32x4 {
         unsafe { Mask4(_mm_cmpge_ps(self.0, rhs.0)) }
     }
     #[inline(always)]
-    unsafe fn gt(self, rhs: Self) -> Mask4 {
+    pub(crate) unsafe fn gt(self, rhs: Self) -> Mask4 {
         unsafe { Mask4(_mm_cmpgt_ps(self.0, rhs.0)) }
     }
     /// rsqrtps estimate (~12-bit) + one Newton-Raphson step (~23-bit), the same
     /// estimate-plus-refinement as the NEON impl: e * (1.5 - 0.5*x*e*e).
     #[inline(always)]
-    unsafe fn rsqrt(self) -> Self {
+    pub(crate) unsafe fn rsqrt(self) -> Self {
         unsafe {
             let e = _mm_rsqrt_ps(self.0);
             let half_x_e2 = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5), self.0), _mm_mul_ps(e, e));
@@ -427,7 +427,7 @@ impl F32x4 {
 // for the lane in any() and blendv, as vmaxvq/bitselect do on NEON/wasm.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-struct Mask4(__m128);
+pub(crate) struct Mask4(__m128);
 
 #[cfg(target_arch = "x86_64")]
 impl Mask4 {
@@ -440,7 +440,7 @@ impl Mask4 {
         unsafe { Self(_mm_xor_ps(self.0, _mm_castsi128_ps(_mm_set1_epi32(-1)))) }
     }
     #[inline(always)]
-    unsafe fn any(self) -> bool {
+    pub(crate) unsafe fn any(self) -> bool {
         unsafe { _mm_movemask_ps(self.0) != 0 }
     }
     #[inline(always)]
@@ -677,6 +677,38 @@ pub enum TriangleShader {
     LuminaireCone,
 }
 
+/// Depth buffer as seen by the overlays drawn after raster: NDC float from the
+/// float32 path, or 16-bit linear eye depth from the fixed-point path.
+#[derive(Clone, Copy)]
+pub enum DepthView {
+    Ndc(*mut f32),
+    /// Projection terms, and buffer steps per unit.
+    Linear { depth: *mut u16, p22: f32, p23: f32, scale: f32 },
+}
+impl DepthView {
+    #[inline]
+    unsafe fn passes(self, i: usize, z: f32) -> bool {
+        unsafe {
+            match self {
+                DepthView::Ndc(depth) => z < *depth.add(i),
+                // Eye depth from NDC z: z = -p22 + p23 / depth.
+                DepthView::Linear { depth, p22, p23, scale } => scale * p23 / (z + p22) < *depth.add(i) as f32,
+            }
+        }
+    }
+    #[inline]
+    unsafe fn write(self, i: usize, z: f32) {
+        unsafe {
+            match self {
+                DepthView::Ndc(depth) => *depth.add(i) = z,
+                DepthView::Linear { depth, p22, p23, scale } => {
+                    *depth.add(i) = (scale * p23 / (z + p22)).min(65534.0) as u16;
+                }
+            }
+        }
+    }
+}
+
 /// Runtime toggle (Q key) to force the scalar single-pixel path for A/B perf
 /// comparison against the 4-wide quad path.
 pub static QUAD_PATH_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -892,7 +924,7 @@ pub fn clip_line_to_rect(
 pub unsafe fn draw_line_depth(
     pixels: *mut u32,
     pitch: i32,
-    depth_buffer: *mut f32,
+    depth: DepthView,
     x0_in: i32,
     y0_in: i32,
     z0_in: f32,
@@ -942,9 +974,9 @@ pub unsafe fn draw_line_depth(
         let dz = if steps > 0 { (z1 - z0) / steps as f32 } else { 0.0 };
         loop {
             let idx = (y0 * w + x0) as usize;
-            if z < *depth_buffer.add(idx) {
+            if depth.passes(idx, z) {
                 draw_pixel(pixels, pitch, x0, y0, color, w, h);
-                *depth_buffer.add(idx) = z;
+                depth.write(idx, z);
             }
             if x0 == x1 && y0 == y1 {
                 break;
@@ -966,7 +998,7 @@ pub unsafe fn draw_line_depth(
 pub unsafe fn draw_lit_shadowed_line_depth(
     pixels: *mut u32,
     pitch: i32,
-    depth_buffer: *mut f32,
+    depth: DepthView,
     x0_in: i32,
     y0_in: i32,
     z0_in: f32,
@@ -1047,7 +1079,7 @@ pub unsafe fn draw_lit_shadowed_line_depth(
 
         loop {
             let idx = (y0 * w + x0) as usize;
-            if z < *depth_buffer.add(idx) {
+            if depth.passes(idx, z) {
                 let t = step as f32 * inv_steps;
                 let a = 1.0 - t;
                 let inv_w = inv_w0 * a + inv_w1 * t;
@@ -1074,7 +1106,7 @@ pub unsafe fn draw_lit_shadowed_line_depth(
                 let row_pixels = pixels.add((y0 * pitch) as usize);
                 *row_pixels.add(x0 as usize) =
                     pixel::pack_rgb_fast(format, (255.0 * illum) as u8, (255.0 * illum) as u8, 0);
-                *depth_buffer.add(idx) = z;
+                depth.write(idx, z);
             }
             if x0 == x1 && y0 == y1 {
                 break;
@@ -1097,7 +1129,7 @@ pub unsafe fn draw_lit_shadowed_line_depth(
 pub unsafe fn draw_spotlight_luminaire(
     pixels: *mut u32,
     pitch: i32,
-    depth_buffer: *mut f32,
+    depth: DepthView,
     screen_width: i32,
     screen_height: i32,
     format: &PixelFormat,
@@ -1137,7 +1169,7 @@ pub unsafe fn draw_spotlight_luminaire(
             let mut x = x_min;
             while x <= x_max {
                 let idx = (y * screen_width + x) as usize;
-                if lz >= *depth_buffer.add(idx) {
+                if !depth.passes(idx, lz) {
                     x += 1;
                     continue;
                 }
@@ -1179,11 +1211,8 @@ struct LitFrag {
 struct LitCtx<'a> {
     screen_width: i32,
     format: &'a PixelFormat,
-    // Selected mip level; None means untextured (vertex-color) shading.
-    tex_level: Option<&'a PackedTextureLevel>,
-    aniso_axis_u: f32,
-    aniso_axis_v: f32,
-    aniso_taps: i32,
+    // None means untextured (vertex-color) shading.
+    footprint: Option<TextureFootprint<'a>>,
     light_dir: Vec3,
     light_pos: Vec3,
     spot_dir: Vec3,
@@ -1217,14 +1246,14 @@ unsafe fn shade_lit_fragment(
         let mut final_r;
         let mut final_g;
         let mut final_b;
-        if let Some(level) = ctx.tex_level {
+        if let Some(fp) = &ctx.footprint {
             let tc = tex::sample_texture_anisotropic(
-                level,
+                fp.level,
                 u,
                 v,
-                ctx.aniso_axis_u,
-                ctx.aniso_axis_v,
-                ctx.aniso_taps,
+                fp.axis_u,
+                fp.axis_v,
+                fp.taps,
             );
             let tr = (tc >> 16) as u8;
             let tg = (tc >> 8) as u8;
@@ -1375,6 +1404,113 @@ unsafe fn shade_lit_fragment(
     }
 }
 
+/// Texture level and anisotropic tap axis (in uv) chosen per triangle per tile.
+#[derive(Clone, Copy)]
+pub struct TextureFootprint<'a> {
+    pub level: &'a PackedTextureLevel,
+    pub axis_u: f32,
+    pub axis_v: f32,
+    pub taps: i32,
+}
+
+/// Mip level + anisotropic tap axis for the part of a triangle inside one tile.
+/// Shared by the float and fixed-point back ends so both sample identically.
+pub fn select_texture_footprint<'a>(
+    texture: &'a PackedTexture,
+    setup: &RasterTriangleSetup,
+    v0: &VertexVaryings,
+    v1: &VertexVaryings,
+    v2: &VertexVaryings,
+    x_min: i32,
+    x_max: i32,
+    y_min: i32,
+    y_max: i32,
+) -> TextureFootprint<'a> {
+    let base = &texture.levels[0];
+    let mut fp = TextureFootprint { level: base, axis_u: 0.0, axis_v: 0.0, taps: 1 };
+    // Perspective-correct texture footprint, evaluated in tile-local space.
+    // u(x,y) = Un/Wd with the premultiplied numerator and 1/w denominator
+    // both linear in screen (x,y); the Jacobian is taken by the quotient
+    // rule at the tile-center so a large receding triangle's LOD tracks
+    // depth instead of one whole-triangle footprint. (See the C++ port.)
+    let (iw0, iw1, iw2) = (v0.inv_w, v1.inv_w, v2.inv_w);
+    let un_dx = setup.uw0 * setup.a0 + setup.uw1 * setup.a1 + setup.uw2 * setup.a2;
+    let un_dy = setup.uw0 * setup.b0 + setup.uw1 * setup.b1 + setup.uw2 * setup.b2;
+    let vn_dx = setup.v0_w * setup.a0 + setup.v1_w * setup.a1 + setup.v2_w * setup.a2;
+    let vn_dy = setup.v0_w * setup.b0 + setup.v1_w * setup.b1 + setup.v2_w * setup.b2;
+    let wd_dx = iw0 * setup.a0 + iw1 * setup.a1 + iw2 * setup.a2;
+    let wd_dy = iw0 * setup.b0 + iw1 * setup.b1 + iw2 * setup.b2;
+    let xc = 0.5 * (x_min + x_max) as f32;
+    let yc = 0.5 * (y_min + y_max) as f32;
+    let wc0 = setup.a0 * xc + setup.b0 * yc + setup.k0;
+    let wc1 = setup.a1 * xc + setup.b1 * yc + setup.k1;
+    let wc2 = setup.a2 * xc + setup.b2 * yc + setup.k2;
+    let wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
+    let mut major = 1.0f32;
+    let mut minor = 1.0f32;
+    let mut major_vec_u = 0.0f32;
+    let mut major_vec_v = 0.0f32;
+    if wd_c.abs() > 0.000001 {
+        let inv_wd_c = 1.0 / wd_c;
+        let bw = base.w as f32;
+        let bh = base.h as f32;
+        let uc = (setup.uw0 * wc0 + setup.uw1 * wc1 + setup.uw2 * wc2) * inv_wd_c;
+        let vc = (setup.v0_w * wc0 + setup.v1_w * wc1 + setup.v2_w * wc2) * inv_wd_c;
+        // Cap the texel rates so squaring them twice below stays finite: a
+        // grazing triangle with 1/w near 0 at the tile center reaches +inf
+        // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
+        const MAX_RATE: f32 = 1.0e6;
+        let du_dx = ((un_dx - uc * wd_dx) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
+        let du_dy = ((un_dy - uc * wd_dy) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
+        let dv_dx = ((vn_dx - vc * wd_dx) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
+        let dv_dy = ((vn_dy - vc * wd_dy) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
+
+        let a = du_dx * du_dx + du_dy * du_dy;
+        let b = du_dx * dv_dx + du_dy * dv_dy;
+        let c = dv_dx * dv_dx + dv_dy * dv_dy;
+        let trace = a + c;
+        let disc = ((a - c) * (a - c) + 4.0 * b * b).max(0.0).sqrt();
+        let lambda_major = (0.5 * (trace + disc)).max(0.0);
+        let lambda_minor = (0.5 * (trace - disc)).max(0.0);
+        major = lambda_major.sqrt();
+        minor = lambda_minor.sqrt();
+
+        if b.abs() > 0.000001 {
+            major_vec_u = b;
+            major_vec_v = lambda_major - a;
+        } else if a >= c {
+            major_vec_u = 1.0;
+            major_vec_v = 0.0;
+        } else {
+            major_vec_u = 0.0;
+            major_vec_v = 1.0;
+        }
+        let vec_len = (major_vec_u * major_vec_u + major_vec_v * major_vec_v).sqrt();
+        if vec_len > 0.000001 {
+            major_vec_u /= vec_len;
+            major_vec_v /= vec_len;
+        }
+    }
+
+    let mut lod_footprint = major;
+    if major > 1.0 && minor > 0.0 {
+        let aniso = major / minor.max(0.0001);
+        if aniso > 1.5 {
+            let filtered_major = major.min(minor.max(1.0) * 4.0);
+            lod_footprint = minor.max(1.0);
+            fp.taps = ((filtered_major / lod_footprint).ceil() as i32).clamp(2, 4);
+            fp.axis_u = major_vec_u * filtered_major / base.w as f32;
+            fp.axis_v = major_vec_v * filtered_major / base.h as f32;
+        }
+    }
+    if lod_footprint > 1.0 {
+        // floor(log2(f) + 0.5) is the exponent of f * sqrt(2). Finite: see MAX_RATE.
+        let exponent = ((lod_footprint * std::f32::consts::SQRT_2).to_bits() >> 23) as usize - 127;
+        fp.level = &texture.levels[exponent.min(texture.levels.len() - 1)];
+    }
+    fp
+}
+
 pub unsafe fn draw_triangle_barycentric_strip(
     pixels: *mut u32,
     pitch: i32,
@@ -1472,105 +1608,14 @@ pub unsafe fn draw_triangle_barycentric_strip(
         let perspective_correct_normals = setup.perspective_correct_normals;
         let opaque = setup.opaque;
 
-        let mut tex_level: Option<&PackedTextureLevel> = None;
-        let mut aniso_axis_u = 0.0f32;
-        let mut aniso_axis_v = 0.0f32;
-        let mut aniso_taps = 1i32;
-        if let Some(t) = texture.filter(|t| !t.levels.is_empty() && !t.levels[0].rgb.is_empty()) {
-            let base = &t.levels[0];
-            let mut mip_level = 0i32;
-            // Perspective-correct texture footprint, evaluated in tile-local space.
-            // u(x,y) = Un/Wd with the premultiplied numerator and 1/w denominator
-            // both linear in screen (x,y); the Jacobian is taken by the quotient
-            // rule at the tile-center so a large receding triangle's LOD tracks
-            // depth instead of one whole-triangle footprint. (See the C++ port.)
-            let (iw0, iw1, iw2) = (v0.inv_w, v1.inv_w, v2.inv_w);
-            let un_dx = uw0 * a0 + uw1 * a1 + uw2 * a2;
-            let un_dy = uw0 * b0 + uw1 * b1 + uw2 * b2;
-            let vn_dx = v0_w * a0 + v1_w * a1 + v2_w * a2;
-            let vn_dy = v0_w * b0 + v1_w * b1 + v2_w * b2;
-            let wd_dx = iw0 * a0 + iw1 * a1 + iw2 * a2;
-            let wd_dy = iw0 * b0 + iw1 * b1 + iw2 * b2;
-            let xc = 0.5 * (x_min + x_max) as f32;
-            let yc = 0.5 * (y_min + y_max) as f32;
-            let wc0 = a0 * xc + b0 * yc + setup.k0;
-            let wc1 = a1 * xc + b1 * yc + setup.k1;
-            let wc2 = a2 * xc + b2 * yc + setup.k2;
-            let wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
-            let mut major = 1.0f32;
-            let mut minor = 1.0f32;
-            let mut major_vec_u = 0.0f32;
-            let mut major_vec_v = 0.0f32;
-            if wd_c.abs() > 0.000001 {
-                let inv_wd_c = 1.0 / wd_c;
-                let bw = base.w as f32;
-                let bh = base.h as f32;
-                let uc = (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c;
-                let vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
-                // Cap the texel rates so squaring them twice below stays finite: a
-                // grazing triangle with 1/w near 0 at the tile center reaches +inf
-                // otherwise. Far beyond the coarsest mip, so the LOD is unchanged.
-                const MAX_RATE: f32 = 1.0e6;
-                let du_dx = ((un_dx - uc * wd_dx) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
-                let du_dy = ((un_dy - uc * wd_dy) * inv_wd_c * bw).clamp(-MAX_RATE, MAX_RATE);
-                let dv_dx = ((vn_dx - vc * wd_dx) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
-                let dv_dy = ((vn_dy - vc * wd_dy) * inv_wd_c * bh).clamp(-MAX_RATE, MAX_RATE);
-
-                let a = du_dx * du_dx + du_dy * du_dy;
-                let b = du_dx * dv_dx + du_dy * dv_dy;
-                let c = dv_dx * dv_dx + dv_dy * dv_dy;
-                let trace = a + c;
-                let disc = ((a - c) * (a - c) + 4.0 * b * b).max(0.0).sqrt();
-                let lambda_major = (0.5 * (trace + disc)).max(0.0);
-                let lambda_minor = (0.5 * (trace - disc)).max(0.0);
-                major = lambda_major.sqrt();
-                minor = lambda_minor.sqrt();
-
-                if b.abs() > 0.000001 {
-                    major_vec_u = b;
-                    major_vec_v = lambda_major - a;
-                } else if a >= c {
-                    major_vec_u = 1.0;
-                    major_vec_v = 0.0;
-                } else {
-                    major_vec_u = 0.0;
-                    major_vec_v = 1.0;
-                }
-                let vec_len = (major_vec_u * major_vec_u + major_vec_v * major_vec_v).sqrt();
-                if vec_len > 0.000001 {
-                    major_vec_u /= vec_len;
-                    major_vec_v /= vec_len;
-                }
-            }
-
-            let mut lod_footprint = major;
-            if major > 1.0 && minor > 0.0 {
-                let aniso = major / minor.max(0.0001);
-                if aniso > 1.5 {
-                    let filtered_major = major.min(minor.max(1.0) * 4.0);
-                    lod_footprint = minor.max(1.0);
-                    aniso_taps = (filtered_major / lod_footprint).ceil() as i32;
-                    aniso_taps = aniso_taps.clamp(2, 4);
-                    aniso_axis_u = major_vec_u * filtered_major / base.w as f32;
-                    aniso_axis_v = major_vec_v * filtered_major / base.h as f32;
-                }
-            }
-            if lod_footprint > 1.0 {
-                // Clamp in float, then convert, as the other ports must (`as i32`
-                // saturates; the same cast in C++/Zig/Odin is INT_MIN on x86).
-                let max_level = (t.levels.len() - 1) as f32;
-                mip_level = (lod_footprint.log2() + 0.5).min(max_level) as i32;
-            }
-            tex_level = Some(&t.levels[mip_level as usize]);
-        }
+        let footprint = texture
+            .filter(|t| !t.levels.is_empty() && !t.levels[0].rgb.is_empty())
+            .map(|t| select_texture_footprint(t, setup, v0, v1, v2, x_min, x_max, y_min, y_max));
 
         let ctx = LitCtx {
             screen_width,
             format,
-            tex_level,
-            aniso_axis_u,
-            aniso_axis_v,
-            aniso_taps,
+            footprint,
             light_dir,
             light_pos,
             spot_dir,
@@ -1667,18 +1712,18 @@ pub unsafe fn draw_triangle_barycentric_strip(
                                 let uu = (uv - uv.floor()).to_array();
                                 let vw = (vv - vv.floor()).to_array();
                                 let (mut tr, mut tg, mut tb) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
-                                if let Some(level) = ctx.tex_level {
+                                if let Some(fp) = &ctx.footprint {
                                     for k in 0..4 {
                                         if mask_arr[k] == 0 {
                                             continue;
                                         }
                                         let tc = tex::sample_texture_anisotropic(
-                                            level,
+                                            fp.level,
                                             uu[k],
                                             vw[k],
-                                            ctx.aniso_axis_u,
-                                            ctx.aniso_axis_v,
-                                            ctx.aniso_taps,
+                                            fp.axis_u,
+                                            fp.axis_v,
+                                            fp.taps,
                                         );
                                         tr[k] = ((tc >> 16) as u8) as f32;
                                         tg[k] = ((tc >> 8) as u8) as f32;
@@ -2152,19 +2197,19 @@ pub unsafe fn draw_spotlight_cone_strip(
     }
 }
 
-const KERNEL_SIZE: usize = 8;
+pub(crate) const KERNEL_SIZE: usize = 8;
 
 // 8-tap probe kernel, baked as constants (was a runtime xorshift builder) so
 // LLVM folds them and no per-access acquire is needed. Two 4-lane groups.
-const SSAO_KERNEL_X: [f32; KERNEL_SIZE] = [
+pub(crate) const SSAO_KERNEL_X: [f32; KERNEL_SIZE] = [
     -0.0683465824, 0.00404883549, -0.0776575431, -0.210358173,
     0.210788339, 0.4452205, 0.272752583, -0.395155162,
 ];
-const SSAO_KERNEL_Y: [f32; KERNEL_SIZE] = [
+pub(crate) const SSAO_KERNEL_Y: [f32; KERNEL_SIZE] = [
     -0.0482316241, -0.0847317502, 0.105948374, 0.0483768173,
     -0.244583279, -0.0324222147, 0.377577662, 0.257806689,
 ];
-const SSAO_KERNEL_Z: [f32; KERNEL_SIZE] = [
+pub(crate) const SSAO_KERNEL_Z: [f32; KERNEL_SIZE] = [
     0.0547946692, 0.0762521625, 0.0846067965, 0.0688453987,
     0.0370444469, 0.0680896118, 0.388046622, 0.632461667,
 ];

@@ -13,6 +13,7 @@ const shadow = @import("shadow.zig");
 const tex = @import("texture.zig");
 const scene = @import("scene.zig");
 const renderer_context = @import("renderer_context.zig");
+const raster_fixed = @import("raster_fixed.zig");
 
 const Vec3 = la.Vec3;
 const Mat4 = la.Mat4;
@@ -206,4 +207,9 @@ pub const RasterSharedData = struct {
     depth_write_enabled: bool = false,
     frame_index: u32 = 0,
     cone_buf_read: ?*const LuminaireConeBuffer = null,
+    // int16 back end instead of float32 for every raster pass of this frame. Set
+    // once at publish: the two paths keep separate depth and normal buffers.
+    fixed_point: bool = false,
+    fixed: raster_fixed.FixedTarget = undefined,
+    fixed_light: raster_fixed.FixedLighting = undefined,
 };

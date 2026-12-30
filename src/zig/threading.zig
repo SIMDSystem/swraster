@@ -32,6 +32,8 @@ pub var g_tl_workers = std.atomic.Value(i32).init(0);
 pub var raster_pass = std.atomic.Value(i32).init(@intCast(RASTER_PASS_COUNT));
 pub var raster_pass_tiles_done = [_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** RASTER_PASS_COUNT;
 pub var raster_hard_barrier = std.atomic.Value(bool).init(false);
+// I-key toggle: int16 raster back end (true) or float32 (false); read once per frame.
+pub var raster_fixed_point = std.atomic.Value(bool).init(true);
 
 pub var mtx_main: sync.Mutex = .{};
 pub var cv_main: sync.Condition = .{};

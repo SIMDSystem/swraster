@@ -27,14 +27,14 @@ pub const TriangleShader = enum { Lit, DebugUnlitRed, LuminaireCone };
 // wasm: @min/@max lower to NaN-propagating f32x4.min/max (~10 ops); the select
 // form lowers to single-op pmin/pmax and measures faster in practice. Lanes are
 // never NaN. Native keeps @min/@max (NEON fmin/fmax).
-inline fn min4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
+pub inline fn min4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
     if (comptime builtin.target.os.tag == .emscripten) {
         return @select(f32, a < b, a, b);
     }
     return @min(a, b);
 }
 
-inline fn max4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
+pub inline fn max4(a: @Vector(4, f32), b: @Vector(4, f32)) @Vector(4, f32) {
     if (comptime builtin.target.os.tag == .emscripten) {
         return @select(f32, a > b, a, b);
     }
@@ -207,7 +207,39 @@ pub inline fn clipLineToRect(x0: f32, y0: f32, x1: f32, y1: f32, xmin: f32, ymin
     return .{ .t0 = t0, .t1 = t1 };
 }
 
-pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, x0_in: i32, y0_in: i32, z0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, color: u32, w: i32, h: i32) void {
+// Depth buffer as seen by the overlays main draws after raster: NDC float from
+// the float32 path, or 16-bit linear eye depth from the fixed-point path.
+pub const DepthView = union(enum) {
+    ndc: [*]f32,
+    linear: Linear,
+
+    pub const Linear = struct {
+        depth: [*]u16,
+        p22: f32, // projection terms
+        p23: f32,
+        scale: f32, // steps per unit
+
+        // Eye depth in buffer steps from NDC z: z = -p22 + p23 / depth.
+        inline fn steps(self: Linear, z: f32) f32 {
+            return self.scale * self.p23 / (z + self.p22);
+        }
+    };
+
+    pub inline fn passes(self: DepthView, i: usize, z: f32) bool {
+        return switch (self) {
+            .ndc => |d| z < d[i],
+            .linear => |l| l.steps(z) < @as(f32, @floatFromInt(l.depth[i])),
+        };
+    }
+    pub inline fn write(self: DepthView, i: usize, z: f32) void {
+        switch (self) {
+            .ndc => |d| d[i] = z,
+            .linear => |l| l.depth[i] = @intFromFloat(@min(l.steps(z), 65534.0)),
+        }
+    }
+};
+
+pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_in: i32, y0_in: i32, z0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, color: u32, w: i32, h: i32) void {
     var x0 = x0_in;
     var y0 = y0_in;
     var z0 = z0_in;
@@ -242,9 +274,9 @@ pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, x0_in: i32
     const dz: f32 = if (steps > 0) (z1 - z0) / @as(f32, @floatFromInt(steps)) else 0;
     while (true) {
         const idx: usize = @intCast(y0 * w + x0);
-        if (z < depth_buffer[idx]) {
+        if (depth.passes(idx, z)) {
             drawPixel(pixels, pitch, x0, y0, color, w, h);
-            depth_buffer[idx] = z;
+            depth.write(idx, z);
         }
         if (x0 == x1 and y0 == y1) break;
         const e2 = 2 * err;
@@ -260,7 +292,7 @@ pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, x0_in: i32
     }
 }
 
-pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, x0_in: i32, y0_in: i32, z0_in: f32, p0_eye_in: Vec3, inv_w0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, p1_eye_in: Vec3, inv_w1_in: f32, w: i32, h: i32, format: *const PixelFormat, shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, shadow_matrix: *const Mat4) void {
+pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_in: i32, y0_in: i32, z0_in: f32, p0_eye_in: Vec3, inv_w0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, p1_eye_in: Vec3, inv_w1_in: f32, w: i32, h: i32, format: *const PixelFormat, shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, shadow_matrix: *const Mat4) void {
     var x0 = x0_in;
     var y0 = y0_in;
     var z0 = z0_in;
@@ -316,7 +348,7 @@ pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32,
 
     while (true) {
         const idx: usize = @intCast(y0 * w + x0);
-        if (z < depth_buffer[idx]) {
+        if (depth.passes(idx, z)) {
             const t = @as(f32, @floatFromInt(step)) * inv_steps;
             const a = 1.0 - t;
             const inv_w = inv_w0 * a + inv_w1 * t;
@@ -338,7 +370,7 @@ pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32,
             const illum = @min(1.0, 0.35 + direct * visibility);
             const row_pixels: [*]Pixel32 = @ptrCast(@alignCast(pixels + @as(usize, @intCast(y0 * pitch))));
             row_pixels[@intCast(x0)] = pixel.packRgbFast(format, @intFromFloat(255.0 * illum), @intFromFloat(255.0 * illum), 0);
-            depth_buffer[idx] = z;
+            depth.write(idx, z);
         }
         if (x0 == x1 and y0 == y1) break;
         const e2 = 2 * err;
@@ -355,7 +387,7 @@ pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32,
     }
 }
 
-pub fn drawSpotlightLuminaire(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, screen_width: i32, screen_height: i32, format: *const PixelFormat, projection: *const Mat4, light_pos: Vec3) void {
+pub fn drawSpotlightLuminaire(pixels: [*]u8, pitch: i32, depth: DepthView, screen_width: i32, screen_height: i32, format: *const PixelFormat, projection: *const Mat4, light_pos: Vec3) void {
     const lp = clip.projectEyePoint(projection, light_pos, screen_width, screen_height) orelse return;
     const lx = lp.x;
     const ly = lp.y;
@@ -378,7 +410,7 @@ pub fn drawSpotlightLuminaire(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, s
         var x = x_min;
         while (x <= x_max) : (x += 1) {
             const idx: usize = @intCast(y * screen_width + x);
-            if (lz >= depth_buffer[idx]) continue;
+            if (!depth.passes(idx, lz)) continue;
             const dx = @as(f32, @floatFromInt(x)) + 0.5 - lx;
             const d2 = dx * dx + dy * dy;
             if (d2 > disk_radius * disk_radius) continue;
@@ -583,6 +615,123 @@ inline fn shadeLitFragment(ctx: *const LitCtx, row_pixels: [*]Pixel32, row_depth
     }
 }
 
+// Texture level and anisotropic tap axis (in uv) chosen per triangle per tile.
+pub const TextureFootprint = struct {
+    level: *const PackedTextureLevel,
+    axis_u: f32 = 0.0,
+    axis_v: f32 = 0.0,
+    taps: i32 = 1,
+};
+
+// Mip level + anisotropic tap axis for the part of a triangle inside one tile.
+// Shared by the float and fixed-point back ends so both sample identically.
+pub fn selectTextureFootprint(texture: *const PackedTexture, setup: *const RasterTriangleSetup, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, x_min: i32, x_max: i32, y_min: i32, y_max: i32) TextureFootprint {
+    @setFloatMode(.optimized);
+    const A0 = setup.A0;
+    const B0 = setup.B0;
+    const A1 = setup.A1;
+    const B1 = setup.B1;
+    const A2 = setup.A2;
+    const B2 = setup.B2;
+    const uw0 = setup.uw0;
+    const uw1 = setup.uw1;
+    const uw2 = setup.uw2;
+    const v0_w = setup.v0_w;
+    const v1_w = setup.v1_w;
+    const v2_w = setup.v2_w;
+    const base = &texture.levels[0];
+    var fp = TextureFootprint{ .level = base };
+    var mip_level: i32 = 0;
+    // Perspective-correct texture footprint, evaluated in tile-local space.
+    // The true u,v fields are hyperbolic: u(x,y) = Un(x,y)/Wd(x,y), with the
+    // premultiplied numerator and 1/w denominator both linear in screen (x,y),
+    // so their gradients are triangle constants. The Jacobian is taken by the
+    // quotient rule at the center of this tile's covered span, so a large
+    // receding triangle gets a sharper LOD near and coarser LOD far instead
+    // of one whole-triangle footprint.
+    const iw0 = v0.inv_w;
+    const iw1 = v1.inv_w;
+    const iw2 = v2.inv_w;
+    const un_dx = uw0 * A0 + uw1 * A1 + uw2 * A2;
+    const un_dy = uw0 * B0 + uw1 * B1 + uw2 * B2;
+    const vn_dx = v0_w * A0 + v1_w * A1 + v2_w * A2;
+    const vn_dy = v0_w * B0 + v1_w * B1 + v2_w * B2;
+    const wd_dx = iw0 * A0 + iw1 * A1 + iw2 * A2;
+    const wd_dy = iw0 * B0 + iw1 * B1 + iw2 * B2;
+    const xc = 0.5 * @as(f32, @floatFromInt(x_min + x_max));
+    const yc = 0.5 * @as(f32, @floatFromInt(y_min + y_max));
+    const wc0 = A0 * xc + B0 * yc + setup.K0;
+    const wc1 = A1 * xc + B1 * yc + setup.K1;
+    const wc2 = A2 * xc + B2 * yc + setup.K2;
+    const wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
+    var major: f32 = 1.0;
+    var minor: f32 = 1.0;
+    var major_vec_u: f32 = 0.0;
+    var major_vec_v: f32 = 0.0;
+    if (@abs(wd_c) > 0.000001) {
+        const inv_wd_c = 1.0 / wd_c;
+        const bw: f32 = @floatFromInt(base.w);
+        const bh: f32 = @floatFromInt(base.h);
+        const uc = (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c;
+        const vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
+        // Cap the texel rates so squaring them twice below stays finite: a
+        // grazing triangle with 1/w near 0 at the tile center reaches +inf
+        // otherwise, which .optimized float mode lets LLVM assume away. Far
+        // beyond the coarsest mip, so the LOD is unchanged.
+        const max_rate: f32 = 1.0e6;
+        const du_dx = std.math.clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -max_rate, max_rate);
+        const du_dy = std.math.clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -max_rate, max_rate);
+        const dv_dx = std.math.clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -max_rate, max_rate);
+        const dv_dy = std.math.clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -max_rate, max_rate);
+
+        const a = du_dx * du_dx + du_dy * du_dy;
+        const b = du_dx * dv_dx + du_dy * dv_dy;
+        const c = dv_dx * dv_dx + dv_dy * dv_dy;
+        const trace = a + c;
+        const disc = @sqrt(@max(0.0, (a - c) * (a - c) + 4.0 * b * b));
+        const lambda_major = @max(0.0, 0.5 * (trace + disc));
+        const lambda_minor = @max(0.0, 0.5 * (trace - disc));
+        major = @sqrt(lambda_major);
+        minor = @sqrt(lambda_minor);
+
+        if (@abs(b) > 0.000001) {
+            major_vec_u = b;
+            major_vec_v = lambda_major - a;
+        } else if (a >= c) {
+            major_vec_u = 1.0;
+            major_vec_v = 0.0;
+        } else {
+            major_vec_u = 0.0;
+            major_vec_v = 1.0;
+        }
+        const vec_len = @sqrt(major_vec_u * major_vec_u + major_vec_v * major_vec_v);
+        if (vec_len > 0.000001) {
+            major_vec_u /= vec_len;
+            major_vec_v /= vec_len;
+        }
+    }
+
+    var lod_footprint = major;
+    if (major > 1.0 and minor > 0.0) {
+        const aniso = major / @max(minor, 0.0001);
+        if (aniso > 1.5) {
+            const filtered_major = @min(major, @max(minor, 1.0) * 4.0);
+            lod_footprint = @max(minor, 1.0);
+            fp.taps = @min(4, @max(2, @as(i32, @intFromFloat(@ceil(filtered_major / lod_footprint)))));
+            fp.axis_u = major_vec_u * filtered_major / @as(f32, @floatFromInt(base.w));
+            fp.axis_v = major_vec_v * filtered_major / @as(f32, @floatFromInt(base.h));
+        }
+    }
+    if (lod_footprint > 1.0) {
+        // floor(log2(f) + 0.5) is the exponent of f * sqrt(2). Finite: see max_rate.
+        const bits: u32 = @bitCast(lod_footprint * std.math.sqrt2);
+        const exponent = @as(i32, @intCast(bits >> 23)) - 127;
+        mip_level = @min(exponent, @as(i32, @intCast(texture.levels.len - 1)));
+    }
+    fp.level = &texture.levels[@intCast(mip_level)];
+    return fp;
+}
+
 pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias depth_buffer: [*]f32, noalias normal_buffer: ?[*]f32, noalias linear_z: ?[*]f32, screen_width: i32, screen_height: i32, v0: VertexVaryings, v1: VertexVaryings, v2: VertexVaryings, format: *const PixelFormat, noalias texture: ?*const PackedTexture, light_dir: Vec3, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, noalias shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32, depth_write: bool, shader: TriangleShader, precomputed_setup: ?*const RasterTriangleSetup) void {
     // .optimized: FMA contraction + reassociation collapse the barycentric
     // interpolation into mul/fma chains across the whole per-pixel loop.
@@ -668,95 +817,11 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
     var aniso_axis_v: f32 = 0.0;
     var aniso_taps: i32 = 1;
     if (has_texture) {
-        const base = &texture.?.levels[0];
-        var mip_level: i32 = 0;
-        // Perspective-correct texture footprint, evaluated in tile-local space.
-        // The true u,v fields are hyperbolic: u(x,y) = Un(x,y)/Wd(x,y), with the
-        // premultiplied numerator and 1/w denominator both linear in screen (x,y),
-        // so their gradients are triangle constants. The Jacobian is taken by the
-        // quotient rule at the center of this tile's covered span, so a large
-        // receding triangle gets a sharper LOD near and coarser LOD far instead
-        // of one whole-triangle footprint.
-        const iw0 = v0.inv_w;
-        const iw1 = v1.inv_w;
-        const iw2 = v2.inv_w;
-        const un_dx = uw0 * A0 + uw1 * A1 + uw2 * A2;
-        const un_dy = uw0 * B0 + uw1 * B1 + uw2 * B2;
-        const vn_dx = v0_w * A0 + v1_w * A1 + v2_w * A2;
-        const vn_dy = v0_w * B0 + v1_w * B1 + v2_w * B2;
-        const wd_dx = iw0 * A0 + iw1 * A1 + iw2 * A2;
-        const wd_dy = iw0 * B0 + iw1 * B1 + iw2 * B2;
-        const xc = 0.5 * @as(f32, @floatFromInt(x_min + x_max));
-        const yc = 0.5 * @as(f32, @floatFromInt(y_min + y_max));
-        const wc0 = A0 * xc + B0 * yc + setup.K0;
-        const wc1 = A1 * xc + B1 * yc + setup.K1;
-        const wc2 = A2 * xc + B2 * yc + setup.K2;
-        const wd_c = iw0 * wc0 + iw1 * wc1 + iw2 * wc2;
-        var major: f32 = 1.0;
-        var minor: f32 = 1.0;
-        var major_vec_u: f32 = 0.0;
-        var major_vec_v: f32 = 0.0;
-        if (@abs(wd_c) > 0.000001) {
-            const inv_wd_c = 1.0 / wd_c;
-            const bw: f32 = @floatFromInt(base.w);
-            const bh: f32 = @floatFromInt(base.h);
-            const uc = (uw0 * wc0 + uw1 * wc1 + uw2 * wc2) * inv_wd_c;
-            const vc = (v0_w * wc0 + v1_w * wc1 + v2_w * wc2) * inv_wd_c;
-            // Cap the texel rates so squaring them twice below stays finite: a
-            // grazing triangle with 1/w near 0 at the tile center reaches +inf
-            // otherwise, which .optimized float mode lets LLVM assume away. Far
-            // beyond the coarsest mip, so the LOD is unchanged.
-            const max_rate: f32 = 1.0e6;
-            const du_dx = std.math.clamp((un_dx - uc * wd_dx) * inv_wd_c * bw, -max_rate, max_rate);
-            const du_dy = std.math.clamp((un_dy - uc * wd_dy) * inv_wd_c * bw, -max_rate, max_rate);
-            const dv_dx = std.math.clamp((vn_dx - vc * wd_dx) * inv_wd_c * bh, -max_rate, max_rate);
-            const dv_dy = std.math.clamp((vn_dy - vc * wd_dy) * inv_wd_c * bh, -max_rate, max_rate);
-
-            const a = du_dx * du_dx + du_dy * du_dy;
-            const b = du_dx * dv_dx + du_dy * dv_dy;
-            const c = dv_dx * dv_dx + dv_dy * dv_dy;
-            const trace = a + c;
-            const disc = @sqrt(@max(0.0, (a - c) * (a - c) + 4.0 * b * b));
-            const lambda_major = @max(0.0, 0.5 * (trace + disc));
-            const lambda_minor = @max(0.0, 0.5 * (trace - disc));
-            major = @sqrt(lambda_major);
-            minor = @sqrt(lambda_minor);
-
-            if (@abs(b) > 0.000001) {
-                major_vec_u = b;
-                major_vec_v = lambda_major - a;
-            } else if (a >= c) {
-                major_vec_u = 1.0;
-                major_vec_v = 0.0;
-            } else {
-                major_vec_u = 0.0;
-                major_vec_v = 1.0;
-            }
-            const vec_len = @sqrt(major_vec_u * major_vec_u + major_vec_v * major_vec_v);
-            if (vec_len > 0.000001) {
-                major_vec_u /= vec_len;
-                major_vec_v /= vec_len;
-            }
-        }
-
-        var lod_footprint = major;
-        if (major > 1.0 and minor > 0.0) {
-            const aniso = major / @max(minor, 0.0001);
-            if (aniso > 1.5) {
-                const filtered_major = @min(major, @max(minor, 1.0) * 4.0);
-                lod_footprint = @max(minor, 1.0);
-                aniso_taps = @min(4, @max(2, @as(i32, @intFromFloat(@ceil(filtered_major / lod_footprint)))));
-                aniso_axis_u = major_vec_u * filtered_major / @as(f32, @floatFromInt(base.w));
-                aniso_axis_v = major_vec_v * filtered_major / @as(f32, @floatFromInt(base.h));
-            }
-        }
-        if (lod_footprint > 1.0) {
-            // Clamp in float, then convert: out-of-range @intFromFloat is illegal
-            // behavior (INT_MIN on x86, saturated on ARM).
-            const max_level: f32 = @floatFromInt(texture.?.levels.len - 1);
-            mip_level = @intFromFloat(@min(std.math.log2(lod_footprint) + 0.5, max_level));
-        }
-        tex_level = &texture.?.levels[@intCast(mip_level)];
+        const fp = selectTextureFootprint(texture.?, setup, &v0, &v1, &v2, x_min, x_max, y_min, y_max);
+        tex_level = fp.level;
+        aniso_axis_u = fp.axis_u;
+        aniso_axis_v = fp.axis_v;
+        aniso_taps = fp.taps;
     }
 
     const ctx = LitCtx{
@@ -1188,14 +1253,14 @@ pub fn drawSpotlightConeStrip(pixels: [*]u8, pitch: i32, depth_buffer: [*]f32, s
     }
 }
 
-const kernel_size: usize = 8;
+pub const kernel_size: usize = 8;
 const SsaoKernel = struct {
     x: [kernel_size]f32,
     y: [kernel_size]f32,
     z: [kernel_size]f32,
 };
 
-const ssao_kernel: SsaoKernel = blk: {
+pub const ssao_kernel: SsaoKernel = blk: {
     @setEvalBranchQuota(100000);
     var t = SsaoKernel{ .x = undefined, .y = undefined, .z = undefined };
     var s: u32 = 0x9e3779b9;

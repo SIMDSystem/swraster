@@ -62,6 +62,9 @@ Renderer_Context :: struct {
 	depth_buffer:         ^[dynamic]f32,
 	normal_buffer:        ^[dynamic]f32,
 	linear_z_buffer:      ^[dynamic]f32,
+	// Fixed-point path: 16-bit linear depth and Q15 normal planes (raster_fixed.odin).
+	fixed_depth_buffer:   ^[dynamic]u16,
+	fixed_normal_buffer:  ^[dynamic]i16,
 
 	tl_shared:           ^TL_Shared_Data,
 	tl_thread_outputs:   ^[]^TL_Thread_Output,

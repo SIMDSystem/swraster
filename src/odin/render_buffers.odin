@@ -178,4 +178,8 @@ Raster_Shared_Data :: struct {
 	depth_write_enabled:    bool,
 	frame_index:            u32,
 	cone_buf_read:          ^Luminaire_Cone_Buffer,
+	// int16 back end instead of float32 for every raster pass of this frame. Set
+	// once at publish: the two paths keep separate depth and normal buffers.
+	fixed_point:            bool,
+	fixed:                  Fixed_Target,
 }

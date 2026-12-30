@@ -5,6 +5,7 @@ package main
 import "core:c"
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 
@@ -122,6 +123,7 @@ main :: proc() {
 	sync.atomic_store_explicit(&quad_path_enabled, true, .Relaxed)
 	args := get_program_args()
 	defer delete_program_args(args)
+	if slice.contains(args, "--float32") do sync.atomic_store_explicit(&raster_fixed_point, false, .Relaxed)
 	thread_perf := make_thread_perf_search(args)
 	active_tl_job_thread_count = NUM_TL_THREADS
 	active_raster_job_thread_count = NUM_RASTER_THREADS
@@ -328,6 +330,9 @@ main :: proc() {
 	depth_buffer := make([dynamic]f32, screen_width * screen_height)
 	normal_buffer := make([dynamic]f32, screen_width * screen_height * 3)
 	linear_z_buffer := make([dynamic]f32, screen_width * screen_height)
+	fixed_depth_buffer := make([dynamic]u16, screen_width * screen_height)
+	slice.fill(fixed_depth_buffer[:], FIXED_DEPTH_SKY)
+	fixed_normal_buffer := make([dynamic]i16, screen_width * screen_height * 3)
 	shadow_depth_buffers: [2][dynamic]Shadow_Depth
 	shadow_depth_buffers[0] = make([dynamic]Shadow_Depth, SHADOW_MAP_SIZE * SHADOW_MAP_SIZE)
 	shadow_depth_buffers[1] = make([dynamic]Shadow_Depth, SHADOW_MAP_SIZE * SHADOW_MAP_SIZE)
@@ -385,6 +390,8 @@ main :: proc() {
 		depth_buffer            = &depth_buffer,
 		normal_buffer           = &normal_buffer,
 		linear_z_buffer         = &linear_z_buffer,
+		fixed_depth_buffer      = &fixed_depth_buffer,
+		fixed_normal_buffer     = &fixed_normal_buffer,
 		tl_shared               = &tl_shared,
 		tl_thread_outputs       = &tl_thread_outputs,
 		launched_tl_threads     = launched_tl_threads,

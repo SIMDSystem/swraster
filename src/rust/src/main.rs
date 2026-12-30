@@ -7,6 +7,7 @@
 mod clip;
 mod cull;
 mod draw;
+mod fixed_simd;
 mod fps;
 mod geometry;
 mod jolt;
@@ -22,11 +23,13 @@ mod physics_setup;
 mod pixel;
 mod platform;
 mod profiler;
+mod raster_fixed;
 mod render_buffers;
 mod render_config;
 mod render_loop;
 mod scene;
 mod shadow;
+mod ssao_fixed;
 mod texture;
 
 use std::sync::atomic::Ordering;
@@ -123,6 +126,9 @@ impl ApplicationHandler for App {
                             let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                             draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
                         }
+                        Key::Character("i") | Key::Character("I") => {
+                            raster_fixed::ENABLED.fetch_xor(true, Ordering::Relaxed);
+                        }
                         Key::Character("-") | Key::Character("_") => {
                             if let Some(s) = self.state.as_mut() {
                                 s.adjust_active_workers(-1);
@@ -206,8 +212,17 @@ impl ApplicationHandler for App {
     }
 }
 
+/// `--float32` starts on the float32 raster path.
+#[cfg(not(target_os = "emscripten"))]
+fn parse_args() {
+    if std::env::args().any(|a| a == "--float32") {
+        raster_fixed::ENABLED.store(false, Ordering::Relaxed);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn main() {
+    parse_args();
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
@@ -225,6 +240,7 @@ use linux_blit as blit;
 fn main() {
     use blit::{Event, Window};
 
+    parse_args();
     let mut win = Window::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32, "swraster");
     let mut state = RenderState::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32);
     let start = Instant::now();
@@ -245,6 +261,9 @@ fn main() {
                     k if k == 'q' as i32 || k == 'Q' as i32 => {
                         let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                         draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
+                    }
+                    k if k == 'i' as i32 || k == 'I' as i32 => {
+                        raster_fixed::ENABLED.fetch_xor(true, Ordering::Relaxed);
                     }
                     k if k == '-' as i32 || k == '_' as i32 => {
                         state.adjust_active_workers(-1);
@@ -352,6 +371,9 @@ mod web {
                 Event::Key(k) if k == 'q' as i32 || k == 'Q' as i32 => {
                     let was = draw::QUAD_PATH_ENABLED.load(Ordering::Relaxed);
                     draw::QUAD_PATH_ENABLED.store(!was, Ordering::Relaxed);
+                }
+                Event::Key(k) if k == 'i' as i32 || k == 'I' as i32 => {
+                    raster_fixed::ENABLED.fetch_xor(true, Ordering::Relaxed);
                 }
                 Event::Key(k) if k == '-' as i32 || k == '_' as i32 => {
                     app.state.adjust_active_workers(-1);

@@ -10,6 +10,14 @@ pub const PackedTextureLevel = struct {
     w: i32 = 0,
     h: i32 = 0,
     rgb: []u32 = &.{}, // canonical 0x00RRGGBB
+    // Same texels with column 0 repeated at the end of each row (stride w + 1), so
+    // the fixed-point sampler reads a wrapped pair with one unaligned 64-bit load.
+    rgb_wrap: []u32 = &.{},
+
+    fn free(self: PackedTextureLevel, allocator: std.mem.Allocator) void {
+        allocator.free(self.rgb);
+        allocator.free(self.rgb_wrap);
+    }
 };
 
 pub const PackedTexture = struct {
@@ -17,7 +25,7 @@ pub const PackedTexture = struct {
     allocator: std.mem.Allocator = undefined,
 
     pub fn deinit(self: *PackedTexture) void {
-        for (self.levels) |level| self.allocator.free(level.rgb);
+        for (self.levels) |level| level.free(self.allocator);
         self.allocator.free(self.levels);
     }
 };
@@ -47,7 +55,7 @@ fn buildPackedTexture(allocator: std.mem.Allocator, s: *Surface) !*PackedTexture
 
     var levels: std.ArrayList(PackedTextureLevel) = .empty;
     errdefer {
-        for (levels.items) |level| allocator.free(level.rgb);
+        for (levels.items) |level| level.free(allocator);
         levels.deinit(allocator);
     }
 
@@ -136,6 +144,18 @@ fn buildPackedTexture(allocator: std.mem.Allocator, s: *Surface) !*PackedTexture
         {
             errdefer allocator.free(next.rgb);
             try levels.append(allocator, next);
+        }
+    }
+
+    for (levels.items) |*level| {
+        const w: usize = @intCast(level.w);
+        const h: usize = @intCast(level.h);
+        level.rgb_wrap = try allocator.alloc(u32, (w + 1) * h);
+        for (0..h) |y| {
+            const src = level.rgb[y * w ..][0..w];
+            const dst = level.rgb_wrap[y * (w + 1) ..][0 .. w + 1];
+            @memcpy(dst[0..w], src);
+            dst[w] = src[0];
         }
     }
 

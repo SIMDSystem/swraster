@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 
 /// Projected vertex plus attributes interpolated across pixels.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct VertexVaryings {
     pub x: f32,
     pub y: f32,
@@ -27,6 +28,18 @@ pub struct VertexVaryings {
     pub st: f32,
     pub sr: f32,
     pub sq: f32,
+}
+
+/// Attributes from `r` to `sq`, everything after the screen position.
+pub const ATTR_COUNT: usize = size_of::<VertexVaryings>() / size_of::<f32>() - 4;
+
+impl VertexVaryings {
+    /// The attributes as one array, in declaration order.
+    #[inline(always)]
+    pub fn attrs(&self) -> &[f32; ATTR_COUNT] {
+        // SAFETY: repr(C), all f32, with x y z inv_w first.
+        unsafe { &*(self as *const Self).cast::<f32>().add(4).cast() }
+    }
 }
 
 impl Default for VertexVaryings {

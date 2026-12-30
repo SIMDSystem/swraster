@@ -11,6 +11,7 @@ const buffers = @import("render_buffers.zig");
 const scene = @import("scene.zig");
 const clip = @import("clip.zig");
 const draw = @import("draw.zig");
+const raster_fixed = @import("raster_fixed.zig");
 const pixel = @import("pixel.zig");
 const threading = @import("threading.zig");
 const profiler_mod = @import("thread_profiler.zig");
@@ -334,6 +335,10 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
                         const was = draw.g_quad_path_enabled.load(.monotonic);
                         draw.g_quad_path_enabled.store(!was, .monotonic);
                     }
+                    if (event.key == 'i' or event.key == 'I') {
+                        const was = threading.raster_fixed_point.load(.monotonic);
+                        threading.raster_fixed_point.store(!was, .monotonic);
+                    }
                     if (event.key == 'b' or event.key == 'B') {
                         const was = threading.raster_hard_barrier.load(.monotonic);
                         threading.raster_hard_barrier.store(!was, .monotonic);
@@ -422,6 +427,10 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
             ctx.normal_buffer.appendNTimes(std.heap.c_allocator, 0.0, npix * 3) catch @panic("OOM");
             ctx.linear_z_buffer.clearRetainingCapacity();
             ctx.linear_z_buffer.appendNTimes(std.heap.c_allocator, config.LINEAR_Z_SKY, npix) catch @panic("OOM");
+            ctx.fixed_depth_buffer.clearRetainingCapacity();
+            ctx.fixed_depth_buffer.appendNTimes(std.heap.c_allocator, raster_fixed.FIXED_DEPTH_SKY, npix) catch @panic("OOM");
+            ctx.fixed_normal_buffer.clearRetainingCapacity();
+            ctx.fixed_normal_buffer.appendNTimes(std.heap.c_allocator, 0, npix * 3) catch @panic("OOM");
             last_physics_time = platform.ticksMs();
         }
         ctx.fb = fb;
@@ -648,6 +657,26 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
             rs.cone_buf_read = &ctx.cone_buffers[raster_buf_idx];
             rs.depth_write_enabled = true;
             rs.frame_index = @intCast(frame_num);
+            rs.fixed_point = threading.raster_fixed_point.load(.monotonic);
+            rs.fixed = .{
+                .pixels = pixels,
+                .pitch = pitch,
+                .depth = ctx.fixed_depth_buffer.items.ptr,
+                .normal = ctx.fixed_normal_buffer.items.ptr,
+                .width = ctx.screen_width,
+                .height = ctx.screen_height,
+                .format = fb.format.?,
+            };
+            rs.fixed_light = .{
+                .light_dir = rs.light_dir,
+                .light_pos = rs.light_pos,
+                .spot_dir = rs.spot_dir,
+                .use_spotlight = rs.use_spotlight,
+                .spot_inner_cos = rs.spot_inner_cos,
+                .spot_outer_cos = rs.spot_outer_cos,
+                .shadow_depth = rs.shadow_depth,
+                .shadow_size = rs.shadow_size,
+            };
         }
 
         {
@@ -714,8 +743,15 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
             }
         };
         threading.waitForMainThreadPredicate({}, RasterDonePred.pred);
+        const fixed_point = do_raster and ctx.raster_shared[raster_buf_idx].fixed_point;
+        const depth_view: draw.DepthView = if (fixed_point) .{ .linear = .{
+            .depth = ctx.fixed_depth_buffer.items.ptr,
+            .p22 = ctx.projection_buffers[raster_buf_idx].m[2][2],
+            .p23 = ctx.projection_buffers[raster_buf_idx].m[2][3],
+            .scale = raster_fixed.FIXED_DEPTH_SCALE,
+        } } else .{ .ndc = ctx.depth_buffer.items.ptr };
         if (do_raster and ctx.raster_shared[raster_buf_idx].use_spotlight) {
-            draw.drawSpotlightLuminaire(pixels, pitch, ctx.depth_buffer.items.ptr, ctx.screen_width, ctx.screen_height, fb.format.?, &ctx.projection_buffers[raster_buf_idx], ctx.raster_shared[raster_buf_idx].light_pos);
+            draw.drawSpotlightLuminaire(pixels, pitch, depth_view, ctx.screen_width, ctx.screen_height, fb.format.?, &ctx.projection_buffers[raster_buf_idx], ctx.raster_shared[raster_buf_idx].light_pos);
         }
         const raster_phase_end = platform.perfCounter();
 
@@ -761,10 +797,10 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
                 if (visible[a] and visible[b2]) {
                     if (do_raster) {
                         const rs = &ctx.raster_shared[raster_buf_idx];
-                        draw.drawLitShadowedLineDepth(pixels, pitch, ctx.depth_buffer.items.ptr, sx[a], sy[a], sz[a], eye_corners[a], invw[a], sx[b2], sy[b2], sz[b2], eye_corners[b2], invw[b2], ctx.screen_width, ctx.screen_height, fb.format.?, rs.shadow_depth, rs.shadow_size, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, &ctx.shadow_matrix_buffers[raster_buf_idx]);
+                        draw.drawLitShadowedLineDepth(pixels, pitch, depth_view, sx[a], sy[a], sz[a], eye_corners[a], invw[a], sx[b2], sy[b2], sz[b2], eye_corners[b2], invw[b2], ctx.screen_width, ctx.screen_height, fb.format.?, rs.shadow_depth, rs.shadow_size, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, &ctx.shadow_matrix_buffers[raster_buf_idx]);
                     } else {
                         const wire_color = pixel.packRgbFast(fb.format.?, 255, 255, 0);
-                        draw.drawLineDepth(pixels, pitch, ctx.depth_buffer.items.ptr, sx[a], sy[a], sz[a], sx[b2], sy[b2], sz[b2], wire_color, ctx.screen_width, ctx.screen_height);
+                        draw.drawLineDepth(pixels, pitch, depth_view, sx[a], sy[a], sz[a], sx[b2], sy[b2], sz[b2], wire_color, ctx.screen_width, ctx.screen_height);
                     }
                 }
             }
@@ -773,7 +809,7 @@ pub fn runRenderLoop(ctx: *RendererContext) void {
         ctx.fps_counter.draw(pixels, pitch, fb_w, fb.format.?);
         {
             var label_buf: [32]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "ZIG {d}/{d}", .{ pool_active, k_eff }) catch "";
+            const label = std.fmt.bufPrint(&label_buf, "ZIG {d}/{d} {s}", .{ pool_active, k_eff, if (fixed_point) "i16" else "f32" }) catch "";
             pixel.drawText(pixels, pitch, 20, 20, label, 255, 255, 255, fb.format.?);
         }
 

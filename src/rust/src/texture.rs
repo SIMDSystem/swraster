@@ -13,6 +13,16 @@ pub struct PackedTextureLevel {
     pub w: i32,
     pub h: i32,
     pub rgb: Vec<u32>, // canonical 0x00RRGGBB
+    /// Same texels with column 0 repeated at the end of each row (stride w + 1), so
+    /// the fixed-point sampler reads a wrapped pair with one unaligned 64-bit load.
+    pub rgb_wrap: Vec<u32>,
+}
+
+impl PackedTextureLevel {
+    fn new(w: i32, h: i32, rgb: Vec<u32>) -> Self {
+        let rgb_wrap = rgb.chunks_exact(w as usize).flat_map(|row| row.iter().chain(&row[..1])).copied().collect();
+        Self { w, h, rgb, rgb_wrap }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +116,7 @@ pub fn make_packed_texture(src_w: i32, src_h: i32, source_rgb: Vec<u32>) -> Pack
         }
         b
     };
-    levels.push(PackedTextureLevel { w: base_w, h: base_h, rgb: base_rgb });
+    levels.push(PackedTextureLevel::new(base_w, base_h, base_rgb));
 
     loop {
         let (pw, ph) = {
@@ -142,7 +152,7 @@ pub fn make_packed_texture(src_w: i32, src_h: i32, source_rgb: Vec<u32>) -> Pack
                 }
             }
         }
-        levels.push(PackedTextureLevel { w: nw, h: nh, rgb: next });
+        levels.push(PackedTextureLevel::new(nw, nh, next));
     }
 
     PackedTexture { levels }

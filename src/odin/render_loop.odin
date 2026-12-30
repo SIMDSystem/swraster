@@ -328,6 +328,9 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 				if event.key == 'q' || event.key == 'Q' {
 					sync.atomic_store_explicit(&quad_path_enabled, !sync.atomic_load_explicit(&quad_path_enabled, .Relaxed), .Relaxed)
 				}
+				if event.key == 'i' || event.key == 'I' {
+					sync.atomic_store_explicit(&raster_fixed_point, !sync.atomic_load_explicit(&raster_fixed_point, .Relaxed), .Relaxed)
+				}
 				if event.key == 'b' || event.key == 'B' {
 					sync.atomic_store_explicit(&raster_hard_barrier, !sync.atomic_load_explicit(&raster_hard_barrier, .Relaxed), .Relaxed)
 				}
@@ -385,9 +388,11 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 		if fb_w != ctx.screen_width || fb_h != ctx.screen_height {
 			ctx.screen_width = fb_w; ctx.screen_height = fb_h
 			npix := int(fb_w * fb_h)
-			resize_f32_buffer(ctx.depth_buffer, npix, 1.0)
-			resize_f32_buffer(ctx.normal_buffer, npix * 3, 0.0)
-			resize_f32_buffer(ctx.linear_z_buffer, npix, LINEAR_Z_SKY)
+			resize_buffer(ctx.depth_buffer, npix, 1.0)
+			resize_buffer(ctx.normal_buffer, npix * 3, 0.0)
+			resize_buffer(ctx.linear_z_buffer, npix, LINEAR_Z_SKY)
+			resize_buffer(ctx.fixed_depth_buffer, npix, FIXED_DEPTH_SKY)
+			resize_buffer(ctx.fixed_normal_buffer, npix * 3, 0)
 			last_physics_time = ticks_ms()
 		}
 		ctx.fb = fb
@@ -593,6 +598,12 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 			rs.cone_buf_read = &ctx.cone_buffers[raster_buf_idx]
 			rs.depth_write_enabled = true
 			rs.frame_index = u32(frame_num)
+			rs.fixed_point = bool(sync.atomic_load_explicit(&raster_fixed_point, .Relaxed))
+			rs.fixed = Fixed_Target{
+				pixels = pixels, pitch = pitch,
+				depth = raw_data(ctx.fixed_depth_buffer^), normal = raw_data(ctx.fixed_normal_buffer^),
+				width = ctx.screen_width, height = ctx.screen_height, format = fb.format,
+			}
 		}
 
 		prof := ctx.profiler
@@ -652,8 +663,15 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 
 		raster_phase_start := perf_counter()
 		wait_for_raster_done()
+		// The overlays below test against whichever depth buffer this frame filled.
+		fixed := do_raster && ctx.raster_shared[raster_buf_idx].fixed_point
+		depth_view := Depth_View{ndc = raw_data(ctx.depth_buffer[:])}
+		if fixed {
+			p := &ctx.projection_buffers[raster_buf_idx]
+			depth_view = {linear = raw_data(ctx.fixed_depth_buffer^), p22 = p.m[2][2], p23 = p.m[2][3], scale = FIXED_DEPTH_SCALE}
+		}
 		if do_raster && ctx.raster_shared[raster_buf_idx].use_spotlight {
-			draw_spotlight_luminaire(pixels, pitch, raw_data(ctx.depth_buffer[:]), ctx.screen_width, ctx.screen_height, fb.format, &ctx.projection_buffers[raster_buf_idx], ctx.raster_shared[raster_buf_idx].light_pos)
+			draw_spotlight_luminaire(pixels, pitch, &depth_view, ctx.screen_width, ctx.screen_height, fb.format, &ctx.projection_buffers[raster_buf_idx], ctx.raster_shared[raster_buf_idx].light_pos)
 		}
 		raster_phase_end := perf_counter()
 
@@ -696,16 +714,16 @@ run_render_loop :: proc(ctx: ^Renderer_Context) {
 			if visible[a] && visible[b] {
 				if do_raster {
 					rs := &ctx.raster_shared[raster_buf_idx]
-					draw_lit_shadowed_line_depth(pixels, pitch, raw_data(ctx.depth_buffer[:]), sx[a], sy[a], sz[a], eye_corners[a], invw[a], sx[b], sy[b], sz[b], eye_corners[b], invw[b], ctx.screen_width, ctx.screen_height, fb.format, rs.shadow_depth, rs.shadow_size, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, &ctx.shadow_matrix_buffers[raster_buf_idx])
+					draw_lit_shadowed_line_depth(pixels, pitch, &depth_view, sx[a], sy[a], sz[a], eye_corners[a], invw[a], sx[b], sy[b], sz[b], eye_corners[b], invw[b], ctx.screen_width, ctx.screen_height, fb.format, rs.shadow_depth, rs.shadow_size, rs.light_pos, rs.spot_dir, rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos, &ctx.shadow_matrix_buffers[raster_buf_idx])
 				} else {
 					wire_color := pack_rgb_fast(fb.format, 255, 255, 0)
-					draw_line_depth(pixels, pitch, raw_data(ctx.depth_buffer[:]), sx[a], sy[a], sz[a], sx[b], sy[b], sz[b], wire_color, ctx.screen_width, ctx.screen_height)
+					draw_line_depth(pixels, pitch, &depth_view, sx[a], sy[a], sz[a], sx[b], sy[b], sz[b], wire_color, ctx.screen_width, ctx.screen_height)
 				}
 			}
 		}
 
 		fps_counter_draw(ctx.fps_counter, pixels, pitch, fb_w, fb.format)
-		label := fmt.tprintf("ODIN %d/%d", pool_active, k_eff)
+		label := fmt.tprintf("ODIN %d/%d %s", pool_active, k_eff, fixed ? "i16" : "f32")
 		draw_text(pixels, pitch, 20, 20, label, 255, 255, 255, fb.format)
 
 		draw_end_ts := perf_counter()

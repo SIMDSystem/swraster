@@ -100,7 +100,7 @@ init_tri_ref_slots :: proc(list: ^Tri_Ref_List, n: int) {
 	resize(list, n)
 }
 
-resize_f32_buffer :: proc(buf: ^[dynamic]f32, n: int, fill: f32) {
+resize_buffer :: proc(buf: ^[dynamic]$T, n: int, fill: T) {
 	if cap(buf^) < n do reserve(buf, n)
 	resize(buf, n)
 	for i in 0 ..< n {

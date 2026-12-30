@@ -53,6 +53,8 @@ frame_buffer_indices :: proc(frame_num: i32) -> (tl_buf_idx, raster_buf_idx: int
 raster_pass:              i32
 raster_pass_tiles_done:   [RASTER_PASS_COUNT]i32
 raster_hard_barrier:      b32
+// I-key toggle: int16 raster back end (true) or float32 (false); read once per frame.
+raster_fixed_point:       b32
 
 mtx_main: Mutex
 cv_main:  Condition
@@ -126,6 +128,7 @@ init_thread_counts :: proc() {
 	sync.atomic_store_explicit(&pool_workers_done, 0, .Relaxed)
 	sync.atomic_store_explicit(&raster_pass, i32(RASTER_PASS_COUNT), .Relaxed)
 	sync.atomic_store_explicit(&raster_hard_barrier, false, .Relaxed)
+	sync.atomic_store_explicit(&raster_fixed_point, true, .Relaxed)
 	sync.atomic_store_explicit(&tl_done_counter, 0, .Relaxed)
 	for i in 0 ..< RASTER_PASS_COUNT {
 		sync.atomic_store_explicit(&raster_pass_tiles_done[i], 0, .Relaxed)

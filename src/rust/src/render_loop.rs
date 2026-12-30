@@ -7,7 +7,7 @@
 
 use crate::clip::{self, ClipVertex, VertexVaryings};
 use crate::cull::{self, OccluderEye};
-use crate::draw::{self, TriangleShader};
+use crate::draw::{self, DepthView, TriangleShader};
 use crate::fps::FpsCounter;
 use crate::geometry::{self as geom, Face, RenderVertexList, Vertex3D};
 use crate::jolt;
@@ -16,11 +16,13 @@ use crate::physics::PhysicsPipeline;
 use crate::physics_setup;
 use crate::pixel;
 use crate::platform::{PixelFormat, FB_FORMAT};
+use crate::raster_fixed::{self, FixedLighting, FixedTarget, Rect};
 use crate::render_buffers::{InstanceDepth, InstancePose, LuminaireConeBuffer, PoseSnapshot, RenderTriangle, ShadowBoxBuffer, ShadowTriangle, TriRef, TrianglePool};
 use crate::render_config as config;
 use crate::scene::{self, CubeInstance, InitialInstanceState, WallData};
 use crate::profiler::{self, Interval, Profiler};
 use crate::shadow::{self, ShadowVertex};
+use crate::ssao_fixed;
 use crate::texture::{self, PackedTexture};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
@@ -79,6 +81,9 @@ pub struct RenderState {
     depth: Vec<f32>,
     normal: Vec<f32>,
     linear_z: Vec<f32>,
+    // The int16 path's own depth and normal planes (raster_fixed.rs).
+    fixed_depth: Vec<u16>,
+    fixed_normal: Vec<i16>,
     shadow_depth: Vec<u16>,
 
     // Double-buffered T&L output: frame N's T&L writes [tl_idx] while raster
@@ -539,6 +544,8 @@ impl RenderState {
             depth: vec![1.0; npix],
             normal: vec![0.0; npix * 3],
             linear_z: vec![config::LINEAR_Z_SKY; npix],
+            fixed_depth: vec![raster_fixed::DEPTH_SKY; npix],
+            fixed_normal: vec![0; npix * 3],
             shadow_depth: vec![0u16; shadow_px],
             opaque,
             trans,
@@ -583,6 +590,8 @@ impl RenderState {
         self.depth = vec![1.0; npix];
         self.normal = vec![0.0; npix * 3];
         self.linear_z = vec![config::LINEAR_Z_SKY; npix];
+        self.fixed_depth = vec![raster_fixed::DEPTH_SKY; npix];
+        self.fixed_normal = vec![0; npix * 3];
     }
 
     pub fn frame(&mut self, fb: &mut [u32], w: i32, h: i32, now_ms: u64) {
@@ -668,6 +677,16 @@ impl RenderState {
         let w_bins_ptr = self.bins[tl_idx].tiles.as_mut_ptr();
         let r_pools_ptr = self.pools[raster_idx].as_ptr();
         let w_pools_ptr = self.pools[tl_idx].as_mut_ptr();
+        // The I-key choice, latched once so both plans and the overlays agree.
+        let fixed = (do_raster && raster_fixed::ENABLED.load(Ordering::Relaxed)).then(|| FixedTarget {
+            pixels: pix_ptr,
+            pitch: w,
+            depth: self.fixed_depth.as_mut_ptr(),
+            normal: self.fixed_normal.as_mut_ptr(),
+            width: w,
+            height: h,
+            format: self.format,
+        });
 
         // Phase 1 kick: fire the previous frame's raster now so its shadow pre-pass
         // overlaps the T&L setup below. The plan's T&L fields are placeholders here;
@@ -681,6 +700,7 @@ impl RenderState {
             normal: normal_ptr,
             linz: linz_ptr,
             sdepth: sdepth_ptr,
+            fixed,
             w,
             h,
             pitch: w,
@@ -875,6 +895,7 @@ impl RenderState {
             normal: normal_ptr,
             linz: linz_ptr,
             sdepth: sdepth_ptr,
+            fixed,
             w,
             h,
             pitch: w,
@@ -964,14 +985,14 @@ impl RenderState {
         // Single-threaded overlays (glare + wireframe); or clear on the first frame,
         // which has no geometry yet.
         if do_raster {
-            self.draw_overlays(fb, w, h, fp_raster);
+            self.draw_overlays(fb, w, h, fp_raster, fixed.is_some());
         } else {
             fb.fill(clear_color);
         }
 
         // FPS, then the profiler (drawn last so it sits on top).
         self.fps.draw(fb, w, w, &self.format);
-        let label = format!("RUST {}/{}", nthreads, tl_workers);
+        let label = format!("RUST {}/{} {}", nthreads, tl_workers, if fixed.is_some() { "i16" } else { "f32" });
         pixel::draw_text(fb, w, 20, 20, &label, 255, 255, 255, &self.format);
         self.fps.tick(now_ms);
 
@@ -1007,15 +1028,24 @@ impl RenderState {
     }
 
     // Spotlight glare + tumbling-box wireframe, drawn after the raster completes.
-    fn draw_overlays(&mut self, fb: &mut [u32], w: i32, h: i32, fp: FrameParams) {
+    fn draw_overlays(&mut self, fb: &mut [u32], w: i32, h: i32, fp: FrameParams, fixed: bool) {
         let overlay_t0 = self.profiler.now();
         let format = self.format;
         let shadow_size = config::SHADOW_MAP_SIZE;
         let pitch = w;
         let pix = fb.as_mut_ptr();
-        let depth = self.depth.as_mut_ptr();
         let sdepth = self.shadow_depth.as_ptr();
         let projection = fp.projection;
+        let depth = if fixed {
+            DepthView::Linear {
+                depth: self.fixed_depth.as_mut_ptr(),
+                p22: projection.m[2][2],
+                p23: projection.m[2][3],
+                scale: raster_fixed::DEPTH_SCALE,
+            }
+        } else {
+            DepthView::Ndc(self.depth.as_mut_ptr())
+        };
         let view = fp.view;
         let shadow_matrix = fp.shadow_matrix;
         let light_pos = fp.light_pos;
@@ -1522,6 +1552,9 @@ struct FramePlan {
     normal: *mut f32,
     linz: *mut f32,
     sdepth: *mut u16,
+    // int16 back end instead of float32 for every raster pass of this frame. The
+    // two paths keep separate depth and normal buffers.
+    fixed: Option<FixedTarget>,
     w: i32,
     h: i32,
     pitch: i32,
@@ -1578,6 +1611,7 @@ impl Default for FramePlan {
             normal: std::ptr::null_mut(),
             linz: std::ptr::null_mut(),
             sdepth: std::ptr::null_mut(),
+            fixed: None,
             w: 0,
             h: 0,
             pitch: 0,
@@ -1936,6 +1970,11 @@ impl<'a> WorkerCtx<'a> {
             let pools = self.r_pools();
             let draw_tri = |r: TriRef| {
                 let tri = &pools[r.worker()].shadow[r.index()];
+                if self.plan.fixed.is_some() {
+                    let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
+                    raster_fixed::draw_shadow_triangle_fixed(sd, ss, &tri.v0, &tri.v1, &tri.v2, tile, tri.screendoor_mask);
+                    return;
+                }
                 shadow::draw_shadow_triangle_strip(sd, ss, &tri.v0, &tri.v1, &tri.v2, x0, x1, y0, y1, tri.screendoor_mask);
             };
             if config::ENABLE_SHADOW_TRIANGLE_SORT {
@@ -1990,12 +2029,33 @@ impl<'a> WorkerCtx<'a> {
             let nx = (x1 - x0 + 1) as usize;
             for y in y0..=y1 {
                 std::slice::from_raw_parts_mut(pix.add((y * pitch + x0) as usize), nx).fill(self.plan.clear_color);
+                if let Some(target) = &self.plan.fixed {
+                    std::slice::from_raw_parts_mut(target.depth.add((y * w + x0) as usize), nx).fill(raster_fixed::DEPTH_SKY);
+                    continue;
+                }
                 std::slice::from_raw_parts_mut(depth.add((y * w + x0) as usize), nx).fill(1.0);
                 std::slice::from_raw_parts_mut(linz.add((y * w + x0) as usize), nx).fill(config::LINEAR_Z_SKY);
             }
+            let light = FixedLighting {
+                light_dir: fp.light_dir,
+                light_pos: fp.light_pos,
+                spot_dir: fp.spot_dir,
+                use_spotlight: fp.use_spotlight,
+                spot_inner_cos: fp.spot_inner_cos,
+                spot_outer_cos: fp.spot_outer_cos,
+                shadow_depth: sdc,
+                shadow_size: self.plan.shadow_size,
+            };
             let pools = self.r_pools();
             let draw = |r: TriRef, depth_write: bool| {
                 let tri = &pools[r.worker()].rgb[r.index()];
+                if let Some(target) = &self.plan.fixed {
+                    let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
+                    raster_fixed::draw_triangle_fixed(
+                        target, &light, &tri.v0, &tri.v1, &tri.v2, &tri.rgb_setup, tex_opt(textures, tri.texture_id), tile, depth_write,
+                    );
+                    return;
+                }
                 let shader = if tri.debug_unlit_red { TriangleShader::DebugUnlitRed } else { TriangleShader::Lit };
                 draw::draw_triangle_barycentric_strip(
                     pix, pitch, depth, normal, linz, w, h, &tri.v0, &tri.v1, &tri.v2, &fmt, tex_opt(textures, tri.texture_id),
@@ -2064,6 +2124,11 @@ impl<'a> WorkerCtx<'a> {
             return;
         }
         unsafe {
+            if let Some(target) = &self.plan.fixed {
+                let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
+                ssao_fixed::apply_ssao_fixed(target, tile, self.plan.frame_index, self.plan.proj00, self.plan.proj11);
+                return;
+            }
             draw::apply_ssao_strip(
                 self.plan.pix, self.plan.pitch, self.plan.linz as *const f32, self.plan.normal as *const f32, w, h,
                 &self.plan.format, x0, x1, y0, y1, self.plan.frame_index, self.plan.proj00, self.plan.proj11,
@@ -2085,6 +2150,11 @@ impl<'a> WorkerCtx<'a> {
             return;
         }
         unsafe {
+            if let Some(target) = &self.plan.fixed {
+                let tile = Rect { x_min: x0, x_max: x1, y_min: y0, y_max: y1 };
+                raster_fixed::draw_cone_fixed(target, cone, fp.light_pos, fp.spot_dir, tile);
+                return;
+            }
             draw::draw_spotlight_cone_strip(
                 self.plan.pix, self.plan.pitch, self.plan.depth, w, h, &self.plan.format, cone, fp.light_pos, fp.spot_dir,
                 fp.spot_outer_cos, x0, x1, y0, y1,
