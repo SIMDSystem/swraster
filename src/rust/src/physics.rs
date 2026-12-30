@@ -3,7 +3,19 @@
 
 use crate::jolt::{self, Quat, Vec3};
 use crate::render_buffers::{InstancePose, PoseSnapshot};
+use crate::platform;
 use crate::scene::{CubeInstance, WallData};
+use std::time::Instant;
+
+/// Time spent in `step` since the last `reset`, for --threadperf.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
+pub struct StepTimes {
+    pub wall_ms: f64,
+    pub cpu_ms: f64, // whole process, so it includes the pool running alongside
+    pub update_ms: f64,
+    pub sync_ms: f64,
+}
 
 pub struct PhysicsPipeline {
     pub system: *mut jolt::PhysicsSystem,
@@ -12,6 +24,7 @@ pub struct PhysicsPipeline {
     pub job_system: *mut jolt::JobSystem,
     pub sim_time: f32,
     pub sequence: u64,
+    pub times: StepTimes,
 }
 
 // SAFETY: raw Jolt handles, but step() only ever runs on the one thread calling
@@ -25,7 +38,7 @@ impl PhysicsPipeline {
         temp_allocator: *mut jolt::TempAllocator,
         job_system: *mut jolt::JobSystem,
     ) -> Self {
-        Self { system, body_interface, temp_allocator, job_system, sim_time: 0.0, sequence: 0 }
+        Self { system, body_interface, temp_allocator, job_system, sim_time: 0.0, sequence: 0, times: StepTimes::default() }
     }
 
     /// Advance the simulation and export instance poses into `out_snapshot`.
@@ -38,6 +51,8 @@ impl PhysicsPipeline {
         walls: &[WallData],
         out_snapshot: &mut PoseSnapshot,
     ) {
+        let cpu_start = platform::process_cpu_ms();
+        let step_start = Instant::now();
         let box_rot = Quat::s_euler_angles(Vec3::new(target_time * 0.8, target_time * 0.6, target_time * 0.4));
         for wall in walls {
             let rotated_pos = box_rot.rotate(wall.local_pos);
@@ -51,9 +66,11 @@ impl PhysicsPipeline {
         if collision_steps > 4 {
             collision_steps = 4;
         }
+        let update_start = Instant::now();
         unsafe {
             jolt::jph_physics_system_update(self.system, delta_time, collision_steps, self.temp_allocator, self.job_system);
         }
+        let update_end = Instant::now();
 
         out_snapshot.sim_time = target_time;
         out_snapshot.sequence = sequence;
@@ -86,6 +103,13 @@ impl PhysicsPipeline {
         }
         self.sim_time = target_time;
         self.sequence = sequence;
+
+        let end = Instant::now();
+        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+        self.times.wall_ms += ms(step_start, end);
+        self.times.update_ms += ms(update_start, update_end);
+        self.times.sync_ms += ms(update_end, end);
+        self.times.cpu_ms += platform::process_cpu_ms() - cpu_start;
     }
 
     /// Reset all bodies to their captured initial states (animation reset).
@@ -128,5 +152,6 @@ impl PhysicsPipeline {
         unsafe { jolt::jph_physics_system_optimize_broadphase(self.system) };
         self.sim_time = 0.0;
         self.sequence = 0;
+        self.times = StepTimes::default();
     }
 }

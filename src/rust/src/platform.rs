@@ -100,3 +100,61 @@ pub fn asset_candidates(basename: &str) -> Vec<String> {
     out.push(basename.to_string());
     out
 }
+
+/// User + kernel CPU time of this process.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn process_cpu_ms() -> f64 {
+    #[cfg(target_os = "macos")]
+    type Usec = i32;
+    #[cfg(target_os = "linux")]
+    type Usec = i64;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Timeval {
+        sec: i64,
+        usec: Usec,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rusage {
+        utime: Timeval,
+        stime: Timeval,
+        rest: [i64; 14],
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    let mut u = Rusage::default();
+    if unsafe { getrusage(0, &mut u) } != 0 {
+        return 0.0;
+    }
+    let ms = |t: Timeval| t.sec as f64 * 1000.0 + t.usec as f64 * 0.001;
+    ms(u.utime) + ms(u.stime)
+}
+
+/// User + kernel CPU time of this process.
+#[cfg(windows)]
+pub fn process_cpu_ms() -> f64 {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(process: *mut std::ffi::c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0.0;
+    }
+    let ms = |t: FileTime| (((t.high as u64) << 32) | t.low as u64) as f64 * 1e-4; // 100 ns units
+    ms(k) + ms(u)
+}
+
+#[cfg(target_os = "emscripten")]
+pub fn process_cpu_ms() -> f64 {
+    0.0
+}

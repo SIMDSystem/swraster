@@ -25,7 +25,7 @@ use crate::shadow::{self, ShadowVertex};
 use crate::ssao_fixed;
 use crate::texture::{self, PackedTexture};
 #[cfg(not(target_os = "emscripten"))]
-use crate::threadperf::{ThreadPerf, Tick};
+use crate::threadperf::{self, ThreadPerf};
 use crate::tl_simd::{self, CullLists, EyeVertex, TileRange};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
@@ -118,7 +118,7 @@ pub struct RenderState {
 
     profiler: Profiler,
 
-    // --threadperf sweep benchmark; None in normal runs. Native-only (no CLI on web).
+    // The --threadperf sweep; None in normal runs.
     #[cfg(not(target_os = "emscripten"))]
     threadperf: Option<ThreadPerf>,
 }
@@ -448,6 +448,10 @@ impl RenderState {
             let hw = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(2);
             (2 * hw).clamp(16, 20)
         };
+        #[cfg(not(target_os = "emscripten"))]
+        let threadperf = ThreadPerf::from_args();
+        #[cfg(not(target_os = "emscripten"))]
+        let num_threads = if threadperf.is_some() { threadperf::MAX_THREADS as usize } else { num_threads };
         config::NUM_TL_THREADS.store(16.min(num_threads) as i32, Ordering::Relaxed);
         let pool = RenderPool::new(num_threads);
 
@@ -514,42 +518,47 @@ impl RenderState {
             profiler_unfreeze: false,
             profiler: Profiler::new(num_threads),
             #[cfg(not(target_os = "emscripten"))]
-            threadperf: None,
+            threadperf,
             pool,
         }
     }
 
-    /// Install a `--threadperf` sweep and apply its first worker-count combination.
+    /// Call after each present; true once a `--threadperf` sweep is finished and the
+    /// caller should exit.
     #[cfg(not(target_os = "emscripten"))]
-    pub fn begin_threadperf(&mut self, tp: ThreadPerf) {
-        let v = tp.first();
-        self.set_worker_counts(v.raster, v.tl);
-        self.threadperf = Some(tp);
+    pub fn threadperf_end_frame(&mut self) -> bool {
+        let physics = self.physics.times;
+        self.threadperf.as_mut().is_some_and(|tp| tp.end_frame(physics))
     }
 
-    /// Count a frame against the active sweep; returns true once it is finished and
-    /// the caller should exit. A no-op (false) when `--threadperf` is not active.
+    // First frame of a sweep variant: apply its worker counts and restart the scene,
+    // so every variant renders the same animation. The pool is parked between frames.
     #[cfg(not(target_os = "emscripten"))]
-    pub fn threadperf_tick(&mut self, now_ms: u64) -> bool {
-        let tick = match self.threadperf.as_mut() {
-            Some(tp) => tp.tick(now_ms),
-            None => return false,
+    fn threadperf_begin_frame(&mut self, now_ms: u64) {
+        let Some(v) = self.threadperf.as_ref().and_then(|tp| tp.pending_variant()) else {
+            return;
         };
-        match tick {
-            Tick::Continue => false,
-            Tick::Done => true,
-            Tick::Switch(v) => {
-                self.set_worker_counts(v.raster, v.tl);
-                false
-            }
+        self.active_workers = v.raster as usize;
+        config::NUM_TL_THREADS.store(v.tl, Ordering::Relaxed);
+        self.reset_animation(now_ms);
+        if let Some(tp) = self.threadperf.as_mut() {
+            tp.start_variant();
         }
     }
 
     #[cfg(not(target_os = "emscripten"))]
-    fn set_worker_counts(&mut self, raster: i32, tl: i32) {
-        let max = self.num_threads.max(1) as i32;
-        self.active_workers = raster.clamp(1, max) as usize;
-        config::NUM_TL_THREADS.store(tl.clamp(1, self.active_workers as i32), Ordering::Relaxed);
+    fn reset_animation(&mut self, now_ms: u64) {
+        self.physics.reset(&self.instances, &self.walls, &self.initial_states);
+        for snap in &mut self.snapshots {
+            scene::write_instance_pose_snapshot(snap, &self.instances, 0.0, 0);
+        }
+        self.snap_read = 0;
+        self.sim_time = 0.0;
+        self.frame_num = 1;
+        self.last_physics_ms = now_ms;
+        self.fps.start(now_ms);
+        // Neither triangle buffer holds a frame of the restarted animation.
+        self.frame_params = Default::default();
     }
 
     fn ensure_screen_size(&mut self, w: i32, h: i32) {
@@ -573,6 +582,8 @@ impl RenderState {
             self.last_physics_ms = now_ms;
             self.started = true;
         }
+        #[cfg(not(target_os = "emscripten"))]
+        self.threadperf_begin_frame(now_ms);
         self.profiler.set_frozen(self.paused && !self.profiler_unfreeze);
         self.profiler.begin_frame();
 
@@ -912,6 +923,8 @@ impl RenderState {
         // the pool's T&L(N) ‖ raster(N-1). Physics writes the back snapshot; the
         // pool reads the disjoint front one.
         self.pool.publish_tl(plan);
+        #[cfg(not(target_os = "emscripten"))]
+        let published = self.profiler.now();
 
         let physics_iv = if run_physics {
             let t0 = self.profiler.now();
@@ -921,7 +934,19 @@ impl RenderState {
             None
         };
 
+        #[cfg(not(target_os = "emscripten"))]
+        let wait_start = self.profiler.now();
         self.pool.wait();
+        // One wait covers raster and T&L here, so split it at the last raster span.
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some(tp) = self.threadperf.as_mut().filter(|_| do_raster) {
+            let wait_end = self.profiler.now();
+            let raster_end = (0..nthreads)
+                .flat_map(|wid| self.pool.local(wid).r_ivs.iter().map(|iv| iv.end))
+                .fold(published, u64::max);
+            let tail = wait_end.saturating_sub(raster_end.max(wait_start));
+            tp.add_raster((raster_end - published) as f64 * 1e-6, tail as f64 * 1e-6);
+        }
 
         // Record profiler intervals from the worker locals. (The flat-global merge
         // for this frame's T&L output is deferred to the top of the next frame.)
