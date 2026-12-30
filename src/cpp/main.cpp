@@ -171,28 +171,25 @@ int main(int argc, char** argv) {
     if (surface_tiles)  Platform::FreeSurface(surface_tiles);
 
     // ----- 4. Geometry -----
-    RenderVertexList cube_vertices, sphere_vertices, torus_vertices, teapot_vertices, smallball_vertices, ground_vertices, lamp_vertices;
-    std::vector<Face>  cube_faces,    sphere_faces,    torus_faces,    teapot_faces,    smallball_faces,    ground_faces,    lamp_faces;
-    generate_cube  (cube_vertices,   cube_faces);
-    generate_sphere(1.3f, 16, 16,    sphere_vertices, sphere_faces);
-    generate_torus (1.0f, 0.4f, 32, 10, torus_vertices, torus_faces);
-    generate_teapot(teapot_vertices, teapot_faces);
-    generate_sphere(0.3f, 8, 6,      smallball_vertices, smallball_faces);
-    generate_spotlight_housing(0.5f, 20, 12, 35.0f, lamp_vertices, lamp_faces);
-
-    const float box_half   = 6.0f;
-    const float wall_thick = 1.0f;
-    const float ground_y   = -(sqrtf(3.0f) * box_half + wall_thick + 0.5f);
+    // Indexed by CubeInstance::type.
+    Mesh meshes[7];
+    auto add_mesh = [&](int type, auto&& generate) {
+        RenderVertexList  vertices;
+        std::vector<Face> faces;
+        generate(vertices, faces);
+        meshes[type] = build_mesh(vertices, faces);
+    };
+    const float box_half    = 6.0f;
+    const float wall_thick  = 1.0f;
+    const float ground_y    = -(sqrtf(3.0f) * box_half + wall_thick + 0.5f);
     const float ground_half = 48.0f;
-    build_ground_geometry(ground_half, ground_vertices, ground_faces);
-
-    const float cube_bound_radius      = compute_bound_radius(cube_vertices);
-    const float sphere_bound_radius    = compute_bound_radius(sphere_vertices);
-    const float torus_bound_radius     = compute_bound_radius(torus_vertices);
-    const float teapot_bound_radius    = compute_bound_radius(teapot_vertices);
-    const float smallball_bound_radius = compute_bound_radius(smallball_vertices);
-    const float ground_bound_radius    = compute_bound_radius(ground_vertices);
-    const float lamp_bound_radius      = compute_bound_radius(lamp_vertices);
+    add_mesh(0, [](auto& v, auto& f) { generate_cube(v, f); });
+    add_mesh(1, [](auto& v, auto& f) { generate_sphere(1.3f, 16, 16, v, f); });
+    add_mesh(2, [](auto& v, auto& f) { generate_torus(1.0f, 0.4f, 32, 10, v, f); });
+    add_mesh(3, [](auto& v, auto& f) { generate_teapot(v, f); });
+    add_mesh(4, [](auto& v, auto& f) { generate_sphere(0.3f, 8, 6, v, f); });
+    add_mesh(5, [&](auto& v, auto& f) { build_ground_geometry(ground_half, v, f); });
+    add_mesh(6, [](auto& v, auto& f) { generate_spotlight_housing(0.5f, 20, 12, 35.0f, v, f); });
 
     // ----- 5. Jolt physics + scene -----
     register_jolt_callbacks();
@@ -297,8 +294,8 @@ int main(int argc, char** argv) {
     LuminaireConeBuffer cone_buffers[2];
     for (int b = 0; b < 2; b++) {
         // Pre-reserve so the first cone build doesn't allocate inside T&L timing.
-        cone_buffers[b].tris.reserve(LUMINAIRE_CONE_SEGMENTS);
-        cone_buffers[b].valid = false;
+        cone_buffers[b].vertices.reserve(3 * LUMINAIRE_CONE_SEGMENTS);
+        cone_buffers[b].tris.grow(LUMINAIRE_CONE_SEGMENTS);
     }
     Vector3f light_dir_buffers[2], light_pos_buffers[2], spot_dir_buffers[2];
     Matrix4f view_matrix_buffers[2], projection_buffers[2], shadow_matrix_buffers[2];
@@ -313,8 +310,10 @@ int main(int argc, char** argv) {
     for (auto& pools : triangle_pools) {
         pools.resize(launched_tl_threads);
         for (auto& pool : pools) {
-            pool.rgb.reserve(4096);
-            pool.shadow.reserve(4096);
+            pool.vertices.grow(4096);
+            pool.shadow_vertices.grow(4096);
+            pool.rgb.grow(4096);
+            pool.shadow.grow(4096);
         }
     }
     for (auto& out : tl_thread_outputs) {
@@ -358,21 +357,7 @@ int main(int argc, char** argv) {
     ctx.screen_width    = screen_width;
     ctx.screen_height   = screen_height;
 
-    ctx.cube_vertices      = &cube_vertices;      ctx.cube_faces      = &cube_faces;
-    ctx.sphere_vertices    = &sphere_vertices;    ctx.sphere_faces    = &sphere_faces;
-    ctx.torus_vertices     = &torus_vertices;     ctx.torus_faces     = &torus_faces;
-    ctx.teapot_vertices    = &teapot_vertices;    ctx.teapot_faces    = &teapot_faces;
-    ctx.smallball_vertices = &smallball_vertices; ctx.smallball_faces = &smallball_faces;
-    ctx.ground_vertices    = &ground_vertices;    ctx.ground_faces    = &ground_faces;
-    ctx.lamp_vertices      = &lamp_vertices;      ctx.lamp_faces      = &lamp_faces;
-
-    ctx.cube_bound_radius      = cube_bound_radius;
-    ctx.sphere_bound_radius    = sphere_bound_radius;
-    ctx.torus_bound_radius     = torus_bound_radius;
-    ctx.teapot_bound_radius    = teapot_bound_radius;
-    ctx.smallball_bound_radius = smallball_bound_radius;
-    ctx.ground_bound_radius    = ground_bound_radius;
-    ctx.lamp_bound_radius      = lamp_bound_radius;
+    ctx.meshes = meshes;
     ctx.lamp_instance_index    = lamp_instance_index;
 
     ctx.instances               = &instances;

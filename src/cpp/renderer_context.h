@@ -27,29 +27,7 @@ struct RendererContext {
     int          screen_height   = 0;
 
     // ----- Static geometry -----
-    const RenderVertexList* cube_vertices       = nullptr;
-    const std::vector<Face>* cube_faces         = nullptr;
-    const RenderVertexList* sphere_vertices     = nullptr;
-    const std::vector<Face>* sphere_faces       = nullptr;
-    const RenderVertexList* torus_vertices      = nullptr;
-    const std::vector<Face>* torus_faces        = nullptr;
-    const RenderVertexList* teapot_vertices     = nullptr;
-    const std::vector<Face>* teapot_faces       = nullptr;
-    const RenderVertexList* smallball_vertices  = nullptr;
-    const std::vector<Face>* smallball_faces    = nullptr;
-    const RenderVertexList* ground_vertices     = nullptr;
-    const std::vector<Face>* ground_faces       = nullptr;
-    const RenderVertexList* lamp_vertices       = nullptr; // spotlight housing shell
-    const std::vector<Face>* lamp_faces         = nullptr;
-
-    // ----- Per-type bounding sphere radii (constants once scene is built) -----
-    float cube_bound_radius       = 0.0f;
-    float sphere_bound_radius     = 0.0f;
-    float torus_bound_radius      = 0.0f;
-    float teapot_bound_radius     = 0.0f;
-    float smallball_bound_radius  = 0.0f;
-    float ground_bound_radius     = 0.0f;
-    float lamp_bound_radius       = 0.0f;
+    const Mesh* meshes = nullptr; // indexed by CubeInstance::type
 
     // Index of the render-only spotlight-housing instance (-1 if none); its pose
     // is injected each frame to track the moving light.

@@ -60,15 +60,7 @@ Eigen::Matrix4f build_shadow_tex_matrix(const Eigen::Matrix4f& view_matrix, cons
 Eigen::Matrix4f build_spot_shadow_tex_matrix(const Eigen::Matrix4f& light_view_eye,
                                              float fov_degrees, float near_plane, float far_plane);
 
-// `transform`'s 3x3 must be orthonormal (rigid-body); normals reuse it directly.
-void transform_vertices(const RenderVertexList& source_vertices,
-                        RenderVertexList& transformed_vertices,
-                        const Eigen::Matrix4f& transform);
-
-bool is_back_face(const Vertex3D& v0, const Vertex3D& v1, const Vertex3D& v2);
 bool is_back_face_clip_vertices(const ClipVertex& v0, const ClipVertex& v1, const ClipVertex& v2);
-
-VertexVaryings project_vertex(const Vertex3D& v3d, int screen_width, int screen_height);
 
 VertexVaryings project_clip_vertex(const ClipVertex& v, const Eigen::Matrix4f& projection,
                                    const Eigen::Matrix4f& shadow_matrix,

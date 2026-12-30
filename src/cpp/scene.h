@@ -41,7 +41,6 @@ struct WallData {
     JPH::Vec3   local_pos;
 };
 
-float compute_bound_radius(const RenderVertexList& vertices);
 
 void build_ground_geometry(float ground_half,
                            RenderVertexList& out_vertices,

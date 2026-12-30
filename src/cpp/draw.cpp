@@ -1,4 +1,5 @@
 #include "draw.h"
+#include "tl_simd.h"
 
 #include <cmath>
 #include <cstring>
@@ -37,58 +38,6 @@ static inline float fast_rsqrt(float x) {
 #else
     return 1.0f / sqrtf(x);
 #endif
-}
-
-RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,
-                                                const VertexVaryings& v1,
-                                                const VertexVaryings& v2,
-                                                int screen_width, int screen_height) {
-    RasterTriangleSetup setup;
-    setup.x_min = (int)fminf(v0.x, fminf(v1.x, v2.x));
-    setup.x_max = (int)fmaxf(v0.x, fmaxf(v1.x, v2.x));
-    setup.y_min = (int)fminf(v0.y, fminf(v1.y, v2.y));
-    setup.y_max = (int)fmaxf(v0.y, fmaxf(v1.y, v2.y));
-
-    if (setup.x_min < 0) setup.x_min = 0;
-    if (setup.x_max >= screen_width)  setup.x_max = screen_width - 1;
-    if (setup.y_min < 0) setup.y_min = 0;
-    if (setup.y_max >= screen_height) setup.y_max = screen_height - 1;
-    if (setup.x_min > setup.x_max || setup.y_min > setup.y_max) return setup;
-
-    setup.area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
-    if (fabsf(setup.area) < 0.0001f) return setup;
-
-    setup.A0 = v2.y - v1.y; setup.B0 = v1.x - v2.x;
-    setup.A1 = v0.y - v2.y; setup.B1 = v2.x - v0.x;
-    setup.A2 = v1.y - v0.y; setup.B2 = v0.x - v1.x;
-
-    // Edge constants anchored at pixel-center (0.5,0.5), computed once per
-    // triangle so any tile gets identical edge values (watertight shared edges).
-    setup.K0 = setup.A0 * (0.5f - v2.x) + setup.B0 * (0.5f - v2.y);
-    setup.K1 = setup.A1 * (0.5f - v0.x) + setup.B1 * (0.5f - v0.y);
-    setup.K2 = setup.A2 * (0.5f - v1.x) + setup.B2 * (0.5f - v1.y);
-
-    setup.u0_w  = v0.u  * v0.inv_w; setup.u1_w  = v1.u  * v1.inv_w; setup.u2_w  = v2.u  * v2.inv_w;
-    setup.v0_w  = v0.v  * v0.inv_w; setup.v1_w  = v1.v  * v1.inv_w; setup.v2_w  = v2.v  * v2.inv_w;
-    setup.nx0_w = v0.nx * v0.inv_w; setup.nx1_w = v1.nx * v1.inv_w; setup.nx2_w = v2.nx * v2.inv_w;
-    setup.ny0_w = v0.ny * v0.inv_w; setup.ny1_w = v1.ny * v1.inv_w; setup.ny2_w = v2.ny * v2.inv_w;
-    setup.nz0_w = v0.nz * v0.inv_w; setup.nz1_w = v1.nz * v1.inv_w; setup.nz2_w = v2.nz * v2.inv_w;
-    setup.ex0_w = v0.ex * v0.inv_w; setup.ex1_w = v1.ex * v1.inv_w; setup.ex2_w = v2.ex * v2.inv_w;
-    setup.ey0_w = v0.ey * v0.inv_w; setup.ey1_w = v1.ey * v1.inv_w; setup.ey2_w = v2.ey * v2.inv_w;
-    setup.ez0_w = v0.ez * v0.inv_w; setup.ez1_w = v1.ez * v1.inv_w; setup.ez2_w = v2.ez * v2.inv_w;
-    setup.ss0_w = v0.ss * v0.inv_w; setup.ss1_w = v1.ss * v1.inv_w; setup.ss2_w = v2.ss * v2.inv_w;
-    setup.st0_w = v0.st * v0.inv_w; setup.st1_w = v1.st * v1.inv_w; setup.st2_w = v2.st * v2.inv_w;
-    setup.sr0_w = v0.sr * v0.inv_w; setup.sr1_w = v1.sr * v1.inv_w; setup.sr2_w = v2.sr * v2.inv_w;
-    setup.sq0_w = v0.sq * v0.inv_w; setup.sq1_w = v1.sq * v1.inv_w; setup.sq2_w = v2.sq * v2.inv_w;
-
-    float invw_min      = fminf(v0.inv_w, fminf(v1.inv_w, v2.inv_w));
-    float invw_max      = fmaxf(v0.inv_w, fmaxf(v1.inv_w, v2.inv_w));
-    float invw_rel_span = (invw_max - invw_min) / fmaxf(invw_max, 0.000001f);
-    float screen_extent = fmaxf((float)(setup.x_max - setup.x_min), (float)(setup.y_max - setup.y_min));
-    setup.perspective_correct_normals = (invw_rel_span * screen_extent) > NORMAL_PERSPECTIVE_THRESHOLD;
-    setup.opaque = (v0.a >= 0.995f && v1.a >= 0.995f && v2.a >= 0.995f);
-    setup.valid = true;
-    return setup;
 }
 
 void draw_pixel(uint8_t* pixels, int pitch, int x, int y, uint32_t color, int w, int h) {
@@ -275,8 +224,8 @@ TextureFootprint select_texture_footprint(const PackedTexture& texture, const Ra
     float A0 = setup.A0, B0 = setup.B0;
     float A1 = setup.A1, B1 = setup.B1;
     float A2 = setup.A2, B2 = setup.B2;
-    float u0_w = setup.u0_w, u1_w = setup.u1_w, u2_w = setup.u2_w;
-    float v0_w = setup.v0_w, v1_w = setup.v1_w, v2_w = setup.v2_w;
+    float u0_w = v0.u * v0.inv_w, u1_w = v1.u * v1.inv_w, u2_w = v2.u * v2.inv_w;
+    float v0_w = v0.v * v0.inv_w, v1_w = v1.v * v1.inv_w, v2_w = v2.v * v2.inv_w;
     const PackedTextureLevel& base = texture.levels[0];
     int mip_level = 0;
     // Perspective-correct texture footprint, evaluated in tile-local space.
@@ -373,27 +322,19 @@ TextureFootprint select_texture_footprint(const PackedTexture& texture, const Ra
 
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
                                      float* normal_buffer, float* linear_z,
-                                     int screen_width, int screen_height,
+                                     int screen_width,
                                      const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
+                                     const RasterTriangleSetup& setup,
                                      PixelFormat* format, const PackedTexture* texture,
                                      const Vector3f& light_dir, const Vector3f& light_pos, const Vector3f& spot_dir,
                                      bool use_spotlight, float spot_inner_cos, float spot_outer_cos,
                                      const ShadowDepth* shadow_depth, int shadow_size,
                                      int x_tile_min, int x_tile_max, int y_strip_min, int y_strip_max, bool depth_write,
-                                     TriangleShader shader,
-                                     const RasterTriangleSetup* precomputed_setup) {
-    RasterTriangleSetup fallback_setup;
-    const RasterTriangleSetup* setup = precomputed_setup;
-    if (!setup || !setup->valid) {
-        fallback_setup = build_raster_triangle_setup(v0, v1, v2, screen_width, screen_height);
-        setup = &fallback_setup;
-    }
-    if (!setup->valid) return;
-
-    int x_min = setup->x_min;
-    int x_max = setup->x_max;
-    int y_min = setup->y_min;
-    int y_max = setup->y_max;
+                                     TriangleShader shader) {
+    int x_min = setup.x_min;
+    int x_max = setup.x_max;
+    int y_min = setup.y_min;
+    int y_max = setup.y_max;
 
     if (x_min < 0) x_min = 0;
     if (x_max >= screen_width)  x_max = screen_width  - 1;
@@ -405,31 +346,31 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     if (y_min > y_max || x_min > x_max) return;
 
     // Edge functions w0:v1->v2, w1:v2->v0, w2:v0->v1; A=dw/dx, B=dw/dy.
-    float A0 = setup->A0, B0 = setup->B0;
-    float A1 = setup->A1, B1 = setup->B1;
-    float A2 = setup->A2, B2 = setup->B2;
+    float A0 = setup.A0, B0 = setup.B0;
+    float A1 = setup.A1, B1 = setup.B1;
+    float A2 = setup.A2, B2 = setup.B2;
 
     float fx0 = (float)x_min;
     float fy0 = (float)y_min;
-    float w0_row = A0 * fx0 + B0 * fy0 + setup->K0;
-    float w1_row = A1 * fx0 + B1 * fy0 + setup->K1;
-    float w2_row = A2 * fx0 + B2 * fy0 + setup->K2;
+    float w0_row = A0 * fx0 + B0 * fy0 + setup.K0;
+    float w1_row = A1 * fx0 + B1 * fy0 + setup.K1;
+    float w2_row = A2 * fx0 + B2 * fy0 + setup.K2;
 
     // Attributes pre-multiplied by 1/w for perspective-correct interpolation.
-    float u0_w  = setup->u0_w,  u1_w  = setup->u1_w,  u2_w  = setup->u2_w;
-    float v0_w  = setup->v0_w,  v1_w  = setup->v1_w,  v2_w  = setup->v2_w;
-    float nx0_w = setup->nx0_w, nx1_w = setup->nx1_w, nx2_w = setup->nx2_w;
-    float ny0_w = setup->ny0_w, ny1_w = setup->ny1_w, ny2_w = setup->ny2_w;
-    float nz0_w = setup->nz0_w, nz1_w = setup->nz1_w, nz2_w = setup->nz2_w;
-    float ex0_w = setup->ex0_w, ex1_w = setup->ex1_w, ex2_w = setup->ex2_w;
-    float ey0_w = setup->ey0_w, ey1_w = setup->ey1_w, ey2_w = setup->ey2_w;
-    float ez0_w = setup->ez0_w, ez1_w = setup->ez1_w, ez2_w = setup->ez2_w;
-    float ss0_w = setup->ss0_w, ss1_w = setup->ss1_w, ss2_w = setup->ss2_w;
-    float st0_w = setup->st0_w, st1_w = setup->st1_w, st2_w = setup->st2_w;
-    float sr0_w = setup->sr0_w, sr1_w = setup->sr1_w, sr2_w = setup->sr2_w;
-    float sq0_w = setup->sq0_w, sq1_w = setup->sq1_w, sq2_w = setup->sq2_w;
-    bool  perspective_correct_normals = setup->perspective_correct_normals;
-    bool  opaque = setup->opaque;
+    float u0_w  = v0.u * v0.inv_w,  u1_w  = v1.u * v1.inv_w,  u2_w  = v2.u * v2.inv_w;
+    float v0_w  = v0.v * v0.inv_w,  v1_w  = v1.v * v1.inv_w,  v2_w  = v2.v * v2.inv_w;
+    float nx0_w = v0.nx * v0.inv_w, nx1_w = v1.nx * v1.inv_w, nx2_w = v2.nx * v2.inv_w;
+    float ny0_w = v0.ny * v0.inv_w, ny1_w = v1.ny * v1.inv_w, ny2_w = v2.ny * v2.inv_w;
+    float nz0_w = v0.nz * v0.inv_w, nz1_w = v1.nz * v1.inv_w, nz2_w = v2.nz * v2.inv_w;
+    float ex0_w = v0.ex * v0.inv_w, ex1_w = v1.ex * v1.inv_w, ex2_w = v2.ex * v2.inv_w;
+    float ey0_w = v0.ey * v0.inv_w, ey1_w = v1.ey * v1.inv_w, ey2_w = v2.ey * v2.inv_w;
+    float ez0_w = v0.ez * v0.inv_w, ez1_w = v1.ez * v1.inv_w, ez2_w = v2.ez * v2.inv_w;
+    float ss0_w = v0.ss * v0.inv_w, ss1_w = v1.ss * v1.inv_w, ss2_w = v2.ss * v2.inv_w;
+    float st0_w = v0.st * v0.inv_w, st1_w = v1.st * v1.inv_w, st2_w = v2.st * v2.inv_w;
+    float sr0_w = v0.sr * v0.inv_w, sr1_w = v1.sr * v1.inv_w, sr2_w = v2.sr * v2.inv_w;
+    float sq0_w = v0.sq * v0.inv_w, sq1_w = v1.sq * v1.inv_w, sq2_w = v2.sq * v2.inv_w;
+    bool  perspective_correct_normals = setup.perspective_correct_normals;
+    bool  opaque = setup.opaque;
 
     bool has_texture = (texture && !texture->levels.empty() && !texture->levels[0].rgb.empty());
     const PackedTextureLevel* tex_level = nullptr;
@@ -437,7 +378,7 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
     float aniso_axis_v = 0.0f;
     int   aniso_taps   = 1;
     if (has_texture) {
-        TextureFootprint fp = select_texture_footprint(*texture, *setup, v0, v1, v2, x_min, x_max, y_min, y_max);
+        TextureFootprint fp = select_texture_footprint(*texture, setup, v0, v1, v2, x_min, x_max, y_min, y_max);
         tex_level    = fp.level;
         aniso_axis_u = fp.axis_u;
         aniso_axis_v = fp.axis_v;
@@ -858,8 +799,8 @@ void build_luminaire_cone_tl(LuminaireConeBuffer& out,
                              const Vector3f& spot_dir,
                              float spot_outer_cos,
                              int screen_width, int screen_height) {
-    out.tris.resize(LUMINAIRE_CONE_SEGMENTS);
-    out.valid = false;
+    out.vertices.clear();
+    out.tris.count = 0;
 
     Vector3f axis = spot_dir.normalized();
     float outer_angle = acosf(fmaxf(-1.0f, fminf(1.0f, spot_outer_cos)));
@@ -886,19 +827,10 @@ void build_luminaire_cone_tl(LuminaireConeBuffer& out,
         return true;
     };
 
-    // Segments that fail to project (apex/rim behind near) stay inert; buffer
-    // is valid if any survived, and the raster pass skips inert slots by inv_w.
+    // Segments that fail to project (apex/rim behind near) are left out.
+    TriangleIndices indices[LUMINAIRE_CONE_SEGMENTS];
     int emitted = 0;
     for (int i = 0; i < LUMINAIRE_CONE_SEGMENTS; i++) {
-        LuminaireConeTri& tri = out.tris[i];
-        // Inert default: zero-area so the rasterizer rejects it.
-        tri.v0 = VertexVaryings{};
-        tri.v1 = VertexVaryings{};
-        tri.v2 = VertexVaryings{};
-        tri.v0.inv_w = 0.0f;
-        tri.v1.inv_w = 0.0f;
-        tri.v2.inv_w = 0.0f;
-
         float a0 = (2.0f * (float)M_PI * i) / LUMINAIRE_CONE_SEGMENTS;
         float a1 = (2.0f * (float)M_PI * (i + 1)) / LUMINAIRE_CONE_SEGMENTS;
         Vector3f radial0 = cosf(a0) * u + sinf(a0) * v;
@@ -911,28 +843,28 @@ void build_luminaire_cone_tl(LuminaireConeBuffer& out,
         if (!make_vertex(light_pos, apex_n, apex)) continue;
         if (!make_vertex(base_center + radius * radial0, n0, p0)) continue;
         if (!make_vertex(base_center + radius * radial1, n1, p1)) continue;
-        tri.v0 = apex;
-        tri.v1 = p0;
-        tri.v2 = p1;
-        emitted++;
+        const uint32_t first = (uint32_t)out.vertices.size();
+        out.vertices.insert(out.vertices.end(), {apex, p0, p1});
+        indices[emitted++] = {{first, first + 1, first + 2}};
     }
-    out.valid = (emitted > 0);
+    if (emitted == 0) return;
+    tl_simd::setup_triangles(indices, emitted, out.vertices.data(), nullptr, true, false,
+                             screen_width, screen_height, out.tris, [](size_t, float, const tl_simd::TileRange&) {});
 }
 
 void draw_spotlight_cone_strip(uint8_t* pixels, int pitch, float* depth_buffer,
-                               int screen_width, int screen_height, PixelFormat* format,
+                               int screen_width, PixelFormat* format,
                                const LuminaireConeBuffer& cone,
                                const Vector3f& light_pos,
                                const Vector3f& spot_dir, float spot_outer_cos,
                                int x_tile_min, int x_tile_max, int y_strip_min, int y_strip_max) {
-    if (!cone.valid) return;
     Vector3f axis = spot_dir.normalized();
-    const size_t n = cone.tris.size();
-    for (size_t i = 0; i < n; i++) {
-        const LuminaireConeTri& tri = cone.tris[i];
+    for (size_t i = 0; i < cone.tris.count; i++) {
+        const RenderTriangle& tri = cone.tris[i];
         draw_triangle_barycentric_strip(pixels, pitch, depth_buffer, nullptr, nullptr,
-                                        screen_width, screen_height,
-                                        tri.v0, tri.v1, tri.v2,
+                                        screen_width,
+                                        cone.vertices[tri.indices.v[0]], cone.vertices[tri.indices.v[1]],
+                                        cone.vertices[tri.indices.v[2]], tri.setup,
                                         format, nullptr,
                                         Vector3f::Zero(), light_pos, axis,
                                         true, 1.0f, spot_outer_cos,

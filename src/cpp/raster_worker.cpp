@@ -89,23 +89,26 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                            rs.spot_inner_cos, rs.spot_outer_cos, rs.shadow_depth, rs.shadow_size};
         }
         auto draw_color_tri = [&](TriRef ref, bool depth_write) {
-            const RenderTriangle& tri = rs.triangle_pools[tri_ref_worker(ref)].rgb[tri_ref_index(ref)];
+            const TrianglePool&   pool = rs.triangle_pools[tri_ref_worker(ref)];
+            const RenderTriangle& tri  = pool.rgb[tri_ref_index(ref)];
+            const VertexVaryings& v0 = pool.vertices[tri.indices.v[0]];
+            const VertexVaryings& v1 = pool.vertices[tri.indices.v[1]];
+            const VertexVaryings& v2 = pool.vertices[tri.indices.v[2]];
             if (rs.fixed_point) {
-                draw_triangle_fixed(rs.fixed, fixed_light, tri.v0, tri.v1, tri.v2, tri.rgb_setup, tri.texture,
+                draw_triangle_fixed(rs.fixed, fixed_light, v0, v1, v2, tri.setup, tri.texture,
                                     x_min, x_max, y_min, y_max, depth_write);
                 return;
             }
             draw_triangle_barycentric_strip(rs.pixels, rs.pitch,
                                             rs.depth_buffer, rs.normal_buffer, rs.linear_z,
-                                            rs.screen_width, rs.screen_height,
-                                            tri.v0, tri.v1, tri.v2,
+                                            rs.screen_width,
+                                            v0, v1, v2, tri.setup,
                                             rs.format, tri.texture,
                                             rs.light_dir, rs.light_pos, rs.spot_dir,
                                             rs.use_spotlight, rs.spot_inner_cos, rs.spot_outer_cos,
                                             rs.shadow_depth, rs.shadow_size,
                                             x_min, x_max, y_min, y_max, depth_write,
-                                            tri.debug_unlit_red ? TriangleShader::DebugUnlitRed : TriangleShader::Lit,
-                                            &tri.rgb_setup);
+                                            tri.debug_unlit_red ? TriangleShader::DebugUnlitRed : TriangleShader::Lit);
         };
 
         // Opaque front-to-back, merged with the per-tile bin.
@@ -169,13 +172,13 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
         int x_min, x_max, y_min, y_max;
         tile_span(rs.screen_width,  X,     tile_col, x_min, x_max);
         tile_span(rs.screen_height, R * 2, fstrip,   y_min, y_max);
-        if (rs.use_spotlight && rs.cone_buf_read && rs.cone_buf_read->valid) {
+        if (rs.use_spotlight && rs.cone_buf_read) {
             if (rs.fixed_point) {
                 draw_cone_fixed(rs.fixed, *rs.cone_buf_read, rs.light_pos, rs.spot_dir,
                                 x_min, x_max, y_min, y_max);
             } else {
                 draw_spotlight_cone_strip(rs.pixels, rs.pitch, rs.depth_buffer,
-                                          rs.screen_width, rs.screen_height,
+                                          rs.screen_width,
                                           rs.format, *rs.cone_buf_read,
                                           rs.light_pos, rs.spot_dir, rs.spot_outer_cos,
                                           x_min, x_max, y_min, y_max);
@@ -351,14 +354,18 @@ void raster_worker_frame(int worker_id, RendererContext& ctx, bool shadow_only) 
                 }
 
                 auto draw_shadow_tri = [&](TriRef ref) {
-                    const ShadowTriangle& tri = rs.triangle_pools[tri_ref_worker(ref)].shadow[tri_ref_index(ref)];
+                    const TrianglePool&   pool = rs.triangle_pools[tri_ref_worker(ref)];
+                    const ShadowTriangle& tri  = pool.shadow[tri_ref_index(ref)];
+                    const ShadowVertex& v0 = pool.shadow_vertices[tri.indices.v[0]];
+                    const ShadowVertex& v1 = pool.shadow_vertices[tri.indices.v[1]];
+                    const ShadowVertex& v2 = pool.shadow_vertices[tri.indices.v[2]];
                     if (rs.fixed_point) {
-                        draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, tri.v0, tri.v1, tri.v2,
+                        draw_shadow_triangle_fixed(rs.shadow_depth_write, rs.shadow_size, v0, v1, v2,
                                                    x_min, x_max, y_min, y_max, tri.screendoor_mask);
                         return;
                     }
                     draw_shadow_triangle_strip(rs.shadow_depth_write, rs.shadow_size,
-                                               tri.v0, tri.v1, tri.v2,
+                                               v0, v1, v2,
                                                x_min, x_max, y_min, y_max,
                                                tri.screendoor_mask);
                 };

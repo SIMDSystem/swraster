@@ -2,6 +2,7 @@
 
 // Per-frame IPC buffers between T&L workers, raster workers, and main. POD only.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <utility>
@@ -21,25 +22,54 @@
 
 struct CubeInstance;
 
-// One triangle ready for rasterization: post-T&L varyings + setup + flags.
+// Grow-only array filled in place through SIMD stores: elements past `count` are
+// garbage, and FRAME_ARRAY_SLACK of them are always writable.
+constexpr int FRAME_ARRAY_SLACK = 8;
+template <class T>
+struct FrameArray {
+    std::vector<T> storage;
+    size_t         count = 0;
+
+    T*       data()       { return storage.data(); }
+    const T* data() const { return storage.data(); }
+    T&       operator[](size_t i)       { return storage[i]; }
+    const T& operator[](size_t i) const { return storage[i]; }
+    // Room for `more` elements after `count`; the caller fills them and bumps count.
+    T* grow(size_t more) {
+        const size_t need = count + more + FRAME_ARRAY_SLACK;
+        if (storage.size() < need) storage.resize(std::max(need, storage.size() * 2));
+        return storage.data() + count;
+    }
+    void push_back(const T& v) { *grow(1) = v; count++; }
+    void shrink_if_bloated() {
+        if (storage.size() <= count * 4 + 4096) return;
+        storage.resize(count + FRAME_ARRAY_SLACK);
+        storage.shrink_to_fit();
+    }
+};
+
+// One triangle ready for rasterization. The indices point into the pool's `vertices`.
 struct RenderTriangle {
-    VertexVaryings v0, v1, v2;
-    RasterTriangleSetup rgb_setup;
+    RasterTriangleSetup  setup;
+    TriangleIndices      indices;
+    int                  debug_unlit_red;
     const PackedTexture* texture;
-    bool debug_unlit_red;
 };
 
-// One shadow-map triangle, already divided through to shadow-map pixels.
+// One shadow-map triangle; the indices point into the pool's `shadow_vertices`.
 struct ShadowTriangle {
-    ShadowVertex v0, v1, v2;
-    int screendoor_mask; // -1 = solid, 0..7 = 4x4 50% mask
+    TriangleIndices indices;
+    int             screendoor_mask; // -1 = solid, 0..7 = 4x4 50% mask
 };
 
-// Triangles written once by one T&L worker and read in place by raster. Cache-line
-// aligned: every append writes the vector ends, which neighbours must not share.
+// Everything one T&L worker emits in a frame, read in place by raster: each vertex and
+// each triangle is written once. Cache-line aligned: every append writes the counts,
+// which neighbours must not share.
 struct alignas(64) TrianglePool {
-    std::vector<RenderTriangle> rgb;
-    std::vector<ShadowTriangle> shadow;
+    FrameArray<VertexVaryings> vertices;
+    FrameArray<ShadowVertex>   shadow_vertices; // in shadow-map pixels
+    FrameArray<RenderTriangle> rgb;
+    FrameArray<ShadowTriangle> shadow;
 };
 
 // What the bins, sorts and merges move instead of the triangle: sort key plus
@@ -72,13 +102,10 @@ struct ShadowBoxBuffer {
 };
 
 // Pre-T&L'd spotlight cone fan: transformed once per frame by T&L worker 0
-// instead of per raster tile. Marked !valid when the spotlight is off.
-struct LuminaireConeTri {
-    VertexVaryings v0, v1, v2;
-};
+// instead of per raster tile. Empty when the spotlight is off.
 struct LuminaireConeBuffer {
-    std::vector<LuminaireConeTri> tris; // sized to LUMINAIRE_CONE_SEGMENTS
-    bool valid = false;                 // false when spotlight is off
+    std::vector<VertexVaryings> vertices;
+    FrameArray<RenderTriangle>  tris;
 };
 
 struct InstancePose {
@@ -96,20 +123,7 @@ struct PoseSnapshot {
 struct TLSharedData {
     const std::vector<CubeInstance>* instances;
     const std::vector<std::pair<float, size_t>>* sorted_instances;
-    const RenderVertexList* cube_vertices;
-    const std::vector<Face>* cube_faces;
-    const RenderVertexList* sphere_vertices;
-    const std::vector<Face>* sphere_faces;
-    const RenderVertexList* torus_vertices;
-    const std::vector<Face>* torus_faces;
-    const RenderVertexList* teapot_vertices;
-    const std::vector<Face>* teapot_faces;
-    const RenderVertexList* smallball_vertices;
-    const std::vector<Face>* smallball_faces;
-    const RenderVertexList* ground_vertices;
-    const std::vector<Face>* ground_faces;
-    const RenderVertexList* lamp_vertices;
-    const std::vector<Face>* lamp_faces;
+    const Mesh* meshes; // indexed by CubeInstance::type
     std::vector<TriRef>* opaque_triangles;
     std::vector<TriRef>* trans_triangles;
     std::vector<TriRef>* shadow_triangles;

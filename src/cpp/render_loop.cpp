@@ -187,8 +187,10 @@ static void periodic_capacity_shrink(RendererContext& ctx) {
     };
     for (int b = 0; b < 2; b++) {
         for (auto& pool : ctx.triangle_pools[b]) {
-            shrink_if_bloated(pool.rgb);
-            shrink_if_bloated(pool.shadow);
+            pool.vertices.shrink_if_bloated();
+            pool.shadow_vertices.shrink_if_bloated();
+            pool.rgb.shrink_if_bloated();
+            pool.shadow.shrink_if_bloated();
         }
         for (int s = 0; s < NUM_TILE_BINS; s++) {
             shrink_if_bloated(ctx.opaque_strip_buffers[b].bins[s]);
@@ -584,7 +586,7 @@ void run_render_loop(RendererContext& ctx) {
         occluders_eye.clear();
 
         constexpr float cube_inner_occluder_radius = 1.0f;
-        const float sphere_inner_occluder_radius = ctx.sphere_bound_radius;
+        const float sphere_inner_occluder_radius = ctx.meshes[1].bound_radius;
         const PoseSnapshot& read_snapshot = pp.pose_snapshots[pose_read_idx];
         for (size_t i = 0; i < instances.size(); i++) {
             const CubeInstance& inst = instances[i];
@@ -629,20 +631,7 @@ void run_render_loop(RendererContext& ctx) {
         TLSharedData& tl_shared = *ctx.tl_shared;
         tl_shared.instances        = ctx.instances;
         tl_shared.sorted_instances = &instance_depths;
-        tl_shared.cube_vertices       = ctx.cube_vertices;
-        tl_shared.cube_faces          = ctx.cube_faces;
-        tl_shared.sphere_vertices     = ctx.sphere_vertices;
-        tl_shared.sphere_faces        = ctx.sphere_faces;
-        tl_shared.torus_vertices      = ctx.torus_vertices;
-        tl_shared.torus_faces         = ctx.torus_faces;
-        tl_shared.teapot_vertices     = ctx.teapot_vertices;
-        tl_shared.teapot_faces        = ctx.teapot_faces;
-        tl_shared.smallball_vertices  = ctx.smallball_vertices;
-        tl_shared.smallball_faces     = ctx.smallball_faces;
-        tl_shared.ground_vertices     = ctx.ground_vertices;
-        tl_shared.ground_faces        = ctx.ground_faces;
-        tl_shared.lamp_vertices       = ctx.lamp_vertices;
-        tl_shared.lamp_faces          = ctx.lamp_faces;
+        tl_shared.meshes = ctx.meshes;
         tl_shared.opaque_triangles    = &ctx.opaque_buffers[tl_buf_idx].triangles;
         tl_shared.trans_triangles     = &ctx.trans_buffers [tl_buf_idx].triangles;
         tl_shared.shadow_triangles    = &ctx.shadow_buffers[tl_buf_idx].triangles;

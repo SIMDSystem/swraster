@@ -601,7 +601,6 @@ void draw_triangle_fixed(const FixedTarget& target, const FixedLighting& light,
                          const RasterTriangleSetup& setup, const PackedTexture* texture,
                          int x_tile_min, int x_tile_max, int y_tile_min, int y_tile_max,
                          bool depth_write) {
-    if (!setup.valid) return;
     const int x_min = std::max(setup.x_min, x_tile_min), x_max = std::min(setup.x_max, x_tile_max);
     const int y_min = std::max(setup.y_min, y_tile_min), y_max = std::min(setup.y_max, y_tile_max);
     if (x_min > x_max || y_min > y_max) return;
@@ -697,18 +696,21 @@ void draw_triangle_fixed(const FixedTarget& target, const FixedLighting& light,
 void draw_cone_fixed(const FixedTarget& target, const LuminaireConeBuffer& cone,
                      const Vector3f& light_pos, const Vector3f& spot_dir,
                      int x_tile_min, int x_tile_max, int y_tile_min, int y_tile_max) {
-    if (!cone.valid) return;
     const Vector3f axis = spot_dir.normalized();
     const hs::Repartition<uint8_t, decltype(d16)> d8u;
     const uint32_t rgb_bits = target.format->Rmask | target.format->Gmask | target.format->Bmask;
-    for (const LuminaireConeTri& tri : cone.tris) {
-        const RasterTriangleSetup setup = build_raster_triangle_setup(tri.v0, tri.v1, tri.v2, target.width, target.height);
+    for (size_t i = 0; i < cone.tris.count; i++) {
+        const RasterTriangleSetup& setup = cone.tris[i].setup;
+        const TriangleIndices& corner = cone.tris[i].indices;
+        const VertexVaryings& v0 = cone.vertices[corner.v[0]];
+        const VertexVaryings& v1 = cone.vertices[corner.v[1]];
+        const VertexVaryings& v2 = cone.vertices[corner.v[2]];
         EdgeSetup edges;
-        if (!setup.valid || !build_edges(tri.v0, tri.v1, tri.v2, edges)) continue;
+        if (!build_edges(v0, v1, v2, edges)) continue;
         const int x_min = std::max(setup.x_min, x_tile_min), x_max = std::min(setup.x_max, x_tile_max);
         const int y_min = std::max(setup.y_min, y_tile_min), y_max = std::min(setup.y_max, y_tile_max);
         if (x_min > x_max || y_min > y_max) continue;
-        walk_blocks(target, edges, tri.v0, tri.v1, tri.v2, setup, x_min, x_max, y_min, y_max, x_tile_max,
+        walk_blocks(target, edges, v0, v1, v2, setup, x_min, x_max, y_min, y_max, x_tile_max,
             [&](const BlockLerp& lerp, const BlockCorners& corners, auto&& each_vector) {
                 BlockLerp::Value glow;
                 bool loaded = false;

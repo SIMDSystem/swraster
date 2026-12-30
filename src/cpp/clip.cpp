@@ -89,65 +89,6 @@ Matrix4f build_spot_shadow_tex_matrix(const Matrix4f& light_view_eye,
     return bias * light_proj * light_view_eye;
 }
 
-void transform_vertices(const RenderVertexList& source_vertices,
-                        RenderVertexList& transformed_vertices,
-                        const Matrix4f& transform) {
-    size_t n = source_vertices.size();
-    transformed_vertices.resize(n);
-
-    // Rigid transform: 3x3 is orthonormal, so it doubles as the normal matrix
-    // and preserves length. Source mesh normals are already unit, so the result
-    // is unit too -- no per-vertex renormalize needed (the per-pixel shade
-    // renormalizes after interpolation regardless).
-    Matrix3f normal_matrix = transform.block<3, 3>(0, 0);
-
-    for (size_t i = 0; i < n; i++) {
-        const Vertex3D& src = source_vertices[i];
-        Vertex3D&       dst = transformed_vertices[i];
-        dst.position = transform * src.position;
-        dst.normal   = normal_matrix * src.normal;
-        dst.u = src.u;
-        dst.v = src.v;
-        dst.r = src.r;
-        dst.g = src.g;
-        dst.b = src.b;
-    }
-}
-
-VertexVaryings project_vertex(const Vertex3D& v3d, int screen_width, int screen_height) {
-    float w     = v3d.position.w();
-    float inv_w = 1.0f / w;
-    float x = v3d.position.x() * inv_w;
-    float y = v3d.position.y() * inv_w;
-    float z = v3d.position.z() * inv_w;
-
-    float screen_x = (x + 1.0f) * 0.5f * screen_width;
-    float screen_y = (1.0f - y) * 0.5f * screen_height;
-
-    VertexVaryings v2d;
-    v2d.x = screen_x;
-    v2d.y = screen_y;
-    v2d.z = z;
-    v2d.inv_w = inv_w;
-    v2d.r = v3d.r; v2d.g = v3d.g; v2d.b = v3d.b;
-    v2d.u = v3d.u; v2d.v = v3d.v;
-    v2d.nx = v3d.normal.x();
-    v2d.ny = v3d.normal.y();
-    v2d.nz = v3d.normal.z();
-    v2d.ex = v2d.ey = v2d.ez = 0.0f;
-    v2d.ss = v2d.st = v2d.sr = 0.0f;
-    v2d.sq = 1.0f;
-    return v2d;
-}
-
-bool is_back_face(const Vertex3D& v0, const Vertex3D& v1, const Vertex3D& v2) {
-    Vector3f p0 = v0.position.head<3>();
-    Vector3f p1 = v1.position.head<3>();
-    Vector3f p2 = v2.position.head<3>();
-    Vector3f normal = (p1 - p0).cross(p2 - p0);
-    return normal.dot(-p0) < 0.0f;
-}
-
 static inline float near_plane_distance(const ClipVertex& v, const Matrix4f& view_matrix, float near_plane) {
     Vector4f p = view_matrix * v.position;
     return -p.z() - near_plane;
@@ -207,26 +148,17 @@ bool is_back_face_clip_vertices(const ClipVertex& v0, const ClipVertex& v1, cons
 VertexVaryings project_clip_vertex(const ClipVertex& v, const Matrix4f& projection,
                                    const Matrix4f& shadow_matrix,
                                    int screen_width, int screen_height) {
-    Vertex3D projected;
-    projected.position = projection * v.position;
-    projected.r = v.r;
-    projected.g = v.g;
-    projected.b = v.b;
-    projected.u = v.u;
-    projected.v = v.v;
-
-    VertexVaryings out = project_vertex(projected, screen_width, screen_height);
-    out.a  = v.a;
-    out.nx = v.normal.x();
-    out.ny = v.normal.y();
-    out.nz = v.normal.z();
-    out.ex = v.position.x();
-    out.ey = v.position.y();
-    out.ez = v.position.z();
-    Vector4f shadow = shadow_matrix * v.position;
-    out.ss = shadow.x();
-    out.st = shadow.y();
-    out.sr = shadow.z();
-    out.sq = shadow.w();
+    const Vector4f clip   = projection * v.position;
+    const Vector4f shadow = shadow_matrix * v.position;
+    VertexVaryings out;
+    out.inv_w = 1.0f / clip.w();
+    out.x = (clip.x() * out.inv_w + 1.0f) * 0.5f * screen_width;
+    out.y = (1.0f - clip.y() * out.inv_w) * 0.5f * screen_height;
+    out.z = clip.z() * out.inv_w;
+    out.r = v.r; out.g = v.g; out.b = v.b; out.a = v.a;
+    out.u = v.u; out.v = v.v;
+    out.nx = v.normal.x();   out.ny = v.normal.y();   out.nz = v.normal.z();
+    out.ex = v.position.x(); out.ey = v.position.y(); out.ez = v.position.z();
+    out.ss = shadow.x(); out.st = shadow.y(); out.sr = shadow.z(); out.sq = shadow.w();
     return out;
 }

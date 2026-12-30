@@ -25,14 +25,6 @@ static inline float rand_unit() {
     return (float)rand() / ((float)RAND_MAX + 1.0f);
 }
 
-float compute_bound_radius(const RenderVertexList& vertices) {
-    float max_r2 = 0.0f;
-    for (const Vertex3D& v : vertices) {
-        max_r2 = std::max(max_r2, v.position.head<3>().squaredNorm());
-    }
-    return sqrtf(max_r2);
-}
-
 void build_ground_geometry(float ground_half,
                            RenderVertexList& out_vertices,
                            std::vector<Face>& out_faces) {

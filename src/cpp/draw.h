@@ -37,37 +37,19 @@ enum class TriangleShader {
     LuminaireCone
 };
 
-// Precomputed per-triangle screen-space + interpolant constants, built once on
-// the T&L thread so raster threads don't redo it per bin.
+// Per-triangle screen-space constants, built once on the T&L thread so raster
+// threads don't redo it per tile. Only drawable triangles get one.
 struct RasterTriangleSetup {
-    bool valid = false;
-    int  x_min = 0, x_max = -1, y_min = 0, y_max = -1;
-    float area = 0.0f;
-    float A0 = 0.0f, B0 = 0.0f, A1 = 0.0f, B1 = 0.0f, A2 = 0.0f, B2 = 0.0f;
+    int   x_min, x_max, y_min, y_max;
+    float area;
+    float A0, B0, A1, B1, A2, B2;
     // Edge constants at a shared origin: w_i = A_i*x + B_i*y + K_i. Tile-origin
     // seeding makes a pixel's edge value tile-independent; folding the vertex
     // coordinate per-tile instead rounded differently and cracked shared edges.
-    float K0 = 0.0f, K1 = 0.0f, K2 = 0.0f;
-    float u0_w  = 0.0f, u1_w  = 0.0f, u2_w  = 0.0f;
-    float v0_w  = 0.0f, v1_w  = 0.0f, v2_w  = 0.0f;
-    float nx0_w = 0.0f, nx1_w = 0.0f, nx2_w = 0.0f;
-    float ny0_w = 0.0f, ny1_w = 0.0f, ny2_w = 0.0f;
-    float nz0_w = 0.0f, nz1_w = 0.0f, nz2_w = 0.0f;
-    float ex0_w = 0.0f, ex1_w = 0.0f, ex2_w = 0.0f;
-    float ey0_w = 0.0f, ey1_w = 0.0f, ey2_w = 0.0f;
-    float ez0_w = 0.0f, ez1_w = 0.0f, ez2_w = 0.0f;
-    float ss0_w = 0.0f, ss1_w = 0.0f, ss2_w = 0.0f;
-    float st0_w = 0.0f, st1_w = 0.0f, st2_w = 0.0f;
-    float sr0_w = 0.0f, sr1_w = 0.0f, sr2_w = 0.0f;
-    float sq0_w = 0.0f, sq1_w = 0.0f, sq2_w = 0.0f;
-    bool perspective_correct_normals = false;
-    bool opaque = false;  // all three vertex alphas ~1: skip per-pixel alpha interp/blend
+    float K0, K1, K2;
+    int   perspective_correct_normals;
+    int   opaque;  // all three vertex alphas ~1: skip per-pixel alpha interp/blend
 };
-
-RasterTriangleSetup build_raster_triangle_setup(const VertexVaryings& v0,
-                                                const VertexVaryings& v1,
-                                                const VertexVaryings& v2,
-                                                int screen_width, int screen_height);
 
 // Texture level and anisotropic tap axis (in uv) chosen per triangle per tile.
 struct TextureFootprint {
@@ -138,8 +120,9 @@ void draw_spotlight_luminaire(uint8_t* pixels, int pitch, const DepthView& depth
 // optional Phong + shadow PCF, alternate shaders via TriangleShader.
 void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_buffer,
                                      float* normal_buffer, float* linear_z,
-                                     int screen_width, int screen_height,
+                                     int screen_width,
                                      const VertexVaryings& v0, const VertexVaryings& v1, const VertexVaryings& v2,
+                                     const RasterTriangleSetup& setup,
                                      PixelFormat* format, const PackedTexture* texture,
                                      const Eigen::Vector3f& light_dir,
                                      const Eigen::Vector3f& light_pos,
@@ -149,11 +132,10 @@ void draw_triangle_barycentric_strip(uint8_t* pixels, int pitch, float* depth_bu
                                      int x_tile_min, int x_tile_max,
                                      int y_strip_min, int y_strip_max,
                                      bool depth_write,
-                                     TriangleShader shader = TriangleShader::Lit,
-                                     const RasterTriangleSetup* precomputed_setup = nullptr);
+                                     TriangleShader shader);
 
-// T&L for the spotlight luminaire cone fan into `out.tris`; `out.valid` is set
-// false if no cone vertex was projectable. Runs once per frame on one T&L worker.
+// T&L for the spotlight luminaire cone fan; `out.tris` ends up empty if no segment
+// was projectable. Runs once per frame on one T&L worker.
 void build_luminaire_cone_tl(LuminaireConeBuffer& out,
                              const Eigen::Matrix4f& projection,
                              const Eigen::Vector3f& light_pos,
@@ -164,7 +146,7 @@ void build_luminaire_cone_tl(LuminaireConeBuffer& out,
 // Volumetric cone (depth-tested additive); rasterizes the pre-T&L'd fan clipped
 // to the tile rect. Light pos/dir/angle feed the per-pixel rim falloff.
 void draw_spotlight_cone_strip(uint8_t* pixels, int pitch, float* depth_buffer,
-                               int screen_width, int screen_height, PixelFormat* format,
+                               int screen_width, PixelFormat* format,
                                const LuminaireConeBuffer& cone,
                                const Eigen::Vector3f& light_pos,
                                const Eigen::Vector3f& spot_dir, float spot_outer_cos,

@@ -1,6 +1,7 @@
 #ifndef GEOMETRY_H
 #define GEOMETRY_H
 
+#include <cstdint>
 #include <vector>
 #include <Eigen/Dense>
 #include <Eigen/StdVector>
@@ -23,6 +24,23 @@ struct Face {
 };
 
 using RenderVertexList = std::vector<Vertex3D, Eigen::aligned_allocator<Vertex3D>>;
+
+struct TriangleIndices { uint32_t v[3]; };
+
+// A mesh as the T&L workers read it: one stream per attribute, padded so SIMD loads
+// never run off the end. Face colours live on the vertices.
+struct Mesh {
+    enum Stream { PX, PY, PZ, NX, NY, NZ, R, G, B, A, U, V, STREAM_COUNT };
+    std::vector<float>           streams; // STREAM_COUNT runs of `stride`
+    std::vector<TriangleIndices> triangles;
+    int   vertex_count = 0;
+    int   stride       = 0;
+    float bound_radius = 0.0f;
+    bool  opaque       = true;
+
+    const float* stream(Stream s) const { return streams.data() + (size_t)s * stride; }
+};
+Mesh build_mesh(const RenderVertexList& vertices, const std::vector<Face>& faces);
 
 extern const float teapot_data[32][4][4][3];
 

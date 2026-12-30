@@ -8,6 +8,7 @@
 
 struct ShadowVertex {
     float x, y, z;
+    float unused = 0.0f; // four floats, so SIMD moves one whole
 };
 
 // Homogeneous shadow texcoords -> shadow-map pixel space. False if w is zero.

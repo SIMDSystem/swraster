@@ -13,7 +13,6 @@ constexpr float CAMERA_FAR_PLANE = 200.0f;
 constexpr float LINEAR_Z_SKY     = 1e30f;
 
 // Feature toggles as constexpr so disabled paths const-fold away.
-constexpr bool ENABLE_NEAR_CLIP                = true;
 constexpr bool ENABLE_PHONG_SHADING            = true;
 constexpr bool USE_SPOTLIGHT                   = true;
 constexpr bool ENABLE_SSAO                     = true;

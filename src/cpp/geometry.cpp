@@ -53,6 +53,37 @@ const float teapot_data[32][4][4][3] = {
     {{{0.0,0.0,0.0},{0.0,0.0,0.0},{0.0,0.0,0.0},{0.0,0.0,0.0}},{{0.0,0.0,-1.425},{0.798,0.0,-1.425},{1.425,0.0,-0.798},{1.425,0.0,0.0}},{{0.0,0.075,-1.5},{0.84,0.075,-1.5},{1.5,0.075,-0.84},{1.5,0.075,0.0}},{{0.0,0.15,-1.5},{0.84,0.15,-1.5},{1.5,0.15,-0.84},{1.5,0.15,0.0}}}
 };
 
+Mesh build_mesh(const RenderVertexList& vertices, const std::vector<Face>& faces) {
+    // Keep only vertices a face uses, split where faces of different colour share one.
+    std::map<std::tuple<int, float, float, float, float>, uint32_t> index_of;
+    std::vector<std::pair<int, const Face*>> used;
+    Mesh mesh;
+    for (const Face& face : faces) {
+        TriangleIndices tri;
+        const int corners[3] = {face.v0, face.v1, face.v2};
+        for (int c = 0; c < 3; c++) {
+            auto added = index_of.emplace(std::make_tuple(corners[c], face.r, face.g, face.b, face.a), (uint32_t)used.size());
+            if (added.second) used.push_back({corners[c], &face});
+            tri.v[c] = added.first->second;
+        }
+        mesh.triangles.push_back(tri);
+        mesh.opaque = mesh.opaque && face.a >= 0.995f;
+    }
+    mesh.vertex_count = (int)used.size();
+    mesh.stride = (mesh.vertex_count + 7) & ~7;
+    mesh.streams.resize((size_t)mesh.stride * Mesh::STREAM_COUNT);
+    for (int i = 0; i < mesh.vertex_count; i++) {
+        const Vertex3D& v = vertices[used[i].first];
+        const Face&     f = *used[i].second;
+        const float attributes[Mesh::STREAM_COUNT] = {v.position.x(), v.position.y(), v.position.z(),
+                                                      v.normal.x(), v.normal.y(), v.normal.z(),
+                                                      f.r, f.g, f.b, f.a, v.u, v.v};
+        for (int k = 0; k < Mesh::STREAM_COUNT; k++) mesh.streams[(size_t)k * mesh.stride + i] = attributes[k];
+    }
+    for (const Vertex3D& v : vertices) mesh.bound_radius = fmaxf(mesh.bound_radius, v.position.head<3>().norm());
+    return mesh;
+}
+
 void generate_cube(RenderVertexList& vertices, std::vector<Face>& faces) {
     vertices.clear();
     faces.clear();
