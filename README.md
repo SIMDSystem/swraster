@@ -228,7 +228,7 @@ Launch a `Raster.app` (or a raw `build/apple/<lang>/bin/raster`), a `build/windo
 | Option (native builds) | Effect |
 |---|---|
 | `--float32` | start in the float32 back end instead of int16 |
-| `--threadperf` | benchmark, then exit (C++, Zig and Odin): runs every combination of T&L and raster worker counts and writes `threaadperf.log` in the current directory |
+| `--threadperf` | benchmark, then exit: runs every combination of T&L and raster worker counts and writes `threaadperf.log` in the current directory |
 | `--threadperf-frames N` | frames per combination (default 1000) |
 | `--threadperf-tl-min N`, `--threadperf-tl-max N` | range of T&L worker counts (default 4 to 20) |
 | `--threadperf-raster-min N`, `--threadperf-raster-max N` | range of raster worker counts (default 4 to 20) |

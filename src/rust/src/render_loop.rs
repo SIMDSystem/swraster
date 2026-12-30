@@ -24,6 +24,8 @@ use crate::profiler::{self, Interval, Profiler};
 use crate::shadow::{self, ShadowVertex};
 use crate::ssao_fixed;
 use crate::texture::{self, PackedTexture};
+#[cfg(not(target_os = "emscripten"))]
+use crate::threadperf::{ThreadPerf, Tick};
 use crate::tl_simd::{self, CullLists, EyeVertex, TileRange};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
@@ -115,6 +117,10 @@ pub struct RenderState {
     profiler_unfreeze: bool,
 
     profiler: Profiler,
+
+    // --threadperf sweep benchmark; None in normal runs. Native-only (no CLI on web).
+    #[cfg(not(target_os = "emscripten"))]
+    threadperf: Option<ThreadPerf>,
 }
 
 // Per-frame view/lighting state for the raster + overlay passes. Double-buffered
@@ -507,8 +513,43 @@ impl RenderState {
             started: false,
             profiler_unfreeze: false,
             profiler: Profiler::new(num_threads),
+            #[cfg(not(target_os = "emscripten"))]
+            threadperf: None,
             pool,
         }
+    }
+
+    /// Install a `--threadperf` sweep and apply its first worker-count combination.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn begin_threadperf(&mut self, tp: ThreadPerf) {
+        let v = tp.first();
+        self.set_worker_counts(v.raster, v.tl);
+        self.threadperf = Some(tp);
+    }
+
+    /// Count a frame against the active sweep; returns true once it is finished and
+    /// the caller should exit. A no-op (false) when `--threadperf` is not active.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn threadperf_tick(&mut self, now_ms: u64) -> bool {
+        let tick = match self.threadperf.as_mut() {
+            Some(tp) => tp.tick(now_ms),
+            None => return false,
+        };
+        match tick {
+            Tick::Continue => false,
+            Tick::Done => true,
+            Tick::Switch(v) => {
+                self.set_worker_counts(v.raster, v.tl);
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn set_worker_counts(&mut self, raster: i32, tl: i32) {
+        let max = self.num_threads.max(1) as i32;
+        self.active_workers = raster.clamp(1, max) as usize;
+        config::NUM_TL_THREADS.store(tl.clamp(1, self.active_workers as i32), Ordering::Relaxed);
     }
 
     fn ensure_screen_size(&mut self, w: i32, h: i32) {

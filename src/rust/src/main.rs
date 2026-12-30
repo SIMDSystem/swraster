@@ -31,6 +31,8 @@ mod scene;
 mod shadow;
 mod ssao_fixed;
 mod texture;
+#[cfg(not(target_os = "emscripten"))]
+mod threadperf;
 mod tl_simd;
 
 use std::sync::atomic::Ordering;
@@ -91,7 +93,11 @@ impl ApplicationHandler for App {
         let window = event_loop.create_window(attrs).expect("failed to create window");
 
         // Fixed logical framebuffer; the Cocoa layer nearest-scales it to the window.
-        self.state = Some(RenderState::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32));
+        let mut state = RenderState::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32);
+        if let Some(tp) = threadperf::ThreadPerf::from_args() {
+            state.begin_threadperf(tp);
+        }
+        self.state = Some(state);
         self.blitter = Some(CocoaBlitter::new(&window, INITIAL_WIDTH as usize, INITIAL_HEIGHT as usize));
         self.window = Some(window);
     }
@@ -201,6 +207,10 @@ impl ApplicationHandler for App {
                 blitter.present();
                 let blit_end = state.prof_now();
                 state.prof_set_present(blit_start, blit_end);
+
+                if state.threadperf_tick(now_ms) {
+                    event_loop.exit();
+                }
             }
             _ => {}
         }
@@ -244,6 +254,9 @@ fn main() {
     parse_args();
     let mut win = Window::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32, "swraster");
     let mut state = RenderState::new(INITIAL_WIDTH as i32, INITIAL_HEIGHT as i32);
+    if let Some(tp) = threadperf::ThreadPerf::from_args() {
+        state.begin_threadperf(tp);
+    }
     let start = Instant::now();
     let mut running = true;
 
@@ -299,6 +312,10 @@ fn main() {
         win.present();
         let blit_end = state.prof_now();
         state.prof_set_present(blit_start, blit_end);
+
+        if state.threadperf_tick(now_ms) {
+            running = false;
+        }
     }
 }
 
