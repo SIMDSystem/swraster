@@ -9,7 +9,8 @@ The point of the project is an exploration of comparative language performance a
 ## Highlights
 
 - **CPU-only renderer**: tiled rasterization, a unified multithreaded worker pool with live thread controls, frame-lagged pipelining, and an on-screen per-thread concurrency profiler.
-- **SIMD throughout**: 4-wide quad pixel paths, masked SSAO taps, FMA-contracted interpolation, tuned NEON / wasm-SIMD / AVX2 paths.
+- **SIMD throughout**: vertices and triangles are processed 8 at a time with AVX2 (4 with NEON / wasm) from a shared, indexed vertex pool, and int16 pixels 16 at a time (8 with NEON / wasm).
+- **Two raster back ends**: int16 fixed point (the default) and float32, switchable live with `I`. On AVX2, int16 is a bit over twice as fast, for a near-identical picture.
 - **Effects**: hemisphere SSAO over G-buffers, 16-bit PCF spotlight shadows, a two-sided spotlight housing with a distance-scaled glare disk.
 - **Physics**: Jolt Physics, driven from all four ports via a small C ABI wrapper (`joltc`).
 - **Four ports at parity**: every optimization that lands in one port is mirrored in the others.
