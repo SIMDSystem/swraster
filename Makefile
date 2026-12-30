@@ -91,6 +91,7 @@ TARGET = $(CPP_BUILD_DIR)/bin/raster
 APP_NAME = $(CPP_BUILD_DIR)/Raster.app
 SRC_NAMES = main.cpp geometry.cpp platform.cpp pixel.cpp texture.cpp clip.cpp shadow.cpp draw.cpp threading.cpp physics_setup.cpp physics_pipeline.cpp scene.cpp tl_worker.cpp raster_worker.cpp raster_fixed.cpp ssao_fixed.cpp pool_worker.cpp render_loop.cpp thread_profiler.cpp
 SOURCES = $(addprefix $(SRC_DIR)/,$(SRC_NAMES))
+CPP_HEADERS = $(wildcard $(SRC_DIR)/*.h)
 NATIVE_SOURCES = $(SOURCES) $(SRC_DIR)/platform_mac.mm
 NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework CoreGraphics -framework IOSurface
 ICON_PNG  = $(ASSET_DIR)/icon.png
@@ -691,7 +692,7 @@ $(WIN_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_set
 # own TU, as does the Win32 backend). -mwindows + explicit --subsystem,windows
 # for a GUI (no console) app; mingw's libmingw32 bridges WinMain -> int main().
 WIN_CPP_OBJS = $(addprefix $(WIN_CPP_DIR)/obj/,unity.o physics_pipeline.o platform_win.o)
-$(WIN_CPP_BIN): $(WIN_CPP_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) $(HIGHWAY_HEADER) Makefile
+$(WIN_CPP_BIN): $(WIN_CPP_SOURCES) $(CPP_HEADERS) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) $(HIGHWAY_HEADER) Makefile
 	@mkdir -p $(WIN_CPP_DIR)/obj $(WIN_CPP_DIR)/bin
 	@echo "Compiling swraster C++ for Windows ($(WIN_MARCH)), unity TU..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(WIN_CPP_DIR)/obj/unity.cpp
@@ -820,7 +821,7 @@ $(LINUX_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_s
 LINUX_CPP_BIN     = $(LINUX_CPP_DIR)/bin/raster
 LINUX_CPP_SOURCES = $(SOURCES) $(SRC_DIR)/platform_linux.cpp
 LINUX_CPP_OBJS    = $(addprefix $(LINUX_CPP_DIR)/obj/,unity.o physics_pipeline.o platform_linux.o)
-$(LINUX_CPP_BIN): $(LINUX_CPP_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) $(HIGHWAY_HEADER) Makefile
+$(LINUX_CPP_BIN): $(LINUX_CPP_SOURCES) $(CPP_HEADERS) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) $(HIGHWAY_HEADER) Makefile
 	@mkdir -p $(LINUX_CPP_DIR)/obj $(LINUX_CPP_DIR)/bin
 	@echo "Compiling swraster C++ for Linux ($(LINUX_MARCH)), unity TU..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(LINUX_CPP_DIR)/obj/unity.cpp
