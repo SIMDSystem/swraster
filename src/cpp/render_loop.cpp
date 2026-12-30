@@ -901,7 +901,7 @@ void run_render_loop(RendererContext& ctx) {
         {
             char label[32];
             const bool fixed = do_raster && ctx.raster_shared[raster_buf_idx].fixed_point;
-            snprintf(label, sizeof(label), "CPP %d/%d %s", pool_active, k_eff, fixed ? "I16" : "F32");
+            snprintf(label, sizeof(label), "CPP %d/%d %s", pool_active, k_eff, fixed ? "i16" : "f32");
             draw_text(pixels, pitch, 20, 20, label, 255, 255, 255, fb->format);
         }
 

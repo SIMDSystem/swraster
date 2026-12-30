@@ -32,6 +32,8 @@ const uint8_t* glyph_for(char ch) {
     static const uint8_t T[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04};
     static const uint8_t U[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E};
     static const uint8_t Z[7] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};
+    static const uint8_t f[7] = {0x06,0x09,0x08,0x1C,0x08,0x08,0x08};
+    static const uint8_t i[7] = {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E};
     if (ch >= '0' && ch <= '9') return font_5x7[ch - '0'];
     switch (ch) {
         case '/': return slash;
@@ -47,6 +49,8 @@ const uint8_t* glyph_for(char ch) {
         case 'T': return T;
         case 'U': return U;
         case 'Z': return Z;
+        case 'f': return f;
+        case 'i': return i;
         default: return blank;
     }
 }
