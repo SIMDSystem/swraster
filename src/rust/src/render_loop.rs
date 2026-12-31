@@ -596,6 +596,11 @@ impl RenderState {
         if self.paused {
             delta_time = 0.0;
         }
+        // Fixed step in benchmark mode so every variant sees the same animation.
+        #[cfg(not(target_os = "emscripten"))]
+        if self.threadperf.is_some() {
+            delta_time = 1.0 / 60.0;
+        }
         let run_physics = delta_time > 0.0;
         let seq = self.physics.sequence + 1;
 
