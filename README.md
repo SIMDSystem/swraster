@@ -77,7 +77,7 @@ Build hosts are **macOS on Apple Silicon** (every lane), **Windows x64** (the Wi
 |---|---|---|
 | **Zig** | 0.18 nightly (`0.18.0-dev.2038+a539e62dd`) or 0.16.0 | The source builds with both. The nightly is preferred; the setup scripts fall back to 0.16.0 if it is no longer hosted. The Makefile uses whichever is under `tools/`, and `make ZIG=/path/to/zig` overrides it. |
 | **Odin** | `dev-2026-12a` or newer | Older releases do not build. |
-| **Emscripten SDK** | `latest` | Also supplies the clang that generates machine code for the Zig and Odin ports (tested with clang 24). |
+| **Emscripten SDK** | `7.0.5` | Also supplies the clang (24) that generates machine code for the Zig and Odin ports. An SDK with an older clang cannot read the IR from the Zig nightly. |
 | **Rust** | stable; nightly for the web build | |
 
 The Zig and Odin ports are compiled in two halves: their own compiler emits LLVM IR, and a newer clang turns that into machine code, which is faster than letting either finish the job itself. That clang comes from emsdk. The Windows and Linux builds fall back to the one bundled in Zig when there is no emsdk; the macOS builds need emsdk.
@@ -138,7 +138,10 @@ curl -fL "https://ziglang.org/builds/zig-aarch64-macos-0.18.0-dev.2038+a539e62dd
 # Rust (only for the Rust port)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Emscripten: install `latest` per emscripten.org, then in each shell
+# Emscripten (clone https://github.com/emscripten-core/emsdk first)
+/path/to/emsdk/emsdk install 7.0.5
+/path/to/emsdk/emsdk activate 7.0.5
+# then in each shell
 source /path/to/emsdk/emsdk_env.sh
 ```
 

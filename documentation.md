@@ -150,7 +150,7 @@ The first run on real hardware died at startup with `STATUS_STACK_OVERFLOW`, and
 
 ### Windows host
 
-`scripts/setup-windows.sh` (Git Bash, no admin rights, no Visual Studio) reproduces the toolchain under `tools/`: Zig (the pinned 0.18 nightly, or 0.16.0 if that is no longer hosted), Odin, emsdk (`latest`), Eigen 5.0.1 (Homebrew's version), and portable GNU make, CMake and Ninja; Rust comes from rustup with the `x86_64-pc-windows-gnu` host toolchain (its bundled mingw links `build.rs` without any system compiler) plus the `x86_64-pc-windows-gnullvm` and `wasm32-unknown-emscripten` targets. Host-specific differences the Makefile absorbs:
+`scripts/setup-windows.sh` (Git Bash, no admin rights, no Visual Studio) reproduces the toolchain under `tools/`: Zig (the pinned 0.18 nightly, or 0.16.0 if that is no longer hosted), Odin, emsdk (7.0.5), Eigen 5.0.1 (Homebrew's version), and portable GNU make, CMake and Ninja; Rust comes from rustup with the `x86_64-pc-windows-gnu` host toolchain (its bundled mingw links `build.rs` without any system compiler) plus the `x86_64-pc-windows-gnullvm` and `wasm32-unknown-emscripten` targets. Host-specific differences the Makefile absorbs:
 
 - **Resource compiler:** `zig rc` (resinator, `/:output-format coff`) replaces `llvm-windres`, so the Windows host needs no LLVM install. The macOS cross lane keeps `llvm-windres`.
 - **Rust linker shim:** rustc spawns its linker through `CreateProcess`, which cannot run a `.sh`, so `scripts/zig-cc-win.bat` hands the same arguments to `zig-cc-win.sh` under Git's `sh`.
