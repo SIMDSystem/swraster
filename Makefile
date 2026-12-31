@@ -187,6 +187,9 @@ WEB_LDFLAGS_ZIG = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
 # the int16 raster fast on x86: zig's own codegen runs it ~15% slower.
 LLVM23_BIN = $(abspath $(EMSCRIPTEN_ROOT)/../bin)
 LLVM23_CLANG = $(LLVM23_BIN)/clang
+# Rewritten by `emsdk install`, so everything emsdk's compilers produce is rebuilt
+# when the SDK changes. Empty without an emsdk.
+EMSDK_STAMP := $(wildcard $(EMSCRIPTEN_ROOT)/../.emsdk_version)
 # Same clang for the x86-64 lanes; empty without an emsdk (or one with no x86
 # target), and those lanes then lower with the clang bundled in zig.
 X86_CLANG = $(if $(shell "$(LLVM23_CLANG)" -print-targets 2>/dev/null | grep -w x86-64),$(LLVM23_CLANG))
@@ -198,7 +201,6 @@ ZIG_WEB_BC = $(ZIG_OBJ_WEB_DIR)/swraster_web.bc
 ZIG_WEB_OBJ = $(ZIG_OBJ_WEB_DIR)/swraster_web.o
 MACOS_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
 ZIG_NATIVE_MCPU = native
-ZIG_NATIVE_LLVM23_MCPU = apple-m3
 ZIG_NATIVE_BC = $(ZIG_OBJ_DIR)/swraster_native.bc
 ZIG_NATIVE_OBJ = $(ZIG_OBJ_DIR)/swraster_native.o
 ZIG_NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework IOSurface -framework Foundation -lobjc
@@ -241,16 +243,16 @@ WEB_LDFLAGS_ODIN = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
 # inlining path. physics_pipeline.cpp's set_physics_qos collides in unity -> own TU.
 CPP_LLVM23_OBJ_DIR = $(CPP_BUILD_DIR)/obj-llvm23
 CPP_LLVM23_BIN = $(CPP_BUILD_DIR)/bin/raster-llvm23
-CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -mcpu=apple-m4 \
+CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -mcpu=native \
   -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
   -target arm64-apple-macos -isysroot $(MACOS_SDK) \
   -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
   -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 
-$(CPP_LLVM23_BIN): $(NATIVE_SOURCES) $(JOLT_LIB) Makefile
+$(CPP_LLVM23_BIN): $(NATIVE_SOURCES) $(JOLT_LIB) Makefile $(EMSDK_STAMP)
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
 	@mkdir -p $(CPP_LLVM23_OBJ_DIR) $(CPP_BUILD_DIR)/bin
-	@echo "Whole-program unity TU with clang-23 (-O3 -mcpu=apple-m4)..."
+	@echo "Whole-program unity TU with clang-23 (-O3 -mcpu=native)..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(CPP_LLVM23_OBJ_DIR)/unity.cpp
 	$(LLVM23_CLANG)++ $(CPP_LLVM23_FLAGS) -I$(SRC_DIR) -c $(CPP_LLVM23_OBJ_DIR)/unity.cpp -o $(CPP_LLVM23_OBJ_DIR)/unity.o
 	$(LLVM23_CLANG)++ $(CPP_LLVM23_FLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(CPP_LLVM23_OBJ_DIR)/physics_pipeline_23.o
@@ -344,18 +346,19 @@ $(TARGET): $(CPP_OBJS) $(JOLT_LIB)
 
 -include $(CPP_OBJS:.o=.d)
 
-$(JOLT_WEB_LIB): Makefile $(JOLT_DIR)/Build/CMakeLists.txt
+$(JOLT_WEB_LIB): Makefile $(JOLT_DIR)/Build/CMakeLists.txt $(EMSDK_STAMP)
 	@command -v $(EMCMAKE) >/dev/null 2>&1 || { echo "Error: Emscripten emcmake not found. Activate/install emsdk first."; exit 1; }
 	@echo "Building Jolt Physics for WebAssembly..."
 	@mkdir -p $(JOLT_WEB_BUILD_DIR)
 	$(EMCMAKE) cmake -S $(JOLT_DIR)/Build -B $(JOLT_WEB_BUILD_DIR) $(WEB_CMAKE_GEN) $(WEB_JOLT_CMAKE_FLAGS)
-	cmake --build $(JOLT_WEB_BUILD_DIR) --target Jolt --parallel $(WEB_JOBS)
+	cmake --build $(JOLT_WEB_BUILD_DIR) --target Jolt --parallel $(WEB_JOBS) $(if $(filter $(EMSDK_STAMP),$?),--clean-first)
+	@touch $@
 
 # C++ web (two-step): per-TU wasm objects, then the emcc -O3 wasm-opt link.
 CPP_WEB_OBJ_DIR = $(WEB_BUILD_DIR)/cpp/obj
 CPP_WEB_OBJS = $(addprefix $(CPP_WEB_OBJ_DIR)/,$(SRC_NAMES:.cpp=.o))
 
-$(CPP_WEB_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER)
+$(CPP_WEB_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) $(EMSDK_STAMP)
 	@command -v $(EMCXX) >/dev/null 2>&1 || { echo "Error: Emscripten em++ not found. Activate/install emsdk first."; exit 1; }
 	@mkdir -p $(CPP_WEB_OBJ_DIR)
 	$(EMCXX) $(WEB_CXXFLAGS) -MMD -MP -c $< -o $@
@@ -368,7 +371,7 @@ $(WEB_TARGET): $(CPP_WEB_OBJS) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_SHELL) Makef
 
 # Zig wasm step 1: Zig emits optimized IR (-lc for the __main_argc_argv entry,
 # pthreads, wasm features). Step 2 below lowers it with clang-23.
-$(ZIG_WEB_BC): $(ZIG_SOURCES)
+$(ZIG_WEB_BC): $(ZIG_SOURCES) $(EMSDK_STAMP)
 	@command -v $(EMCXX) >/dev/null 2>&1 || { echo "Error: Emscripten not found (needed for the LLVM 23 backend + sysroot). Activate/install emsdk first."; exit 1; }
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(ZIG_OBJ_WEB_DIR)
@@ -381,15 +384,15 @@ $(ZIG_WEB_BC): $(ZIG_SOURCES)
 		--cache-dir $(abspath $(ZIG_CACHE))/local \
 		--global-cache-dir $(abspath $(ZIG_CACHE))/global
 
-$(ZIG_WEB_OBJ): $(ZIG_WEB_BC) Makefile
+$(ZIG_WEB_OBJ): $(ZIG_WEB_BC) Makefile $(EMSDK_STAMP)
 	@echo "Lowering Zig wasm IR with LLVM 23 (clang-23 -O3)..."
 	$(EMCC) -c $(ZIG_WEB_BC) -o $(ZIG_WEB_OBJ) -O3 -pthread $(ZIG_WEB_LLVM23_FEATURES)
 
 # Shared joltc wasm objects (used by the Zig and Odin web links).
-$(JOLTC_WEB_DIR)/joltc.o: $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h Makefile
+$(JOLTC_WEB_DIR)/joltc.o: $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h Makefile $(EMSDK_STAMP)
 	@mkdir -p $(JOLTC_WEB_DIR)
 	$(EMCXX) $(WEB_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/joltc.cpp -o $@
-$(JOLTC_WEB_DIR)/physics_setup.o: $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile
+$(JOLTC_WEB_DIR)/physics_setup.o: $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile $(EMSDK_STAMP)
 	@mkdir -p $(JOLTC_WEB_DIR)
 	$(EMCXX) $(WEB_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $@
 
@@ -421,7 +424,7 @@ define odin_ir
 endef
 
 # Odin wasm: emit freestanding_wasm32 IR -> emcc lowers -> emcc link + joltc + Jolt.
-$(ODIN_WEB_BC): $(ODIN_SOURCES) Makefile
+$(ODIN_WEB_BC): $(ODIN_SOURCES) Makefile $(EMSDK_STAMP)
 	@command -v $(EMCC) >/dev/null 2>&1 || { echo "Error: Emscripten not found. Activate/install emsdk first."; exit 1; }
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@rm -rf $(ODIN_OBJ_WEB_DIR)/ir && mkdir -p $(ODIN_OBJ_WEB_DIR)/ir
@@ -431,7 +434,7 @@ $(ODIN_WEB_BC): $(ODIN_SOURCES) Makefile
 		-target-features:+atomics,+bulk-memory,+simd128,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+extended-const
 	$(call odin_ir,$(ODIN_OBJ_WEB_DIR)/ir,$(ODIN_WEB_BC),$(EMCC) $(ODIN_WEB_LLVM_FEATURES))
 
-$(ODIN_WEB_OBJ): $(ODIN_WEB_BC) Makefile
+$(ODIN_WEB_OBJ): $(ODIN_WEB_BC) Makefile $(EMSDK_STAMP)
 	@echo "Lowering Odin wasm IR with emcc -O3..."
 	$(EMCC) -c $(ODIN_WEB_BC) -o $(ODIN_WEB_OBJ) -O3 -pthread $(ODIN_WEB_LLVM_FEATURES)
 
@@ -445,7 +448,7 @@ $(ODIN_WEB_TARGET): $(ODIN_WEB_OBJ) $(JOLTC_WEB_OBJS) $(JOLT_WEB_LIB) $(ASSET_FI
 web-odin: $(ODIN_WEB_TARGET) $(WEB_BUILD_DIR)/index.html
 	@echo "Odin web build written to $(ODIN_WEB_DIR)/"
 
-$(RUST_WEB_JS): $(RUST_SOURCES) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_JSLIB) $(WEB_SHELL) Makefile
+$(RUST_WEB_JS): $(RUST_SOURCES) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_JSLIB) $(WEB_SHELL) Makefile $(EMSDK_STAMP)
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
 	@command -v $(EMCC) >/dev/null 2>&1 || { echo "Error: Emscripten not found. Activate/install emsdk first."; exit 1; }
 	@rustup +nightly --version >/dev/null 2>&1 || { echo "Error: nightly Rust toolchain required for -Z build-std (rustup toolchain install nightly)."; exit 1; }
@@ -523,9 +526,9 @@ $(ZIG_NATIVE_BC): $(ZIG_SOURCES)
 		--cache-dir $(abspath $(ZIG_CACHE))/local \
 		--global-cache-dir $(abspath $(ZIG_CACHE))/global
 
-$(ZIG_NATIVE_OBJ): $(ZIG_NATIVE_BC) Makefile
+$(ZIG_NATIVE_OBJ): $(ZIG_NATIVE_BC) Makefile $(EMSDK_STAMP)
 	@echo "Lowering Zig native IR with LLVM 23 (clang-23 -O3)..."
-	$(LLVM23_CLANG) -target arm64-apple-macos -mcpu=$(ZIG_NATIVE_LLVM23_MCPU) -O3 \
+	$(LLVM23_CLANG) -target arm64-apple-macos -mcpu=$(ZIG_NATIVE_MCPU) -O3 \
 		-isysroot $(MACOS_SDK) -c $(ZIG_NATIVE_BC) -o $(ZIG_NATIVE_OBJ)
 
 $(ZIG_BIN): $(ZIG_NATIVE_OBJ) $(JOLT_LIB) $(JOLTC_LIB)
@@ -561,7 +564,7 @@ ODIN_LLVM23_DIR = $(ODIN_BUILD_DIR)/obj-llvm23
 ODIN_LLVM23_BIN = $(ODIN_BUILD_DIR)/bin/raster-llvm23
 ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
 
-$(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile
+$(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile $(EMSDK_STAMP)
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
 	@rm -rf $(ODIN_LLVM23_DIR)/ir && mkdir -p $(ODIN_LLVM23_DIR)/ir
@@ -570,8 +573,8 @@ $(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile
 	$(call odin_ir,$(ODIN_LLVM23_DIR)/ir,$(ODIN_NATIVE_LL),$(LLVM23_CLANG) -target arm64-apple-macos)
 
 $(ODIN_LLVM23_DIR)/swraster_native.o: $(ODIN_NATIVE_LL)
-	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=apple-m4)..."
-	$(LLVM23_CLANG) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=apple-m4 \
+	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=native)..."
+	$(LLVM23_CLANG) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=native \
 		-Wno-override-module -c $(ODIN_NATIVE_LL) -o $@
 
 $(ODIN_LLVM23_BIN): $(ODIN_LLVM23_DIR)/swraster_native.o $(JOLT_LIB) $(JOLTC_LIB)
@@ -731,7 +734,7 @@ WIN_ZIG_BIN = $(WIN_ZIG_DIR)/bin/raster.exe
 WIN_ZIG_BC  = $(WIN_ZIG_DIR)/obj/swraster_win.bc
 WIN_ZIG_OBJ = $(WIN_ZIG_DIR)/obj/swraster_win.o
 WIN_IR_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-w64-windows-gnu -march=$(WIN_MARCH),$(WIN_CXX))
-$(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
+$(WIN_ZIG_BIN): $(ZIG_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile $(EMSDK_STAMP)
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(WIN_ZIG_DIR)/obj $(WIN_ZIG_DIR)/bin
 	@echo "Emitting Zig LLVM IR for Windows ($(WIN_MARCH))..."
@@ -757,7 +760,7 @@ WIN_ODIN_BIN = $(WIN_ODIN_DIR)/bin/raster.exe
 WIN_ODIN_LL  = $(WIN_ODIN_DIR)/obj/swraster_win.ll
 WIN_ODIN_OBJ = $(WIN_ODIN_DIR)/obj/swraster_win.o
 WIN_ODIN_MARCH ?= -microarch:x86-64-v3
-$(WIN_ODIN_BIN): $(ODIN_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile
+$(WIN_ODIN_BIN): $(ODIN_SOURCES) $(WIN_JOLT_LIB) $(WIN_JOLTC_LIB) $(WIN_ICON_OBJ) Makefile $(EMSDK_STAMP)
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@mkdir -p $(WIN_ODIN_DIR)/obj/ir $(WIN_ODIN_DIR)/bin
 	@echo "Emitting Odin LLVM IR for Windows ($(ODIN_OPT) $(WIN_ODIN_MARCH))..."
@@ -868,7 +871,7 @@ LINUX_ZIG_BIN = $(LINUX_ZIG_DIR)/bin/raster
 LINUX_ZIG_BC  = $(LINUX_ZIG_DIR)/obj/swraster_linux.bc
 LINUX_ZIG_OBJ = $(LINUX_ZIG_DIR)/obj/swraster_linux.o
 LINUX_IR_LOWER = $(if $(X86_CLANG),$(X86_CLANG) --target=x86_64-linux-gnu -march=$(LINUX_MARCH),$(LINUX_CXX))
-$(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
+$(LINUX_ZIG_BIN): $(ZIG_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile $(EMSDK_STAMP)
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(LINUX_ZIG_DIR)/obj $(LINUX_ZIG_DIR)/bin
 	@echo "Emitting Zig LLVM IR for Linux ($(LINUX_MARCH))..."
@@ -890,7 +893,7 @@ LINUX_ODIN_BIN = $(LINUX_ODIN_DIR)/bin/raster
 LINUX_ODIN_LL  = $(LINUX_ODIN_DIR)/obj/swraster_linux.ll
 LINUX_ODIN_OBJ = $(LINUX_ODIN_DIR)/obj/swraster_linux.o
 LINUX_ODIN_MARCH ?= -microarch:x86-64-v3
-$(LINUX_ODIN_BIN): $(ODIN_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile
+$(LINUX_ODIN_BIN): $(ODIN_SOURCES) $(LINUX_JOLT_LIB) $(LINUX_JOLTC_LIB) Makefile $(EMSDK_STAMP)
 	@command -v $(ODIN) >/dev/null 2>&1 || [ -x $(ODIN) ] || { echo "Error: odin not found at $(ODIN)."; exit 1; }
 	@mkdir -p $(LINUX_ODIN_DIR)/obj/ir $(LINUX_ODIN_DIR)/bin
 	@echo "Emitting Odin LLVM IR for Linux ($(ODIN_OPT) $(LINUX_ODIN_MARCH))..."
