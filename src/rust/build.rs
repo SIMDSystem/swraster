@@ -82,7 +82,10 @@ fn main() {
             .define("JPH_CROSS_PLATFORM_DETERMINISTIC", None)
             .define("JPH_ENABLE_ASSERTS", None);
     } else if target.contains("apple-darwin") {
-        build.flag_if_supported("-mcpu=native");
+        // MAC_CPU: the Makefile's CPU target.
+        println!("cargo:rerun-if-env-changed=MAC_CPU");
+        let cpu = std::env::var("MAC_CPU").unwrap_or_else(|_| "native".into());
+        build.flag(format!("-mcpu={cpu}"));
     }
     build.compile("joltc");
 

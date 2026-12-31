@@ -163,6 +163,18 @@ make apps         # all four app bundles (for side-by-side comparison)
 make zig-bin odin-bin rust-bin     # odin-bin uses Odin's own code generator, no emsdk
 ```
 
+### Mac build targets: your Mac or any M series Mac
+
+By default the build detects the Mac it runs on and compiles all four ports and Jolt for that CPU. This is the fastest option, and the right one if you run the app on the machine that built it.
+
+**Do not ship that binary.** Newer M series chips have instructions the older ones lack, so an app built on an M4 may crash on an M1. To build one for other people, target the oldest chip:
+
+```sh
+make apps MAC_CPU=apple-m1    # runs on every M series Mac
+```
+
+It works with every macOS target (`make`, `make zig`, `make odin`, `make rust` and so on), and switching rebuilds what it needs to. Expect it to be about 3% slower. Intel Macs are not supported. Web builds are not affected.
+
 ### Web (WebAssembly)
 
 Requires an active emsdk. The Rust web build also needs nightly Rust (`rustup toolchain install nightly`); the Makefile then adds `rust-src` and the `wasm32-unknown-emscripten` target itself.

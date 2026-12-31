@@ -83,10 +83,16 @@ WEB_INDEX = $(WEB_SRC_DIR)/web_index.html
 WEB_JSLIB = $(WEB_SRC_DIR)/web_zig_lib.js
 INFO_PLIST = $(ASSET_DIR)/Info.plist
 
+# CPU the macOS builds target. `native` detects the build machine, so the apps may not
+# run on an older M series Mac; MAC_CPU=apple-m1 builds ones that run on all of them.
+MAC_CPU ?= native
+# Rewritten only when MAC_CPU changes, so that switching rebuilds everything.
+MAC_CPU_STAMP = $(DEPS_DIR)/.mac_cpu
+
 JOLT_BUILD_DIR = $(DEPS_DIR)/jolt
 JOLT_LIB = $(JOLT_BUILD_DIR)/libJolt.a
 JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=native"
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=$(MAC_CPU)"
 # JPH_* defines must match how libJolt.a was built; adding JPH_ENABLE_ASSERTS
 # here without asserts in Jolt leaves JPH::AssertFailed unresolved at link.
 # Relaxed float maths for the renderer: fused multiply-adds, reordering, reciprocals.
@@ -95,9 +101,9 @@ JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release \
 FLOAT_FLAGS = -fassociative-math -freciprocal-math -fno-signed-zeros -fno-trapping-math -fno-math-errno -ffp-contract=fast
 # rustc can only fuse; Rust's algebraic operators also reorder, but not SIMD vectors.
 RUST_FLOAT_FLAGS = -Cllvm-args=-fp-contract=fast
-CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -march=native -mtune=native -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
+CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -mcpu=$(MAC_CPU) -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 # Codegen flags repeated at the ThinLTO link, where cross-TU opt runs.
-LDFLAGS = -flto=thin -O3 -march=native -fomit-frame-pointer
+LDFLAGS = -flto=thin -O3 -mcpu=$(MAC_CPU) -fomit-frame-pointer
 TARGET = $(CPP_BUILD_DIR)/bin/raster
 APP_NAME = $(CPP_BUILD_DIR)/Raster.app
 SRC_NAMES = main.cpp geometry.cpp platform.cpp pixel.cpp texture.cpp clip.cpp shadow.cpp draw.cpp threading.cpp physics_setup.cpp physics_pipeline.cpp scene.cpp tl_worker.cpp raster_worker.cpp raster_fixed.cpp ssao_fixed.cpp pool_worker.cpp render_loop.cpp thread_profiler.cpp
@@ -156,7 +162,7 @@ WEB_JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release -DUSE_ASSERTS=ON \
 JOLTC_DIR = $(DEPS_DIR)/joltc
 JOLTC_LIB = $(JOLTC_DIR)/libjoltc.a
 JOLTC_FLAGS = -std=c++17 -O3 -fno-rtti -fno-exceptions -ffp-model=precise \
-  -faligned-allocation -arch arm64 -mcpu=native -DNDEBUG \
+  -faligned-allocation -arch arm64 -mcpu=$(MAC_CPU) -DNDEBUG \
   -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM \
   -I$(JOLT_DIR) -I$(SRC_DIR)
 # joltc wasm objects, shared by the Zig and Odin web links.
@@ -206,7 +212,6 @@ ZIG_WEB_LLVM23_FEATURES = $(filter-out -msse4.2,$(WEB_WASM_FEATURES))
 ZIG_WEB_BC = $(ZIG_OBJ_WEB_DIR)/swraster_web.bc
 ZIG_WEB_OBJ = $(ZIG_OBJ_WEB_DIR)/swraster_web.o
 MACOS_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
-ZIG_NATIVE_MCPU = native
 ZIG_NATIVE_BC = $(ZIG_OBJ_DIR)/swraster_native.bc
 ZIG_NATIVE_OBJ = $(ZIG_OBJ_DIR)/swraster_native.o
 ZIG_NATIVE_FRAMEWORKS = -framework Cocoa -framework QuartzCore -framework IOSurface -framework Foundation -lobjc
@@ -216,7 +221,7 @@ ODIN ?= odin
 ODIN_SRC_DIR = src/odin
 # -no-bounds-check: without it every pixel-loop slice index pays a branch.
 ODIN_OPT ?= -o:speed -no-bounds-check
-ODIN_MICROARCH ?= -microarch:native
+ODIN_MICROARCH ?= -microarch:$(MAC_CPU)
 ODIN_BIN = $(ODIN_BUILD_DIR)/bin/raster
 ODIN_APP = $(ODIN_BUILD_DIR)/Raster.app
 ODIN_SOURCES = $(wildcard $(ODIN_SRC_DIR)/*.odin)
@@ -249,16 +254,16 @@ WEB_LDFLAGS_ODIN = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
 # inlining path. physics_pipeline.cpp's set_physics_qos collides in unity -> own TU.
 CPP_LLVM23_OBJ_DIR = $(CPP_BUILD_DIR)/obj-llvm23
 CPP_LLVM23_BIN = $(CPP_BUILD_DIR)/bin/raster-llvm23
-CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -mcpu=native \
+CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -mcpu=$(MAC_CPU) \
   -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
   -target arm64-apple-macos -isysroot $(MACOS_SDK) \
   -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
   -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 
-$(CPP_LLVM23_BIN): $(NATIVE_SOURCES) $(JOLT_LIB) Makefile $(EMSDK_STAMP)
+$(CPP_LLVM23_BIN): $(NATIVE_SOURCES) $(JOLT_LIB) Makefile $(EMSDK_STAMP) $(MAC_CPU_STAMP)
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
 	@mkdir -p $(CPP_LLVM23_OBJ_DIR) $(CPP_BUILD_DIR)/bin
-	@echo "Whole-program unity TU with clang-23 (-O3 -mcpu=native)..."
+	@echo "Whole-program unity TU with clang-23 (-O3 -mcpu=$(MAC_CPU))..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(CPP_LLVM23_OBJ_DIR)/unity.cpp
 	$(LLVM23_CLANG)++ $(CPP_LLVM23_FLAGS) -I$(SRC_DIR) -c $(CPP_LLVM23_OBJ_DIR)/unity.cpp -o $(CPP_LLVM23_OBJ_DIR)/unity.o
 	$(LLVM23_CLANG)++ $(CPP_LLVM23_FLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(CPP_LLVM23_OBJ_DIR)/physics_pipeline_23.o
@@ -297,6 +302,12 @@ RUST_HOST = $(shell $(RUSTC) -vV 2>/dev/null | sed -n 's/^host: //p')
 
 all: deps $(APP_NAME)
 
+.PHONY: FORCE
+FORCE:
+$(MAC_CPU_STAMP): FORCE
+	@mkdir -p $(@D)
+	@echo "$(MAC_CPU)" | cmp -s - $@ || echo "$(MAC_CPU)" > $@
+
 # Fetch third_party submodules (fresh clones use --recurse-submodules instead).
 .PHONY: deps
 deps: $(HIGHWAY_HEADER)
@@ -327,21 +338,22 @@ $(ICON_ICNS): $(ICON_PNG)
 	fi
 
 # Jolt built out-of-tree (source CMakeLists in the submodule, build under build/deps).
-$(JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt
+$(JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt $(MAC_CPU_STAMP)
 	@echo "Building Jolt Physics (native)..."
 	cmake -S $(JOLT_DIR)/Build -B $(JOLT_BUILD_DIR) $(JOLT_CMAKE_FLAGS)
 	cmake --build $(JOLT_BUILD_DIR) --target Jolt --parallel $(WEB_JOBS)
+	@touch $@
 
 # --- C++ native (two-step: per-TU ThinLTO bitcode -> ThinLTO link). Incremental;
 # -MMD/-MP track header deps.
 CPP_OBJ_DIR = $(CPP_BUILD_DIR)/obj
 CPP_OBJS = $(addprefix $(CPP_OBJ_DIR)/,$(SRC_NAMES:.cpp=.o)) $(CPP_OBJ_DIR)/platform_mac.o
 
-$(CPP_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) Makefile
+$(CPP_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) Makefile $(MAC_CPU_STAMP)
 	@mkdir -p $(CPP_OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-$(CPP_OBJ_DIR)/platform_mac.o: $(SRC_DIR)/platform_mac.mm $(HIGHWAY_HEADER) Makefile
+$(CPP_OBJ_DIR)/platform_mac.o: $(SRC_DIR)/platform_mac.mm $(HIGHWAY_HEADER) Makefile $(MAC_CPU_STAMP)
 	@mkdir -p $(CPP_OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -511,7 +523,7 @@ app: $(APP_NAME)
 
 # --- Zig native build -------------------------------------------------------
 # joltc archive, shared by the Zig and Odin native links.
-$(JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h
+$(JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(MAC_CPU_STAMP)
 	@echo "Building joltc wrapper..."
 	@mkdir -p $(JOLTC_DIR)
 	$(CXX) $(JOLTC_FLAGS) -c $(SRC_DIR)/joltc.cpp -o $(JOLTC_DIR)/joltc.o
@@ -520,21 +532,21 @@ $(JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.c
 
 # Zig native: emit IR (-lc -lc++ for the libc entry + Jolt's C++ runtime) ->
 # clang-23 lowers -> link Jolt + joltc + Cocoa.
-$(ZIG_NATIVE_BC): $(ZIG_SOURCES)
+$(ZIG_NATIVE_BC): $(ZIG_SOURCES) $(MAC_CPU_STAMP)
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG). Set ZIG=/path/to/zig."; exit 1; }
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
 	@mkdir -p $(ZIG_OBJ_DIR)
 	@echo "Emitting Zig native LLVM IR ($(ZIG_OPT))..."
 	cd $(ZIG_SRC_DIR) && $(abspath $(ZIG)) build-obj main.zig \
-		-target aarch64-macos -mcpu=$(ZIG_NATIVE_MCPU) -O$(ZIG_OPT) \
+		-target aarch64-macos -mcpu=$(subst -,_,$(MAC_CPU)) -O$(ZIG_OPT) \
 		-lc -lc++ -fno-emit-bin \
 		-femit-llvm-bc=$(abspath $(ZIG_NATIVE_BC)) \
 		--cache-dir $(abspath $(ZIG_CACHE))/local \
 		--global-cache-dir $(abspath $(ZIG_CACHE))/global
 
-$(ZIG_NATIVE_OBJ): $(ZIG_NATIVE_BC) Makefile $(EMSDK_STAMP)
+$(ZIG_NATIVE_OBJ): $(ZIG_NATIVE_BC) Makefile $(EMSDK_STAMP) $(MAC_CPU_STAMP)
 	@echo "Lowering Zig native IR with LLVM 23 (clang-23 -O3)..."
-	$(LLVM23_CLANG) -target arm64-apple-macos -mcpu=$(ZIG_NATIVE_MCPU) -O3 \
+	$(LLVM23_CLANG) -target arm64-apple-macos -mcpu=$(MAC_CPU) -O3 \
 		-isysroot $(MACOS_SDK) -c $(ZIG_NATIVE_BC) -o $(ZIG_NATIVE_OBJ)
 
 $(ZIG_BIN): $(ZIG_NATIVE_OBJ) $(JOLT_LIB) $(JOLTC_LIB)
@@ -550,7 +562,7 @@ zig-bin: $(ZIG_BIN)
 zig: $(ZIG_APP)
 
 # --- Odin native build ------------------------------------------------------
-$(ODIN_NATIVE_OBJ): $(ODIN_SOURCES)
+$(ODIN_NATIVE_OBJ): $(ODIN_SOURCES) $(MAC_CPU_STAMP)
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@mkdir -p $(ODIN_OBJ_DIR)
 	@echo "Emitting Odin native object ($(ODIN_OPT) $(ODIN_MICROARCH))..."
@@ -559,7 +571,7 @@ $(ODIN_NATIVE_OBJ): $(ODIN_SOURCES)
 $(ODIN_BIN): $(ODIN_NATIVE_OBJ) $(JOLT_LIB) $(JOLTC_LIB)
 	@mkdir -p $(ODIN_BUILD_DIR)/bin
 	@echo "Linking Odin native..."
-	$(CXX) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=native \
+	$(CXX) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=$(MAC_CPU) \
 		-o $(ODIN_BIN) $(ODIN_NATIVE_OBJ) $(JOLTC_LIB) $(JOLT_LIB) \
 		$(ODIN_NATIVE_FRAMEWORKS)
 
@@ -570,7 +582,7 @@ ODIN_LLVM23_DIR = $(ODIN_BUILD_DIR)/obj-llvm23
 ODIN_LLVM23_BIN = $(ODIN_BUILD_DIR)/bin/raster-llvm23
 ODIN_NATIVE_LL = $(ODIN_LLVM23_DIR)/swraster_native.ll
 
-$(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile $(EMSDK_STAMP)
+$(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile $(EMSDK_STAMP) $(MAC_CPU_STAMP)
 	@command -v $(ODIN) >/dev/null 2>&1 || { echo "Error: odin not found. Install via brew install odin."; exit 1; }
 	@[ -x $(LLVM23_CLANG) ] || { echo "Error: LLVM 23 clang not found at $(LLVM23_CLANG). Activate/install emsdk first."; exit 1; }
 	@rm -rf $(ODIN_LLVM23_DIR)/ir && mkdir -p $(ODIN_LLVM23_DIR)/ir
@@ -579,8 +591,8 @@ $(ODIN_NATIVE_LL): $(ODIN_SOURCES) Makefile $(EMSDK_STAMP)
 	$(call odin_ir,$(ODIN_LLVM23_DIR)/ir,$(ODIN_NATIVE_LL),$(LLVM23_CLANG) -target arm64-apple-macos)
 
 $(ODIN_LLVM23_DIR)/swraster_native.o: $(ODIN_NATIVE_LL)
-	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=native)..."
-	$(LLVM23_CLANG) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=native \
+	@echo "Lowering Odin native IR with LLVM 23 (clang-23 -O3 -mcpu=$(MAC_CPU))..."
+	$(LLVM23_CLANG) -target arm64-apple-macos -isysroot $(MACOS_SDK) -O3 -mcpu=$(MAC_CPU) \
 		-Wno-override-module -c $(ODIN_NATIVE_LL) -o $@
 
 $(ODIN_LLVM23_BIN): $(ODIN_LLVM23_DIR)/swraster_native.o $(JOLT_LIB) $(JOLTC_LIB)
@@ -606,10 +618,11 @@ odin: $(ODIN_APP)
 apps: app zig odin rust
 
 # --- Rust native build ------------------------------------------------------
-$(RUST_CARGO_BIN): $(RUST_SOURCES) $(JOLT_LIB)
+# RUSTFLAGS replaces the rustflags in .cargo/config.toml, so target-cpu is repeated here.
+$(RUST_CARGO_BIN): $(RUST_SOURCES) $(JOLT_LIB) Makefile $(MAC_CPU_STAMP)
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
 	@echo "Building Rust (fresh non-incremental cargo --release) -> $(RUST_CARGO_DIR)..."
-	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 RUSTFLAGS="$(RUST_FLOAT_FLAGS)" $(CARGO) build --release
+	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 MAC_CPU=$(MAC_CPU) RUSTFLAGS="-Ctarget-cpu=$(MAC_CPU) $(RUST_FLOAT_FLAGS)" $(CARGO) build --release
 	@rm -rf $(RUST_CARGO_DIR)/release/incremental
 
 $(RUST_BIN): $(RUST_CARGO_BIN)
