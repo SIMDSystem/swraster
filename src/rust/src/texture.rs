@@ -1,12 +1,7 @@
 //! Packed RGB textures with software mip chains, hot-path bilinear/anisotropic
 //! samplers, and a small 24/32-bpp BMP loader.
 
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::*;
-#[cfg(target_arch = "wasm32")]
-use std::arch::wasm32::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
+use crate::draw::F32x4;
 
 #[derive(Clone, Debug, Default)]
 pub struct PackedTextureLevel {
@@ -164,168 +159,43 @@ pub fn load_packed_texture(path: &str) -> Option<PackedTexture> {
     Some(make_packed_texture(w, h, rgb))
 }
 
-#[inline]
-fn unpack_rgb_f32(c: u32) -> [f32; 4] {
-    [((c >> 16) & 0xff) as f32, ((c >> 8) & 0xff) as f32, (c & 0xff) as f32, 0.0]
-}
-
-#[cfg(target_arch = "aarch64")]
+/// One bilinear tap as an *unrounded* pixel (lanes b, g, r, 0). Shared by the
+/// point and anisotropic samplers so the aniso path accumulates taps in a register
+/// instead of round-tripping each tap through an integer pack.
 #[inline(always)]
-unsafe fn blend_rgb_bilinear_neon(c00: u32, c10: u32, c01: u32, c11: u32, s00: f32, s10: f32, s01: f32, s11: f32) -> [f32; 4] {
+unsafe fn sample_texture_bilinear_rgb(level: &PackedTextureLevel, u: f32, v: f32) -> F32x4 {
     unsafe {
-        let mut acc = vmulq_n_f32(vld1q_f32(unpack_rgb_f32(c00).as_ptr()), s00);
-        acc = vfmaq_n_f32(acc, vld1q_f32(unpack_rgb_f32(c10).as_ptr()), s10);
-        acc = vfmaq_n_f32(acc, vld1q_f32(unpack_rgb_f32(c01).as_ptr()), s01);
-        acc = vfmaq_n_f32(acc, vld1q_f32(unpack_rgb_f32(c11).as_ptr()), s11);
-        let mut out = [0.0f32; 4];
-        vst1q_f32(out.as_mut_ptr(), acc);
-        out
+        let xy = F32x4::from_array([u, v, 0.0, 0.0]) * F32x4::from_array([level.w as f32, level.h as f32, 0.0, 0.0]) - F32x4::splat(0.5);
+        let base = xy.floor();
+        let [x0, y0, ..] = base.to_ints();
+        let [tx, ty, ..] = (xy - base).to_array();
+        let (xm, ym) = (level.w - 1, level.h - 1);
+        // SAFETY: `rgb.len() == w * h`, both powers of two, so the masked row is in
+        // `0..h`, the masked column in `0..w` and the index always in range.
+        let texel = |x: i32, y: i32| F32x4::from_packed(*level.rgb.get_unchecked(((y & ym) * level.w + (x & xm)) as usize));
+        let weight = |w: f32| F32x4::splat(w);
+        let acc = texel(x0, y0) * weight((1.0 - tx) * (1.0 - ty));
+        let acc = texel(x0 + 1, y0).mul_add(weight(tx * (1.0 - ty)), acc);
+        let acc = texel(x0, y0 + 1).mul_add(weight((1.0 - tx) * ty), acc);
+        texel(x0 + 1, y0 + 1).mul_add(weight(tx * ty), acc)
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-unsafe fn blend_rgb_bilinear_wasm(c00: u32, c10: u32, c01: u32, c11: u32, s00: f32, s10: f32, s01: f32, s11: f32) -> [f32; 4] {
+/// Bilinear (`taps` <= 1) or anisotropic sample, rounded to 0x00RRGGBB.
+#[inline]
+pub fn sample_texture_anisotropic(level: &PackedTextureLevel, u: f32, v: f32, axis_u: f32, axis_v: f32, taps: i32) -> u32 {
+    // SAFETY: SIMD is baseline on every target, and filtered texels stay in 0..=255.
     unsafe {
-        let mut acc = f32x4_mul(
-            v128_load(unpack_rgb_f32(c00).as_ptr().cast::<v128>()),
-            f32x4_splat(s00),
-        );
-        acc = f32x4_add(
-            acc,
-            f32x4_mul(v128_load(unpack_rgb_f32(c10).as_ptr().cast::<v128>()), f32x4_splat(s10)),
-        );
-        acc = f32x4_add(
-            acc,
-            f32x4_mul(v128_load(unpack_rgb_f32(c01).as_ptr().cast::<v128>()), f32x4_splat(s01)),
-        );
-        acc = f32x4_add(
-            acc,
-            f32x4_mul(v128_load(unpack_rgb_f32(c11).as_ptr().cast::<v128>()), f32x4_splat(s11)),
-        );
-        let mut out = [0.0f32; 4];
-        v128_store(out.as_mut_ptr().cast::<v128>(), acc);
-        out
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn blend_rgb_bilinear_x86(c00: u32, c10: u32, c01: u32, c11: u32, s00: f32, s10: f32, s01: f32, s11: f32) -> [f32; 4] {
-    unsafe {
-        let mut acc = _mm_mul_ps(_mm_loadu_ps(unpack_rgb_f32(c00).as_ptr()), _mm_set1_ps(s00));
-        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c10).as_ptr()), _mm_set1_ps(s10), acc);
-        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c01).as_ptr()), _mm_set1_ps(s01), acc);
-        acc = _mm_fmadd_ps(_mm_loadu_ps(unpack_rgb_f32(c11).as_ptr()), _mm_set1_ps(s11), acc);
-        let mut out = [0.0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), acc);
-        out
-    }
-}
-
-/// One bilinear tap as an *unrounded* RGB vector (lanes 0-2). Shared by the point
-/// and anisotropic samplers so the aniso path can accumulate taps in a float
-/// vector instead of round-tripping each tap through an integer pack.
-#[inline]
-fn sample_texture_bilinear_rgb(level: &PackedTextureLevel, u: f32, v: f32) -> [f32; 4] {
-    let fx = u * level.w as f32 - 0.5;
-    let fy = v * level.h as f32 - 0.5;
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
-
-    let xm = level.w - 1;
-    let ym = level.h - 1;
-    // SAFETY: `rgb.len() == level.w * level.h`. Each index is
-    // `(y & ym) * w + (x & xm)` with `ym = h - 1` and `xm = w - 1`, so the
-    // masked row is in `0..h` and the masked column is in `0..w`; the combined
-    // index is therefore always < w * h and in-range.
-    let (c00, c10, c01, c11) = unsafe {
-        (
-            *level.rgb.get_unchecked((((y0 & ym) * level.w) + (x0 & xm)) as usize),
-            *level.rgb.get_unchecked((((y0 & ym) * level.w) + (x1 & xm)) as usize),
-            *level.rgb.get_unchecked((((y1 & ym) * level.w) + (x0 & xm)) as usize),
-            *level.rgb.get_unchecked((((y1 & ym) * level.w) + (x1 & xm)) as usize),
-        )
-    };
-
-    let s00 = (1.0 - tx) * (1.0 - ty);
-    let s10 = tx * (1.0 - ty);
-    let s01 = (1.0 - tx) * ty;
-    let s11 = tx * ty;
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            return blend_rgb_bilinear_neon(c00, c10, c01, c11, s00, s10, s01, s11);
+        let half = F32x4::splat(0.5);
+        if taps <= 1 {
+            return (sample_texture_bilinear_rgb(level, u, v) + half).to_packed();
         }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        unsafe {
-            return blend_rgb_bilinear_wasm(c00, c10, c01, c11, s00, s10, s01, s11);
+        let inv = 1.0 / taps as f32;
+        let mut acc = F32x4::splat(0.0);
+        for i in 0..taps {
+            let t = (i as f32 + 0.5) * inv - 0.5;
+            acc = acc + sample_texture_bilinear_rgb(level, u + axis_u * t, v + axis_v * t);
         }
+        (acc * F32x4::splat(inv) + half).to_packed()
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe {
-            return blend_rgb_bilinear_x86(c00, c10, c01, c11, s00, s10, s01, s11);
-        }
-    }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_arch = "x86_64")))]
-    {
-        let a = unpack_rgb_f32(c00);
-        let b = unpack_rgb_f32(c10);
-        let c = unpack_rgb_f32(c01);
-        let d = unpack_rgb_f32(c11);
-
-        [
-            a[0] * s00 + b[0] * s10 + c[0] * s01 + d[0] * s11,
-            a[1] * s00 + b[1] * s10 + c[1] * s01 + d[1] * s11,
-            a[2] * s00 + b[2] * s10 + c[2] * s01 + d[2] * s11,
-            0.0,
-        ]
-    }
-}
-
-/// Round an unrounded RGB vector (lanes 0-2) to a packed 0x00RRGGBB pixel.
-#[inline]
-fn pack_texture_rgb(acc: [f32; 4]) -> u32 {
-    let r = (acc[0] + 0.5) as u32;
-    let g = (acc[1] + 0.5) as u32;
-    let b = (acc[2] + 0.5) as u32;
-    (r << 16) | (g << 8) | b
-}
-
-#[inline]
-pub fn sample_texture_bilinear(level: &PackedTextureLevel, u: f32, v: f32) -> u32 {
-    pack_texture_rgb(sample_texture_bilinear_rgb(level, u, v))
-}
-
-#[inline]
-pub fn sample_texture_anisotropic(
-    level: &PackedTextureLevel,
-    u: f32,
-    v: f32,
-    axis_u: f32,
-    axis_v: f32,
-    taps: i32,
-) -> u32 {
-    if taps <= 1 {
-        return sample_texture_bilinear(level, u, v);
-    }
-    let mut acc = [0.0f32; 4];
-    for i in 0..taps {
-        let t = (i as f32 + 0.5) / taps as f32 - 0.5;
-        let tap = sample_texture_bilinear_rgb(level, u + axis_u * t, v + axis_v * t);
-        acc[0] += tap[0];
-        acc[1] += tap[1];
-        acc[2] += tap[2];
-    }
-    let inv = 1.0 / taps as f32;
-    pack_texture_rgb([acc[0] * inv, acc[1] * inv, acc[2] * inv, 0.0])
 }

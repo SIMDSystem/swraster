@@ -75,6 +75,28 @@ impl F32x4 {
             out
         }
     }
+    /// The four bytes of a packed pixel as floats, lowest byte first.
+    #[inline(always)]
+    pub(crate) unsafe fn from_packed(c: u32) -> Self {
+        unsafe { Self(vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(c as u64)))))) }
+    }
+    /// Truncate four floats in 0..256 to the bytes of a packed pixel.
+    #[inline(always)]
+    pub(crate) unsafe fn to_packed(self) -> u32 {
+        unsafe {
+            let v = vmovn_u32(vcvtq_u32_f32(self.0));
+            vget_lane_u32::<0>(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(v, v))))
+        }
+    }
+    /// Truncate to integers; the lanes must fit in i32.
+    #[inline(always)]
+    pub(crate) unsafe fn to_ints(self) -> [i32; 4] {
+        unsafe {
+            let mut out = [0; 4];
+            vst1q_s32(out.as_mut_ptr(), vcvtq_s32_f32(self.0));
+            out
+        }
+    }
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         unsafe {
@@ -103,7 +125,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn floor(self) -> Self {
+    pub(crate) unsafe fn floor(self) -> Self {
         unsafe {
             Self(vrndmq_f32(self.0))
         }
@@ -225,6 +247,29 @@ impl F32x4 {
             out
         }
     }
+    /// The four bytes of a packed pixel as floats, lowest byte first.
+    #[inline(always)]
+    pub(crate) unsafe fn from_packed(c: u32) -> Self {
+        unsafe { Self(f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(c, 0, 0, 0))))) }
+    }
+    /// Truncate four floats in 0..256 to the bytes of a packed pixel.
+    #[inline(always)]
+    pub(crate) unsafe fn to_packed(self) -> u32 {
+        unsafe {
+            let v = u32x4_trunc_sat_f32x4(self.0);
+            let v = i16x8_narrow_i32x4(v, v);
+            u32x4_extract_lane::<0>(u8x16_narrow_i16x8(v, v))
+        }
+    }
+    /// Truncate to integers; the lanes must fit in i32.
+    #[inline(always)]
+    pub(crate) unsafe fn to_ints(self) -> [i32; 4] {
+        unsafe {
+            let mut out = [0; 4];
+            v128_store(out.as_mut_ptr().cast::<v128>(), i32x4_trunc_sat_f32x4(self.0));
+            out
+        }
+    }
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         unsafe {
@@ -254,7 +299,7 @@ impl F32x4 {
         }
     }
     #[inline(always)]
-    unsafe fn floor(self) -> Self {
+    pub(crate) unsafe fn floor(self) -> Self {
         unsafe {
             Self(f32x4_floor(self.0))
         }
@@ -373,6 +418,29 @@ impl F32x4 {
             out
         }
     }
+    /// The four bytes of a packed pixel as floats, lowest byte first.
+    #[inline(always)]
+    pub(crate) unsafe fn from_packed(c: u32) -> Self {
+        unsafe { Self(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(c as i32)))) }
+    }
+    /// Truncate four floats in 0..256 to the bytes of a packed pixel.
+    #[inline(always)]
+    pub(crate) unsafe fn to_packed(self) -> u32 {
+        unsafe {
+            let v = _mm_cvttps_epi32(self.0);
+            let v = _mm_packs_epi32(v, v);
+            _mm_cvtsi128_si32(_mm_packus_epi16(v, v)) as u32
+        }
+    }
+    /// Truncate to integers; the lanes must fit in i32.
+    #[inline(always)]
+    pub(crate) unsafe fn to_ints(self) -> [i32; 4] {
+        unsafe {
+            let mut out = [0; 4];
+            _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), _mm_cvttps_epi32(self.0));
+            out
+        }
+    }
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         unsafe { Self(_mm_andnot_ps(_mm_set1_ps(-0.0), self.0)) }
@@ -391,7 +459,7 @@ impl F32x4 {
         unsafe { Self(_mm_fmadd_ps(self.0, a.0, b.0)) }
     }
     #[inline(always)]
-    unsafe fn floor(self) -> Self {
+    pub(crate) unsafe fn floor(self) -> Self {
         unsafe { Self(_mm_floor_ps(self.0)) }
     }
     #[inline(always)]
