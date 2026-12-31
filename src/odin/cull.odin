@@ -21,6 +21,7 @@ clear_occluders :: proc(list: ^[dynamic]Occluder_Eye) {
 	clear(list)
 }
 
+@(fast_math=FAST_MATH)
 sphere_intersects_camera_frustum_eye :: #force_inline proc(center: Vec3, radius, aspect, tan_half_fov_y, near_plane, far_plane: f32) -> bool {
 	depth := -center.z
 	if depth + radius < near_plane do return false
@@ -33,6 +34,7 @@ sphere_intersects_camera_frustum_eye :: #force_inline proc(center: Vec3, radius,
 	return true
 }
 
+@(fast_math=FAST_MATH)
 sphere_intersects_spotlight_frustum_eye :: #force_inline proc(center: Vec3, radius: f32, light_pos, spot_dir: Vec3, outer_cos, near_plane, far_plane: f32) -> bool {
 	to_center := vec3_sub(center, light_pos)
 	axial := vec3_dot(to_center, spot_dir)

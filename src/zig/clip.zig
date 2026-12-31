@@ -46,6 +46,7 @@ pub const ClipVertex = struct {
 pub const ScreenPoint = struct { x: f32, y: f32, z: f32, inv_w: f32 };
 
 pub inline fn projectEyePoint(projection: *const Mat4, p: Vec3, screen_width: i32, screen_height: i32) ?ScreenPoint {
+    @setFloatMode(.optimized);
     const clip = projection.mulVec4(Vec4.init(p.x, p.y, p.z, 1.0));
     if (clip.w <= 0.1) return null;
     const inv_w = 1.0 / clip.w;
@@ -60,6 +61,7 @@ pub inline fn projectEyePoint(projection: *const Mat4, p: Vec3, screen_width: i3
 }
 
 pub fn buildProjectionMatrix(fov_degrees: f32, aspect: f32, near_plane: f32, far_plane: f32) Mat4 {
+    @setFloatMode(.optimized);
     const fov_rad = fov_degrees * std.math.pi / 180.0;
     const f = 1.0 / @tan(fov_rad / 2.0);
 
@@ -73,6 +75,7 @@ pub fn buildProjectionMatrix(fov_degrees: f32, aspect: f32, near_plane: f32, far
 }
 
 pub fn lookAt(eye: Vec3, target: Vec3, up: Vec3) Mat4 {
+    @setFloatMode(.optimized);
     const z = eye.sub(target).normalized();
     const x = up.cross(z).normalized();
     const y = z.cross(x);
@@ -94,6 +97,7 @@ pub fn lookAt(eye: Vec3, target: Vec3, up: Vec3) Mat4 {
 }
 
 pub fn buildShadowTexMatrix(view_matrix: *const Mat4, light_dir: Vec3, scene_min: Vec3, scene_max: Vec3) Mat4 {
+    @setFloatMode(.optimized);
     const L = light_dir.normalized();
     var up = Vec3.init(0, 1, 0);
     if (@abs(L.dot(up)) > 0.95) up = Vec3.init(1, 0, 0);
@@ -160,6 +164,7 @@ pub fn buildShadowTexMatrix(view_matrix: *const Mat4, light_dir: Vec3, scene_min
 }
 
 pub fn buildSpotShadowTexMatrix(light_view_eye: *const Mat4, fov_degrees: f32, near_plane: f32, far_plane: f32) Mat4 {
+    @setFloatMode(.optimized);
     const light_proj = buildProjectionMatrix(fov_degrees, 1.0, near_plane, far_plane);
     var bias = Mat4.identity();
     bias.m[0][0] = 0.5;
@@ -172,6 +177,7 @@ pub fn buildSpotShadowTexMatrix(light_view_eye: *const Mat4, fov_degrees: f32, n
 }
 
 inline fn nearPlaneDistance(v: *const ClipVertex, view_matrix: *const Mat4, near_plane: f32) f32 {
+    @setFloatMode(.optimized);
     const p = view_matrix.mulVec4(v.position);
     return -p.z - near_plane;
 }
@@ -181,6 +187,7 @@ inline fn isInsideNear(v: *const ClipVertex, view_matrix: *const Mat4, near_plan
 }
 
 inline fn interpolateClipVertex(a: *const ClipVertex, b: *const ClipVertex, view_matrix: *const Mat4, near_plane: f32) ClipVertex {
+    @setFloatMode(.optimized);
     const da = nearPlaneDistance(a, view_matrix, near_plane);
     const db = nearPlaneDistance(b, view_matrix, near_plane);
     const t = da / (da - db);
@@ -218,6 +225,7 @@ pub fn clipTriangleNear(in: *const [3]ClipVertex, out: *[4]ClipVertex, view_matr
 }
 
 pub fn isBackFaceClipVertices(v0: *const ClipVertex, v1: *const ClipVertex, v2: *const ClipVertex) bool {
+    @setFloatMode(.optimized);
     const p0 = v0.position.head3();
     const p1 = v1.position.head3();
     const p2 = v2.position.head3();
@@ -226,6 +234,7 @@ pub fn isBackFaceClipVertices(v0: *const ClipVertex, v1: *const ClipVertex, v2: 
 }
 
 pub fn projectClipVertex(v: *const ClipVertex, projection: *const Mat4, shadow_matrix: *const Mat4, screen_width: i32, screen_height: i32) VertexVaryings {
+    @setFloatMode(.optimized);
     const p = projection.mulVec4(v.position);
     const s = shadow_matrix.mulVec4(v.position);
     const inv_w = 1.0 / p.w;

@@ -20,6 +20,7 @@ Clip_Vertex :: struct {
 	u, v: f32,
 }
 
+@(fast_math=FAST_MATH)
 project_eye_point_w :: #force_inline proc(projection: ^Mat4, p: Vec3, screen_width, screen_height: i32) -> (sx, sy, sz, inv_w: f32, ok: bool) {
 	clip := mat4_mul_vec4(projection, vec4_init(p.x, p.y, p.z, 1.0))
 	if clip.w <= 0.1 do return
@@ -38,6 +39,7 @@ project_eye_point :: #force_inline proc(projection: ^Mat4, p: Vec3, screen_width
 	return
 }
 
+@(fast_math=FAST_MATH)
 build_projection_matrix :: proc(fov_degrees, aspect, near_plane, far_plane: f32) -> Mat4 {
 	fov_rad := fov_degrees * math.PI / 180.0
 	f := 1.0 / math.tan(fov_rad / 2.0)
@@ -51,6 +53,7 @@ build_projection_matrix :: proc(fov_degrees, aspect, near_plane, far_plane: f32)
 	return proj
 }
 
+@(fast_math=FAST_MATH)
 look_at :: proc(eye, target, up: Vec3) -> Mat4 {
 	z := vec3_normalized(vec3_sub(eye, target))
 	x := vec3_normalized(vec3_cross(up, z))
@@ -63,6 +66,7 @@ look_at :: proc(eye, target, up: Vec3) -> Mat4 {
 	return view
 }
 
+@(fast_math=FAST_MATH)
 build_shadow_tex_matrix :: proc(view_matrix: ^Mat4, light_dir, scene_min, scene_max: Vec3) -> Mat4 {
 	L := vec3_normalized(light_dir)
 	up := Vec3{0, 1, 0}
@@ -110,6 +114,7 @@ build_shadow_tex_matrix :: proc(view_matrix: ^Mat4, light_dir, scene_min, scene_
 	return m
 }
 
+@(fast_math=FAST_MATH)
 build_spot_shadow_tex_matrix :: proc(light_view_eye: ^Mat4, fov_degrees, near_plane, far_plane: f32) -> Mat4 {
 	light_proj := build_projection_matrix(fov_degrees, 1.0, near_plane, far_plane)
 	bias := mat4_identity()
@@ -120,6 +125,7 @@ build_spot_shadow_tex_matrix :: proc(light_view_eye: ^Mat4, fov_degrees, near_pl
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 near_plane_distance :: #force_inline proc(v: ^Clip_Vertex, view_matrix: ^Mat4, near_plane: f32) -> f32 {
 	p := mat4_mul_vec4(view_matrix, v.position)
 	return -p.z - near_plane
@@ -131,6 +137,7 @@ is_inside_near :: #force_inline proc(v: ^Clip_Vertex, view_matrix: ^Mat4, near_p
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 interpolate_clip_vertex :: #force_inline proc(a, b: ^Clip_Vertex, view_matrix: ^Mat4, near_plane: f32) -> Clip_Vertex {
 	da := near_plane_distance(a, view_matrix, near_plane)
 	db := near_plane_distance(b, view_matrix, near_plane)
@@ -169,6 +176,7 @@ clip_triangle_near :: proc(tri_in: ^[3]Clip_Vertex, out: ^[4]Clip_Vertex, view_m
 	return out_count
 }
 
+@(fast_math=FAST_MATH)
 is_back_face_clip_vertices :: proc(v0, v1, v2: ^Clip_Vertex) -> bool {
 	p0 := vec4_head3(v0.position)
 	p1 := vec4_head3(v1.position)
@@ -177,6 +185,7 @@ is_back_face_clip_vertices :: proc(v0, v1, v2: ^Clip_Vertex) -> bool {
 	return vec3_dot(normal, vec3_neg(p0)) < 0.0
 }
 
+@(fast_math=FAST_MATH)
 project_clip_vertex :: proc(v: ^Clip_Vertex, projection, shadow_matrix: ^Mat4, screen_width, screen_height: i32) -> Vertex_Varyings {
 	clip := mat4_mul_vec4(projection, v.position)
 	shadow := mat4_mul_vec4(shadow_matrix, v.position)

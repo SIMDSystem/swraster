@@ -81,6 +81,7 @@ vec3_squared_norm :: #force_inline proc(a: Vec3) -> f32 {
 	return av[0] * av[0] + av[1] * av[1] + av[2] * av[2]
 }
 
+@(fast_math=FAST_MATH)
 vec3_norm :: #force_inline proc(a: Vec3) -> f32 { return math.sqrt(vec3_squared_norm(a)) }
 
 @(fast_math=FAST_MATH)
@@ -91,6 +92,7 @@ vec3_normalized :: #force_inline proc(a: Vec3) -> Vec3 {
 	return vec3_scale(a, inv)
 }
 
+@(fast_math=FAST_MATH)
 vec3_cwise_product :: #force_inline proc(a, b: Vec3) -> Vec3 {
 	return {a.x * b.x, a.y * b.y, a.z * b.z}
 }
@@ -122,6 +124,7 @@ Mat3 :: struct {
 	m: [3][3]f32,
 }
 
+@(fast_math=FAST_MATH)
 mat3_mul_vec3 :: #force_inline proc(a: Mat3, v: Vec3) -> Vec3 {
 	vv := vec3_array(v)
 	r0 := vec3_array({a.m[0][0], a.m[0][1], a.m[0][2]})
@@ -199,6 +202,7 @@ mat4_dot_row4 :: #force_inline proc(row: simd.f32x4, v: simd.f32x4) -> f32 {
 	return simd.reduce_add_ordered(row * v)
 }
 
+@(fast_math=FAST_MATH)
 mat4_mul_vec4 :: #force_inline proc(a: ^Mat4, v: Vec4) -> Vec4 {
 	vv := simd.f32x4{v.x, v.y, v.z, v.w}
 	return {

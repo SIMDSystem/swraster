@@ -80,6 +80,7 @@ pub fn drawPixel(pixels: [*]u8, pitch: i32, x: i32, y: i32, color: u32, w: i32, 
 pub const LineClip = struct { t0: f32, t1: f32 };
 
 pub inline fn clipLineToRect(x0: f32, y0: f32, x1: f32, y1: f32, xmin: f32, ymin: f32, xmax: f32, ymax: f32) ?LineClip {
+    @setFloatMode(.optimized);
     const dx = x1 - x0;
     const dy = y1 - y0;
     var t0: f32 = 0.0;
@@ -117,11 +118,13 @@ pub const DepthView = union(enum) {
 
         // Eye depth in buffer steps from NDC z: z = -p22 + p23 / depth.
         inline fn steps(self: Linear, z: f32) f32 {
+            @setFloatMode(.optimized);
             return self.scale * self.p23 / (z + self.p22);
         }
     };
 
     pub inline fn passes(self: DepthView, i: usize, z: f32) bool {
+        @setFloatMode(.optimized);
         return switch (self) {
             .ndc => |d| z < d[i],
             .linear => |l| l.steps(z) < @as(f32, @floatFromInt(l.depth[i])),
@@ -136,6 +139,7 @@ pub const DepthView = union(enum) {
 };
 
 pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_in: i32, y0_in: i32, z0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, color: u32, w: i32, h: i32) void {
+    @setFloatMode(.optimized);
     var x0 = x0_in;
     var y0 = y0_in;
     var z0 = z0_in;
@@ -189,6 +193,7 @@ pub fn drawLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_in: i32, y0
 }
 
 pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_in: i32, y0_in: i32, z0_in: f32, p0_eye_in: Vec3, inv_w0_in: f32, x1_in: i32, y1_in: i32, z1_in: f32, p1_eye_in: Vec3, inv_w1_in: f32, w: i32, h: i32, format: *const PixelFormat, shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, light_pos: Vec3, spot_dir: Vec3, use_spotlight: bool, spot_inner_cos: f32, spot_outer_cos: f32, shadow_matrix: *const Mat4) void {
+    @setFloatMode(.optimized);
     var x0 = x0_in;
     var y0 = y0_in;
     var z0 = z0_in;
@@ -284,6 +289,7 @@ pub fn drawLitShadowedLineDepth(pixels: [*]u8, pitch: i32, depth: DepthView, x0_
 }
 
 pub fn drawSpotlightLuminaire(pixels: [*]u8, pitch: i32, depth: DepthView, screen_width: i32, screen_height: i32, format: *const PixelFormat, projection: *const Mat4, light_pos: Vec3) void {
+    @setFloatMode(.optimized);
     const lp = clip.projectEyePoint(projection, light_pos, screen_width, screen_height) orelse return;
     const lx = lp.x;
     const ly = lp.y;
@@ -1056,6 +1062,7 @@ pub fn drawTriangleBarycentricStrip(noalias pixels: [*]u8, pitch: i32, noalias d
 }
 
 pub fn buildLuminaireConeTl(out: *LuminaireConeBuffer, projection: *const Mat4, light_pos: Vec3, spot_dir: Vec3, spot_outer_cos: f32, screen_width: i32, screen_height: i32) void {
+    @setFloatMode(.optimized);
     out.vertices.count = 0;
     out.tris.count = 0;
 

@@ -102,12 +102,14 @@ lerp_at   :: proc{block_at, tri_at}
 
 // The handoff: two values at four points -> eight int16 at `out`, clamped so
 // corners extrapolated past a small triangle saturate instead of wrapping.
+@(fast_math=FAST_MATH)
 convert_pair :: #force_inline proc(a, b: F4, lo, hi: f32, out: ^[4]i16) {
 	ia := transmute(simd.i16x8)simd.i32x4(simd.nearest(min4(max4(a, F4(lo)), F4(hi))))
 	ib := transmute(simd.i16x8)simd.i32x4(simd.nearest(min4(max4(b, F4(lo)), F4(hi))))
 	vstore(out, simd.shuffle(ia, ib, 0, 2, 4, 6, 8, 10, 12, 14))
 }
 // Same for one value that uses the full unsigned range.
+@(fast_math=FAST_MATH)
 convert_u16 :: #force_inline proc(a: F4) -> [4]i16 {
 	i := transmute(simd.i16x8)simd.i32x4(simd.nearest(min4(max4(a, F4(0)), F4(65535))))
 	return transmute([4]i16)simd.shuffle(i, i, 0, 2, 4, 6)

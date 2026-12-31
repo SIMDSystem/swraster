@@ -89,7 +89,13 @@ JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=native"
 # JPH_* defines must match how libJolt.a was built; adding JPH_ENABLE_ASSERTS
 # here without asserts in Jolt leaves JPH::AssertFailed unresolved at link.
-CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -march=native -mtune=native -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
+# Relaxed float maths for the renderer: fused multiply-adds, reordering, reciprocals.
+# NaN and infinity keep their meaning. Jolt is built without it. The Zig and Odin
+# counterparts are @setFloatMode(.optimized) and @(fast_math=FAST_MATH) in their sources.
+FLOAT_FLAGS = -fassociative-math -freciprocal-math -fno-signed-zeros -fno-trapping-math -fno-math-errno -ffp-contract=fast
+# rustc can only fuse; Rust's algebraic operators also reorder, but not SIMD vectors.
+RUST_FLOAT_FLAGS = -Cllvm-args=-fp-contract=fast
+CXXFLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -march=native -mtune=native -flto=thin -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) -DJPH_PROFILE_ENABLED -DJPH_DEBUG_RENDERER -DJPH_OBJECT_STREAM
 # Codegen flags repeated at the ThinLTO link, where cross-TU opt runs.
 LDFLAGS = -flto=thin -O3 -march=native -fomit-frame-pointer
 TARGET = $(CPP_BUILD_DIR)/bin/raster
@@ -243,7 +249,7 @@ WEB_LDFLAGS_ODIN = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
 # inlining path. physics_pipeline.cpp's set_physics_qos collides in unity -> own TU.
 CPP_LLVM23_OBJ_DIR = $(CPP_BUILD_DIR)/obj-llvm23
 CPP_LLVM23_BIN = $(CPP_BUILD_DIR)/bin/raster-llvm23
-CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 -mcpu=native \
+CPP_LLVM23_FLAGS = -std=c++17 -Wall -Wextra -DNDEBUG -O3 $(FLOAT_FLAGS) -mcpu=native \
   -fomit-frame-pointer -fstrict-aliasing -funroll-loops -fvectorize -fslp-vectorize -finline-functions \
   -target arm64-apple-macos -isysroot $(MACOS_SDK) \
   -I$(SRC_DIR) -I$(EIGEN_INC) -I$(JOLT_DIR) -I$(HIGHWAY_DIR) \
@@ -331,11 +337,11 @@ $(JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt
 CPP_OBJ_DIR = $(CPP_BUILD_DIR)/obj
 CPP_OBJS = $(addprefix $(CPP_OBJ_DIR)/,$(SRC_NAMES:.cpp=.o)) $(CPP_OBJ_DIR)/platform_mac.o
 
-$(CPP_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER)
+$(CPP_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) Makefile
 	@mkdir -p $(CPP_OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-$(CPP_OBJ_DIR)/platform_mac.o: $(SRC_DIR)/platform_mac.mm $(HIGHWAY_HEADER)
+$(CPP_OBJ_DIR)/platform_mac.o: $(SRC_DIR)/platform_mac.mm $(HIGHWAY_HEADER) Makefile
 	@mkdir -p $(CPP_OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -358,10 +364,10 @@ $(JOLT_WEB_LIB): Makefile $(JOLT_DIR)/Build/CMakeLists.txt $(EMSDK_STAMP)
 CPP_WEB_OBJ_DIR = $(WEB_BUILD_DIR)/cpp/obj
 CPP_WEB_OBJS = $(addprefix $(CPP_WEB_OBJ_DIR)/,$(SRC_NAMES:.cpp=.o))
 
-$(CPP_WEB_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) $(EMSDK_STAMP)
+$(CPP_WEB_OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(HIGHWAY_HEADER) Makefile $(EMSDK_STAMP)
 	@command -v $(EMCXX) >/dev/null 2>&1 || { echo "Error: Emscripten em++ not found. Activate/install emsdk first."; exit 1; }
 	@mkdir -p $(CPP_WEB_OBJ_DIR)
-	$(EMCXX) $(WEB_CXXFLAGS) -MMD -MP -c $< -o $@
+	$(EMCXX) $(WEB_CXXFLAGS) $(FLOAT_FLAGS) -MMD -MP -c $< -o $@
 
 $(WEB_TARGET): $(CPP_WEB_OBJS) $(JOLT_WEB_LIB) $(ASSET_FILES) $(WEB_SHELL) Makefile
 	@mkdir -p $(CPP_WEB_DIR)
@@ -603,7 +609,7 @@ apps: app zig odin rust
 $(RUST_CARGO_BIN): $(RUST_SOURCES) $(JOLT_LIB)
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "Error: cargo not found. Install Rust (https://rustup.rs)."; exit 1; }
 	@echo "Building Rust (fresh non-incremental cargo --release) -> $(RUST_CARGO_DIR)..."
-	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 $(CARGO) build --release
+	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 RUSTFLAGS="$(RUST_FLOAT_FLAGS)" $(CARGO) build --release
 	@rm -rf $(RUST_CARGO_DIR)/release/incremental
 
 $(RUST_BIN): $(RUST_CARGO_BIN)
@@ -718,9 +724,9 @@ $(WIN_CPP_BIN): $(WIN_CPP_SOURCES) $(CPP_HEADERS) $(WIN_JOLT_LIB) $(WIN_JOLTC_LI
 	@mkdir -p $(WIN_CPP_DIR)/obj $(WIN_CPP_DIR)/bin
 	@echo "Compiling swraster C++ for Windows ($(WIN_MARCH)), unity TU..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(WIN_CPP_DIR)/obj/unity.cpp
-	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(WIN_CPP_DIR)/obj/unity.cpp -o $(WIN_CPP_DIR)/obj/unity.o
-	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(WIN_CPP_DIR)/obj/physics_pipeline.o
-	$(WIN_CXX) $(WIN_CXXFLAGS) -c $(SRC_DIR)/platform_win.cpp -o $(WIN_CPP_DIR)/obj/platform_win.o
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(FLOAT_FLAGS) -c $(WIN_CPP_DIR)/obj/unity.cpp -o $(WIN_CPP_DIR)/obj/unity.o
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(FLOAT_FLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(WIN_CPP_DIR)/obj/physics_pipeline.o
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(FLOAT_FLAGS) -c $(SRC_DIR)/platform_win.cpp -o $(WIN_CPP_DIR)/obj/platform_win.o
 	@echo "Linking raster.exe..."
 	$(WIN_CXX) -mwindows -Wl,--subsystem,windows -O3 -o $@ \
 	  $(WIN_CPP_OBJS) $(WIN_ICON_OBJ) $(WIN_JOLTC_LIB) $(WIN_JOLT_LIB) $(WIN_LIBS)
@@ -795,7 +801,7 @@ $(WIN_RUST_BIN): $(RUST_SOURCES) $(WIN_RUST_LINKER) $(WIN_JOLT_LIB) $(WIN_JOLTC_
 	@echo "Cross-compiling Rust for Windows ($(WIN_MARCH))..."
 	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(WIN_RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 \
 		ZIG=$(abspath $(ZIG)) ZIG_MCPU=$(subst -,_,$(WIN_MARCH)) \
-		RUSTFLAGS="-Clinker=$(abspath $(WIN_RUST_LINKER)) -Ctarget-cpu=$(WIN_MARCH)" \
+		RUSTFLAGS="-Clinker=$(abspath $(WIN_RUST_LINKER)) -Ctarget-cpu=$(WIN_MARCH) $(RUST_FLOAT_FLAGS)" \
 		$(CARGO) build --release --target $(WIN_RUST_TARGET)
 	@cp $(WIN_RUST_CARGO_BIN) $(WIN_RUST_BIN)
 	@echo "  -> $(WIN_RUST_BIN)"
@@ -857,9 +863,9 @@ $(LINUX_CPP_BIN): $(LINUX_CPP_SOURCES) $(CPP_HEADERS) $(LINUX_JOLT_LIB) $(LINUX_
 	@mkdir -p $(LINUX_CPP_DIR)/obj $(LINUX_CPP_DIR)/bin
 	@echo "Compiling swraster C++ for Linux ($(LINUX_MARCH)), unity TU..."
 	@for n in $(filter-out physics_pipeline.cpp,$(SRC_NAMES)); do echo "#include \"$$n\""; done > $(LINUX_CPP_DIR)/obj/unity.cpp
-	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(LINUX_CPP_DIR)/obj/unity.cpp -o $(LINUX_CPP_DIR)/obj/unity.o
-	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(LINUX_CPP_DIR)/obj/physics_pipeline.o
-	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c $(SRC_DIR)/platform_linux.cpp -o $(LINUX_CPP_DIR)/obj/platform_linux.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(FLOAT_FLAGS) -c $(LINUX_CPP_DIR)/obj/unity.cpp -o $(LINUX_CPP_DIR)/obj/unity.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(FLOAT_FLAGS) -c $(SRC_DIR)/physics_pipeline.cpp -o $(LINUX_CPP_DIR)/obj/physics_pipeline.o
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(FLOAT_FLAGS) -c $(SRC_DIR)/platform_linux.cpp -o $(LINUX_CPP_DIR)/obj/platform_linux.o
 	@echo "Linking raster..."
 	$(LINUX_CXX) -O3 -o $@ $(LINUX_CPP_OBJS) $(LINUX_JOLTC_LIB) $(LINUX_JOLT_LIB) $(LINUX_LIBS) -lpthread
 	@echo "  -> $@"
@@ -923,7 +929,7 @@ $(LINUX_RUST_BIN): $(RUST_SOURCES) $(LINUX_RUST_LINKER) $(LINUX_JOLT_LIB) $(LINU
 	@echo "Compiling Rust for Linux ($(LINUX_MARCH))..."
 	cd $(RUST_SRC_DIR) && CARGO_TARGET_DIR=$(abspath $(LINUX_RUST_CARGO_DIR)) CARGO_INCREMENTAL=0 \
 		ZIG=$(abspath $(ZIG)) ZIG_MCPU=$(subst -,_,$(LINUX_MARCH)) ZIG_LIBDIR=$(LINUX_SYS_LIB) \
-		RUSTFLAGS="-Clinker=$(abspath $(LINUX_RUST_LINKER)) -Ctarget-cpu=$(LINUX_MARCH)" \
+		RUSTFLAGS="-Clinker=$(abspath $(LINUX_RUST_LINKER)) -Ctarget-cpu=$(LINUX_MARCH) $(RUST_FLOAT_FLAGS)" \
 		$(CARGO) build --release --target $(LINUX_RUST_TARGET)
 	@cp $(LINUX_RUST_CARGO_BIN) $(LINUX_RUST_BIN)
 	@echo "  -> $(LINUX_RUST_BIN)"

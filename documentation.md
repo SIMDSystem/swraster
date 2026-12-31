@@ -84,6 +84,15 @@ Cross-port optimization parity means no build misses a trick another has: 4-wide
 - **Rust:** explicit `mul_add` FMA; 4-wide masked SSAO (NEON, wasm and SSE); pmin/pmax; render loop on a dedicated thread rather than `requestAnimationFrame`-capped under `set_main_loop`; IOSurface-backed presentation; explicit raster/texture SIMD math through a 4-lane `F32x4`/`Mask4` wrapper with NEON, wasm-SIMD and x86 (SSE4.1 + FMA3, `x86-64-v3`) backends. Lesson: the x86 backend was added after the first Windows run; without it the whole quad path was `cfg`'d out and the Windows exe ran the scalar per-pixel path (46 vs 54 fps once ported).
 - **Odin:** vectorized quad-path coverage/depth tests; fma/interp helpers; fast floor/round via the SIMD unit; rodata SSAO kernel.
 
+### Relaxed float maths
+
+Only functional equivalence matters here, not the last bit, so all four ports let the compiler bend IEEE rules in the renderer: fuse multiply-adds, reorder sums, use reciprocals and ignore the sign of zero. Jolt itself keeps strict maths.
+
+- **C++:** `FLOAT_FLAGS` in the Makefile. **Zig:** `@setFloatMode(.optimized)`, which also assumes no NaN or infinity. **Odin:** `@(fast_math=FAST_MATH)`. Both are per procedure, so new float code needs the line too; one-time scene and mesh setup goes without.
+- **Rust:** `-Cllvm-args=-fp-contract=fast`, which fuses everywhere, SIMD intrinsics included. It has no effect on wasm, which has no FMA, so the web build leaves it out. The stable `algebraic_*` operators cover scalars only.
+- **Lesson: reordering can cost speed.** Putting all four relaxations on every float instruction of the Rust port took float32 from 86 to 81 fps; without reordering it reached 90. In C++ reordering helps slightly.
+- **What it bought (Ryzen 9 5950X, Windows, median fps, int16 (float32)):** C++ 227 (101) to 236 (105), Rust 219 (86) to 220 (88). Extending Zig and Odin from the raster code to T&L, culling and clipping made no clear difference. At least 99.6% of pixels are unchanged in every port, and there are no more isolated specks than before.
+
 ### Lesson: no FMA in baseline WebAssembly SIMD
 
 Native targets have a hardware fused multiply-add (NEON, AVX2 plus FMA3), so FMA-contracted barycentric interpolation and bilinear sampling lower to one instruction. Baseline 128-bit WebAssembly SIMD has no FMA op (it lives only in the optional relaxed-SIMD proposal), so the same `mul_add`-shaped code lowers to a separate multiply and add on the web. The contraction is left in place because it is a large native win and stays numerically correct on wasm; the relaxed-SIMD FMA is not relied upon, for portability across wasm engines.

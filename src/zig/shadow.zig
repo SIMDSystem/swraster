@@ -18,6 +18,7 @@ pub const ShadowVertex = extern struct {
 };
 
 pub inline fn shadowVertexFromHomogeneous(v: Vec4, out: *ShadowVertex) bool {
+    @setFloatMode(.optimized);
     if (v.w == 0.0) return false;
     const inv_q = 1.0 / v.w;
     out.x = v.x * inv_q * @as(f32, @floatFromInt(SHADOW_MAP_SIZE - 1));
@@ -27,6 +28,7 @@ pub inline fn shadowVertexFromHomogeneous(v: Vec4, out: *ShadowVertex) bool {
 }
 
 pub fn sampleShadowCompareBilinear(shadow_depth: ?[*]const ShadowDepth, shadow_size: i32, s: f32, t: f32, r: f32) f32 {
+    @setFloatMode(.optimized);
     const depth = shadow_depth orelse return 1.0;
     if (shadow_size <= 0) return 1.0;
     if (s < 0.0 or s > 1.0 or t < 0.0 or t > 1.0 or r < 0.0 or r > 1.0) return 1.0;
@@ -250,6 +252,7 @@ pub fn drawShadowLine(shadow_depth: [*]ShadowDepth, shadow_size: i32, v0: *const
 }
 
 pub fn drawShadowLineStrip(shadow_depth: [*]ShadowDepth, shadow_size: i32, v0: *const ShadowVertex, v1: *const ShadowVertex, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32) void {
+    @setFloatMode(.optimized);
     const clip_xmin: f32 = @floatFromInt(@max(x_tile_min, 0));
     const clip_ymin: f32 = @floatFromInt(@max(y_strip_min, 0));
     const clip_xmax: f32 = @floatFromInt(@min(x_tile_max, shadow_size - 1));

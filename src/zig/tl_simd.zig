@@ -49,6 +49,7 @@ inline fn mulAdd(a: F, b: F, c: F) F {
 }
 // a * b - c * d
 inline fn diffOfProducts(a: F, b: F, c: F, d: F) F {
+    @setFloatMode(.optimized);
     return mulAdd(a, b, -(c * d));
 }
 // Lanes that matter are never NaN: elsewhere than on NEON the select form is one
@@ -98,15 +99,19 @@ const V3 = struct {
         return .{ .x = set(v.x), .y = set(v.y), .z = set(v.z) };
     }
     inline fn sub(a: V3, b: V3) V3 {
+        @setFloatMode(.optimized);
         return .{ .x = a.x - b.x, .y = a.y - b.y, .z = a.z - b.z };
     }
     inline fn scale(a: V3, s: F) V3 {
+        @setFloatMode(.optimized);
         return .{ .x = a.x * s, .y = a.y * s, .z = a.z * s };
     }
     inline fn dot(a: V3, b: V3) F {
+        @setFloatMode(.optimized);
         return mulAdd(a.x, b.x, mulAdd(a.y, b.y, a.z * b.z));
     }
     inline fn cross(a: V3, b: V3) V3 {
+        @setFloatMode(.optimized);
         return .{
             .x = diffOfProducts(a.y, b.z, a.z, b.y),
             .y = diffOfProducts(a.z, b.x, a.x, b.z),
@@ -123,12 +128,15 @@ const Row = struct {
     w: F,
 
     inline fn init(m: *const la.Mat4, r: usize) Row {
+        @setFloatMode(.optimized);
         return .{ .x = set(m.m[r][0]), .y = set(m.m[r][1]), .z = set(m.m[r][2]), .w = set(m.m[r][3]) };
     }
     inline fn point(r: Row, p: V3) F {
+        @setFloatMode(.optimized);
         return mulAdd(r.x, p.x, mulAdd(r.y, p.y, mulAdd(r.z, p.z, r.w)));
     }
     inline fn direction(r: Row, p: V3) F {
+        @setFloatMode(.optimized);
         return mulAdd(r.x, p.x, mulAdd(r.y, p.y, r.z * p.z));
     }
 };
@@ -206,6 +214,7 @@ inline fn flag(m: M, bit: i32) I {
 // the instance is on camera and `shadow_out` when it can cast a shadow. Vertices in
 // front of a near plane hold garbage there: their flag sends triangles to the clipper.
 pub fn transformVertices(mesh: *const Mesh, model_view: *const la.Mat4, tl: *const TLSharedData, tint: ?la.Vec3, eye: [*]EyeVertex, varyings: ?[*]VertexVaryings, shadow_out: ?[*]ShadowVertex) void {
+    @setFloatMode(.optimized);
     const mv = [3]Row{ Row.init(model_view, 0), Row.init(model_view, 1), Row.init(model_view, 2) };
     const pr = [4]Row{ Row.init(&tl.projection, 0), Row.init(&tl.projection, 1), Row.init(&tl.projection, 2), Row.init(&tl.projection, 3) };
     const sh = [4]Row{ Row.init(&tl.shadow_matrix, 0), Row.init(&tl.shadow_matrix, 1), Row.init(&tl.shadow_matrix, 2), Row.init(&tl.shadow_matrix, 3) };
@@ -303,6 +312,7 @@ inline fn bitsOf(flags: I, bit: i32) Bits {
 
 // Lit side for the camera, unlit side for the shadow map (which avoids acne).
 pub fn cullTriangles(mesh: *const Mesh, eye: [*]const EyeVertex, tl: *const TLSharedData, camera: bool, shadows: bool, cone_cull: bool, lists: *CullLists) void {
+    @setFloatMode(.optimized);
     const tris = mesh.triangles;
     lists.reset(tris.len);
     const light = V3.splat(if (tl.use_spotlight) tl.light_pos else tl.light_dir);
@@ -348,6 +358,7 @@ const TileRanges = struct {
     // From inclusive pixel bounds already clamped to the surface. The operands are
     // small integers, so the rounded quotient never reaches the next integer.
     inline fn init(x_min: I, x_max: I, y_min: I, y_max: I, width: i32, height: i32) TileRanges {
+        @setFloatMode(.optimized);
         const tile = struct {
             inline fn f(v: I, splits: i32, extent: i32) I {
                 return @intFromFloat(toFloat(v * seti(splits)) / set(@floatFromInt(extent)));
@@ -368,6 +379,7 @@ const TileRanges = struct {
 // True where [lo, hi] contains a pixel centre, with room for the fixed-point raster's
 // snap to 1/64 px. Slivers between centres never draw.
 inline fn spansCenter(lo: F, hi: F) M {
+    @setFloatMode(.optimized);
     return @ceil(lo - set(0.5 + 1.0 / 64.0)) <= @floor(hi - set(0.5 - 1.0 / 64.0));
 }
 
@@ -381,6 +393,7 @@ pub const Material = struct {
 // Appends the triangles that can touch a pixel to `out` and calls
 // sink.emit(index in out, mean z, tiles) for each.
 pub inline fn setupTriangles(tris: []const TriangleIndices, vertices: [*]const VertexVaryings, material: Material, width: i32, height: i32, out: *buffers.FrameArray(buffers.RenderTriangle), sink: anytype) void {
+    @setFloatMode(.optimized);
     const half = set(0.5);
     const w: f32 = @floatFromInt(width);
     const h: f32 = @floatFromInt(height);
@@ -450,6 +463,7 @@ pub inline fn setupTriangles(tris: []const TriangleIndices, vertices: [*]const V
 
 // The shadow map's counterpart: its rasterizer needs no setup, only bounds and tiles.
 pub inline fn setupShadowTriangles(tris: []const TriangleIndices, vertices: [*]const ShadowVertex, screendoor_mask: i32, out: *buffers.FrameArray(buffers.ShadowTriangle), sink: anytype) void {
+    @setFloatMode(.optimized);
     const last: f32 = SHADOW_MAP_SIZE - 1;
     var dst = out.grow(tris.len);
     var i: usize = 0;
@@ -494,6 +508,7 @@ inline fn loadOccluders(occluders: []const cull.OccluderEye, i: usize) struct { 
 // With A and B the half-angles of occluder and sphere, hidden means the angle between
 // their centres is at most A - 2B; sin and cos of both follow from the radii.
 pub fn occludedFromPoint(viewer: la.Vec3, p: la.Vec3, p_radius: f32, occluders: []const cull.OccluderEye) bool {
+    @setFloatMode(.optimized);
     const to_p = p.sub(viewer);
     const p_dist2 = to_p.squaredNorm();
     const p_dist = @sqrt(p_dist2);
@@ -521,6 +536,7 @@ pub fn occludedFromPoint(viewer: la.Vec3, p: la.Vec3, p_radius: f32, occluders: 
 
 // The same for a directional light: inside the cylinder an occluder casts along -light_dir?
 pub fn occludedFromDirection(light_dir: la.Vec3, p: la.Vec3, p_radius: f32, occluders: []const cull.OccluderEye) bool {
+    @setFloatMode(.optimized);
     const pv = V3.splat(p);
     const axis = V3.splat(light_dir);
     var i: usize = 0;

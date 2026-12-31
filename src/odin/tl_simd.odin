@@ -17,6 +17,7 @@ TL_LANES :: 8 when ODIN_ARCH == .amd64 && intrinsics.has_target_feature("avx2") 
 
 // a * b + c; plain mul+add on wasm, which has no FMA instruction.
 @(private="file")
+@(fast_math=FAST_MATH)
 muladd :: #force_inline proc(a, b, c: F) -> F {
 	when IS_WASM {
 		return a * b + c
@@ -36,12 +37,16 @@ Wide3 :: struct { x, y, z: F }
 @(private="file")
 splat3 :: #force_inline proc(v: Vec3) -> Wide3 { return {F(v.x), F(v.y), F(v.z)} }
 @(private="file")
+@(fast_math=FAST_MATH)
 sub3 :: #force_inline proc(a, b: Wide3) -> Wide3 { return {a.x - b.x, a.y - b.y, a.z - b.z} }
 @(private="file")
+@(fast_math=FAST_MATH)
 scale3 :: #force_inline proc(a: Wide3, s: F) -> Wide3 { return {a.x * s, a.y * s, a.z * s} }
 @(private="file")
+@(fast_math=FAST_MATH)
 dot3 :: #force_inline proc(a, b: Wide3) -> F { return muladd(a.x, b.x, muladd(a.y, b.y, a.z * b.z)) }
 @(private="file")
+@(fast_math=FAST_MATH)
 cross3 :: #force_inline proc(a, b: Wide3) -> Wide3 {
 	return {muladd(a.y, b.z, -(a.z * b.y)), muladd(a.z, b.x, -(a.x * b.z)), muladd(a.x, b.y, -(a.y * b.x))}
 }
@@ -52,8 +57,10 @@ Row :: struct { x, y, z, w: F }
 @(private="file")
 matrix_row :: #force_inline proc(m: ^Mat4, r: int) -> Row { return {F(m.m[r][0]), F(m.m[r][1]), F(m.m[r][2]), F(m.m[r][3])} }
 @(private="file")
+@(fast_math=FAST_MATH)
 row_point :: #force_inline proc(r: ^Row, p: Wide3) -> F { return muladd(r.x, p.x, muladd(r.y, p.y, muladd(r.z, p.z, r.w))) }
 @(private="file")
+@(fast_math=FAST_MATH)
 row_direction :: #force_inline proc(r: ^Row, p: Wide3) -> F { return muladd(r.x, p.x, muladd(r.y, p.y, r.z * p.z)) }
 
 // ---- Four floats per element <-> four vectors ----
@@ -127,6 +134,7 @@ Eye_Vertex :: struct {
 // Transform every vertex of `mesh` once. Always writes `eye`; writes `varyings` when
 // the instance is on camera and `shadow_out` when it can cast a shadow. Vertices in
 // front of a near plane hold garbage there: their flag sends triangles to the clipper.
+@(fast_math=FAST_MATH)
 tl_transform_vertices :: proc(mesh: ^Mesh, model_view: ^Mat4, tl: ^TL_Shared_Data, tint: ^Vec3, eye: [^]Eye_Vertex, varyings: [^]Vertex_Varyings, shadow_out: [^]Shadow_Vertex) {
 	flag :: #force_inline proc(m: M, bit: i32) -> I { return transmute(I)m & I(bit) }
 	in_stream :: #force_inline proc(mesh: ^Mesh, s: Mesh_Stream, i: int) -> F { return vload(F, &mesh_stream(mesh, s)[i]) }
@@ -203,6 +211,7 @@ Cull_Lists :: struct {
 }
 
 // Lit side for the camera, unlit side for the shadow map (which avoids acne).
+@(fast_math=FAST_MATH)
 tl_cull_triangles :: proc(mesh: ^Mesh, eye: [^]Eye_Vertex, tl: ^TL_Shared_Data, camera, shadow, cone_cull: bool, lists: ^Cull_Lists) {
 	corner :: #force_inline proc(mesh: ^Mesh, eye: [^]Eye_Vertex, i, c: int) -> Quad {
 		p: [TL_LANES]rawptr = ---
@@ -266,6 +275,7 @@ Tile_Ranges :: struct {
 // From inclusive pixel bounds already clamped to the surface. The operands are small
 // integers, so the rounded quotient never reaches the next integer.
 @(private="file")
+@(fast_math=FAST_MATH)
 tile_ranges :: #force_inline proc(x_min, x_max, y_min, y_max: I, width, height: i32) -> Tile_Ranges {
 	tile :: #force_inline proc(v: I, splits, extent: i32) -> [TL_LANES]i32 {
 		return simd.to_array(I(F(v * I(splits)) / F(f32(extent))))
@@ -293,6 +303,7 @@ bin_triangle :: #force_inline proc(target: ^Bin_Target, mean_z: f32, index: int,
 // True where [lo, hi] contains a pixel centre, with room for the fixed-point raster's
 // snap to 1/64 px. Slivers between centres never draw.
 @(private="file")
+@(fast_math=FAST_MATH)
 spans_center :: #force_inline proc(lo, hi: F) -> M {
 	return transmute(M)simd.lanes_le(simd.ceil(lo - F(0.5 + 1.0 / 64.0)), simd.floor(hi - F(0.5 - 1.0 / 64.0)))
 }
@@ -306,6 +317,7 @@ triangle_corner :: #force_inline proc(tris: []Triangle_Indices, vertices: [^]$T,
 }
 
 // Appends the triangles that can touch a pixel to `out` and bins them.
+@(fast_math=FAST_MATH)
 tl_setup_triangles :: proc(
 	tris: []Triangle_Indices, vertices: [^]Vertex_Varyings, texture: ^Packed_Texture, opaque, debug_unlit_red: bool,
 	width, height: i32, out: ^Frame_Array(Render_Triangle), target: Bin_Target,
@@ -359,6 +371,7 @@ tl_setup_triangles :: proc(
 }
 
 // The shadow map's counterpart: its rasterizer needs no setup, only bounds and tiles.
+@(fast_math=FAST_MATH)
 tl_setup_shadow_triangles :: proc(tris: []Triangle_Indices, vertices: [^]Shadow_Vertex, screendoor_mask: i32, out: ^Frame_Array(Shadow_Triangle), target: Bin_Target) {
 	clamped :: #force_inline proc(v: F) -> I { return I(simd.min(simd.max(v, F(0)), F(f32(SHADOW_MAP_SIZE - 1)))) }
 	target := target
@@ -396,6 +409,7 @@ load_occluders :: #force_inline proc(occluders: []Occluder_Eye, i: int) -> Quad 
 // Is a sphere at `p` fully hidden behind any occluder, seen from the point `viewer`?
 // With A and B the half-angles of occluder and sphere, hidden means the angle between
 // their centres is at most A - 2B; sin and cos of both follow from the radii.
+@(fast_math=FAST_MATH)
 occluded_from_point :: proc(viewer, p: Vec3, p_radius: f32, occluders: []Occluder_Eye) -> bool {
 	to_p := vec3_sub(p, viewer)
 	p_dist2 := vec3_squared_norm(to_p)
@@ -421,6 +435,7 @@ occluded_from_point :: proc(viewer, p: Vec3, p_radius: f32, occluders: []Occlude
 }
 
 // The same for a directional light: inside the cylinder an occluder casts along -light_dir?
+@(fast_math=FAST_MATH)
 occluded_from_direction :: proc(light_dir, p: Vec3, p_radius: f32, occluders: []Occluder_Eye) -> bool {
 	pv, axis := splat3(p), splat3(light_dir)
 	for i := 0; i < len(occluders); i += TL_LANES {

@@ -190,6 +190,7 @@ inline fn clamp4(v: F4, lo: f32, hi: f32) F4 {
     return draw.min4(draw.max4(v, splat4(lo)), splat4(hi));
 }
 inline fn dot4(a: [3]F4, b: [3]F4) F4 {
+    @setFloatMode(.optimized);
     return la.mulAdd(F4, a[2], b[2], la.mulAdd(F4, a[1], b[1], a[0] * b[0]));
 }
 inline fn splatVec3(v: Vec3) [3]F4 {
@@ -203,6 +204,7 @@ inline fn rsqrt4(v: F4) F4 {
 // The handoff: two values at four points -> int16, clamped so corners
 // extrapolated past a triangle saturate instead of wrapping.
 inline fn convertPair(a: F4, b: F4, lo: f32, hi: f32) struct { Points, Points } {
+    @setFloatMode(.optimized);
     const half = splat4(0.5);
     const ia: @Vector(4, i32) = @intFromFloat(@floor(clamp4(a, lo, hi) + half));
     const ib: @Vector(4, i32) = @intFromFloat(@floor(clamp4(b, lo, hi) + half));
@@ -210,6 +212,7 @@ inline fn convertPair(a: F4, b: F4, lo: f32, hi: f32) struct { Points, Points } 
 }
 // Same for values that use the full unsigned range.
 inline fn convertU16(a: F4) Points {
+    @setFloatMode(.optimized);
     const i: @Vector(4, i32) = @intFromFloat(clamp4(a, 0.0, 65535.0) + splat4(0.5));
     return @truncate(i);
 }
@@ -478,6 +481,7 @@ const Handoff = struct {
     // Coordinates are rebased to the first point's texel, so 8.8 spans any
     // texture size and any amount of wrapping.
     inline fn rebase(a: F4, base: *i32) F4 {
+        @setFloatMode(.optimized);
         const f = @floor(a[0]);
         base.* = @intFromFloat(f);
         return (a - splat4(f)) * splat4(TEXEL);
@@ -770,6 +774,7 @@ const BlockWalker = struct {
 
     // Block height for this row of blocks, from how fast 1/w changes.
     fn beginRow(self: *BlockWalker) void {
+        @setFloatMode(.optimized);
         const r = &self.rect;
         self.oy = @as(f32, @floatFromInt(self.by)) + 0.5 - self.y0;
         const q_row = self.q0 + self.qy * self.oy;
@@ -788,6 +793,7 @@ const BlockWalker = struct {
     }
 
     inline fn nextBlock(self: *BlockWalker) bool {
+        @setFloatMode(.optimized);
         while (true) {
             if (self.first > self.rect.x_max) {
                 self.by += self.bh;
@@ -830,11 +836,13 @@ const BlockWalker = struct {
     }
 
     inline fn plane(self: *const BlockWalker, base: f32, dx: f32, dy: f32) F4 {
+        @setFloatMode(.optimized);
         const origin = splat4(base + dx * self.ox + dy * self.oy);
         return la.mulAdd(F4, splat4(dx), self.cx, la.mulAdd(F4, splat4(dy), self.cy, origin));
     }
     // An attribute at the current block's corners.
     inline fn attr(self: *const BlockWalker, comptime k: Attr) F4 {
+        @setFloatMode(.optimized);
         const i = @intFromEnum(k);
         return self.plane(self.base[i], self.dx[i], self.dy[i]) * self.w;
     }
@@ -842,6 +850,7 @@ const BlockWalker = struct {
 
 // Lit triangle, clipped to an inclusive tile rect at least 8 pixels wide.
 pub fn drawTriangleFixed(target: *const FixedTarget, light: *const FixedLighting, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, setup: *const RasterTriangleSetup, texture: ?*const tex.PackedTexture, tile: Rect, depth_write: bool) void {
+    @setFloatMode(.optimized);
     const r = tile.clipped(setup.x_min, setup.x_max, setup.y_min, setup.y_max) orelse return;
     const edges = EdgeSetup.init(v0, v1, v2) orelse return;
 
@@ -877,6 +886,7 @@ pub fn drawTriangleFixed(target: *const FixedTarget, light: *const FixedLighting
 }
 
 fn drawSmallTriangle(dr: *const Draw, edges: *const EdgeSetup, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, r: Rect, x_tile_max: i32) void {
+    @setFloatMode(.optimized);
     var h: Handoff = undefined;
     var sf: Interpolants(TriLerp) = undefined;
     var loaded = false;
@@ -918,6 +928,7 @@ fn drawSmallTriangle(dr: *const Draw, edges: *const EdgeSetup, v0: *const Vertex
 
 // Hands off at block corners.
 fn drawLargeTriangle(dr: *const Draw, edges: *const EdgeSetup, v0: *const VertexVaryings, v1: *const VertexVaryings, v2: *const VertexVaryings, setup: *const RasterTriangleSetup, r: Rect, x_tile_max: i32) void {
+    @setFloatMode(.optimized);
     var h: Handoff = undefined;
     var sf: Interpolants(BlockLerp) = undefined;
     var walk = BlockWalker.init(dr.target, edges, v0, v1, v2, setup, r, x_tile_max);
@@ -938,6 +949,7 @@ fn drawLargeTriangle(dr: *const Draw, edges: *const EdgeSetup, v0: *const Vertex
 
 // Volumetric spotlight cone, added over the lit image; depth-tested, no depth write.
 pub fn drawConeFixed(target: *const FixedTarget, cone: *const buffers.LuminaireConeBuffer, light_pos: Vec3, spot_dir: Vec3, tile: Rect) void {
+    @setFloatMode(.optimized);
     const pos = splatVec3(light_pos);
     const axis = splatVec3(spot_dir.normalized());
     const keep: V32 = @splat(target.format.Rmask | target.format.Gmask | target.format.Bmask);
@@ -970,6 +982,7 @@ pub fn drawConeFixed(target: *const FixedTarget, cone: *const buffers.LuminaireC
 // Brightness is smooth, so the whole falloff is evaluated at the corners and only
 // its result (Q10.5) is interpolated.
 inline fn coneGlow(walk: *const BlockWalker, pos: [3]F4, axis: [3]F4) Points {
+    @setFloatMode(.optimized);
     const cone_len = 4.5;
     const n = [3]F4{ walk.attr(.nx), walk.attr(.ny), walk.attr(.nz) };
     const p = [3]F4{ walk.attr(.ex), walk.attr(.ey), walk.attr(.ez) };
@@ -991,6 +1004,7 @@ inline fn addBytes(p: [*]u32, v: V, keep: V32) void {
 // ---- Shadow map ----
 // Twin of drawShadowTriangleStrip; both write the same 16-bit shadow map.
 pub fn drawShadowTriangleFixed(shadow_depth: [*]ShadowDepth, shadow_size: i32, v0: *const ShadowVertex, v1: *const ShadowVertex, v2: *const ShadowVertex, tile: Rect, screendoor_mask: i32) void {
+    @setFloatMode(.optimized);
     const r = tile.clipped(
         @intFromFloat(@floor(@min(v0.x, v1.x, v2.x))),
         @intFromFloat(@ceil(@max(v0.x, v1.x, v2.x))),

@@ -30,6 +30,7 @@ shadow_compare :: #force_inline proc(d: []Shadow_Depth, size: i32, ri: Shadow_De
 	return ri <= biased ? 1.0 : 0.0
 }
 
+@(fast_math=FAST_MATH)
 sample_shadow_compare_bilinear :: proc(shadow_depth: []Shadow_Depth, shadow_size: i32, s, t, r: f32) -> f32 {
 	if len(shadow_depth) == 0 || shadow_size <= 0 do return 1.0
 	if s < 0.0 || s > 1.0 || t < 0.0 || t > 1.0 || r < 0.0 || r > 1.0 do return 1.0

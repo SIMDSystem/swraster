@@ -147,6 +147,7 @@ make_packed_texture :: proc(src: ^Surface, allocator := context.allocator) -> ^P
 	return tex
 }
 
+@(fast_math=FAST_MATH)
 unpack_rgb_f32 :: proc(c: u32) -> simd.f32x4 {
 	return simd.f32x4{f32((c >> 16) & 0xff), f32((c >> 8) & 0xff), f32(c & 0xff), 0}
 }

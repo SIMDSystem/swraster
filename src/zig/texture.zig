@@ -200,6 +200,7 @@ pub inline fn sampleTextureBilinearRgb(level: *const PackedTextureLevel, u: f32,
 
 // Round an unrounded RGB vector to a packed 0x00RRGGBB pixel.
 pub inline fn packTextureRgb(acc: @Vector(3, f32)) u32 {
+    @setFloatMode(.optimized);
     const rounded = acc + @as(@Vector(3, f32), @splat(0.5));
     const r: u32 = @intFromFloat(rounded[0]);
     const g: u32 = @intFromFloat(rounded[1]);
@@ -212,6 +213,7 @@ pub inline fn sampleTextureBilinear(level: *const PackedTextureLevel, u: f32, v:
 }
 
 inline fn unpackRgbF32(c: u32) @Vector(3, f32) {
+    @setFloatMode(.optimized);
     return .{
         @floatFromInt((c >> 16) & 0xff),
         @floatFromInt((c >> 8) & 0xff),

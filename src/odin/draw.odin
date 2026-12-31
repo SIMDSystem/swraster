@@ -915,6 +915,7 @@ build_luminaire_cone_tl :: proc(out: ^Luminaire_Cone_Buffer, projection: ^Mat4, 
 }
 
 @(private="file")
+@(fast_math=FAST_MATH)
 luminaire_make_vertex :: proc(proj: ^Mat4, p, n: Vec3, sw, sh: i32) -> (vv: Vertex_Varyings, ok: bool) {
 	vv.x, vv.y, vv.z, vv.inv_w, ok = project_eye_point_w(proj, p, sw, sh)
 	if !ok do return

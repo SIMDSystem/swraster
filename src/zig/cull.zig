@@ -9,6 +9,7 @@ pub const OccluderEye = extern struct {
 };
 
 pub inline fn sphereIntersectsCameraFrustumEye(center: Vec3, radius: f32, aspect: f32, tan_half_fov_y: f32, near_plane: f32, far_plane: f32) bool {
+    @setFloatMode(.optimized);
     const depth = -center.z;
     if (depth + radius < near_plane) return false;
     if (depth - radius > far_plane) return false;
@@ -21,6 +22,7 @@ pub inline fn sphereIntersectsCameraFrustumEye(center: Vec3, radius: f32, aspect
 }
 
 pub inline fn sphereIntersectsSpotlightFrustumEye(center: Vec3, radius: f32, light_pos: Vec3, spot_dir: Vec3, outer_cos: f32, near_plane: f32, far_plane: f32) bool {
+    @setFloatMode(.optimized);
     const to_center = center.sub(light_pos);
     const axial = to_center.dot(spot_dir);
     if (axial + radius < near_plane) return false;

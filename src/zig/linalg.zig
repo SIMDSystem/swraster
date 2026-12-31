@@ -7,6 +7,7 @@ const math = std.math;
 // wasm has no hardware FMA, so @mulAdd there lowers to (scalarized) fmaf
 // libcalls — ruinous in hot loops. Plain mul+add on wasm, real FMA natively.
 pub inline fn mulAdd(comptime T: type, a: T, b: T, c: T) T {
+    @setFloatMode(.optimized);
     if (builtin.target.os.tag == .emscripten) return a * b + c;
     return @mulAdd(T, a, b, c);
 }
@@ -33,21 +34,27 @@ pub const Vec3 = extern struct {
         return .{ .x = v[0], .y = v[1], .z = v[2] };
     }
     pub inline fn add(a: Vec3, b: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() + b.vec());
     }
     pub inline fn sub(a: Vec3, b: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() - b.vec());
     }
     pub inline fn scale(a: Vec3, s: f32) Vec3 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() * @as(@Vector(3, f32), @splat(s)));
     }
     pub inline fn neg(a: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         return fromVec(-a.vec());
     }
     pub inline fn dot(a: Vec3, b: Vec3) f32 {
+        @setFloatMode(.optimized);
         return @reduce(.Add, a.vec() * b.vec());
     }
     pub inline fn cross(a: Vec3, b: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         const av = a.vec();
         const bv = b.vec();
         const a_yzx = @shuffle(f32, av, undefined, [3]i32{ 1, 2, 0 });
@@ -57,19 +64,23 @@ pub const Vec3 = extern struct {
         return fromVec(a_yzx * b_zxy - a_zxy * b_yzx);
     }
     pub inline fn squaredNorm(a: Vec3) f32 {
+        @setFloatMode(.optimized);
         const v = a.vec();
         return @reduce(.Add, v * v);
     }
     pub inline fn norm(a: Vec3) f32 {
+        @setFloatMode(.optimized);
         return @sqrt(a.squaredNorm());
     }
     pub inline fn normalized(a: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         const n = a.norm();
         if (n <= 1e-20) return a;
         const inv = 1.0 / n;
         return a.scale(inv);
     }
     pub inline fn cwiseProduct(a: Vec3, b: Vec3) Vec3 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() * b.vec());
     }
 };
@@ -96,12 +107,15 @@ pub const Vec4 = struct {
         return .{ .x = v[0], .y = v[1], .z = v[2], .w = v[3] };
     }
     pub inline fn add(a: Vec4, b: Vec4) Vec4 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() + b.vec());
     }
     pub inline fn sub(a: Vec4, b: Vec4) Vec4 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() - b.vec());
     }
     pub inline fn scale(a: Vec4, s: f32) Vec4 {
+        @setFloatMode(.optimized);
         return fromVec(a.vec() * @as(@Vector(4, f32), @splat(s)));
     }
 };
@@ -128,6 +142,7 @@ pub const Mat4 = struct {
         a.m[row][col] = v;
     }
     pub fn mul(a: Mat4, b: Mat4) Mat4 {
+        @setFloatMode(.optimized);
         // Broadcast-FMA form: each result row is a combination of b's rows, so
         // no horizontal adds and every lane stays busy.
         const b0: @Vector(4, f32) = b.m[0];
@@ -149,6 +164,7 @@ pub const Mat4 = struct {
         return r;
     }
     pub inline fn mulVec4(a: Mat4, v: Vec4) Vec4 {
+        @setFloatMode(.optimized);
         const vv: @Vector(4, f32) = .{ v.x, v.y, v.z, v.w };
         const r0: @Vector(4, f32) = a.m[0];
         const r1: @Vector(4, f32) = a.m[1];
@@ -163,6 +179,7 @@ pub const Mat4 = struct {
     }
     // General 4x4 inverse via cofactor expansion.
     pub fn inverse(a: Mat4) Mat4 {
+        @setFloatMode(.optimized);
         const x = a.m;
         var inv: [16]f32 = undefined;
         const m = [16]f32{
@@ -261,6 +278,7 @@ test "simd math matches scalar reference" {
 
 // Shortest-arc rotation mapping unit vector a onto unit vector b.
 pub fn quatFromTwoVectors(a_in: Vec3, b_in: Vec3) Quat {
+    @setFloatMode(.optimized);
     const a = a_in.normalized();
     const b = b_in.normalized();
     var c = a.dot(b);
