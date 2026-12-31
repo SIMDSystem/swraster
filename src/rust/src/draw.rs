@@ -2135,6 +2135,24 @@ pub(crate) const SSAO_KERNEL_Z: [f32; KERNEL_SIZE] = [
     0.0370444469, 0.0680896118, 0.388046622, 0.632461667,
 ];
 
+/// Sine and cosine of an angle in whole turns, to within 1e-6. Both come from one
+/// vector, inline: a libm call each per pixel is slow, more so where it leaves the
+/// executable for the system's C runtime.
+#[inline(always)]
+unsafe fn sin_cos_turns(turns: f32) -> (f32, f32) {
+    unsafe {
+        let f = |v: f32| F32x4::splat(v);
+        let t = f(turns) + F32x4::from_array([0.0, 0.25, 0.0, 0.25]);
+        // Wrap to -1/2..1/2, then mirror the outer quarters into -1/4..1/4.
+        let x = t - (t + f(0.5)).floor();
+        let x = x.min(f(0.5) - x).max(f(-0.5) - x);
+        let x2 = x * x;
+        let p = f(-70.99343).mul_add(x2, f(81.34077)).mul_add(x2, f(-41.337143)).mul_add(x2, f(6.283164));
+        let [sin, cos, ..] = (p * x).to_array();
+        (sin, cos)
+    }
+}
+
 pub unsafe fn apply_ssao_strip(
     pixels: *mut u32,
     pitch: i32,
@@ -2201,9 +2219,7 @@ pub unsafe fn apply_ssao_strip(
                 let fphase = 5.588238 * (frame_index & 63) as f32;
                 let mut na = fma1(0.06711056, x as f32, fma1(0.00583715, y as f32, fphase));
                 na = 52.9829189 * (na - na.floor());
-                let ang = (na - na.floor()) * 6.28318531;
-                let rcos = ang.cos();
-                let rsin = ang.sin();
+                let (rsin, rcos) = sin_cos_turns(na - na.floor());
 
                 let rvx = rcos;
                 let rvy = rsin;
@@ -2219,7 +2235,7 @@ pub unsafe fn apply_ssao_strip(
                     tz = -nx * nz;
                     tl2 = tx * tx + ty * ty + tz * tz;
                 }
-                let invt = 1.0 / tl2.sqrt();
+                let invt = fast_rsqrt(tl2);
                 tx *= invt;
                 ty *= invt;
                 tz *= invt;
@@ -2279,21 +2295,12 @@ pub unsafe fn apply_ssao_strip(
                         if !mask.any() {
                             continue;
                         }
-                        let lane_mask = mask.to_array();
-                        let sxa = sxf.to_array();
-                        let sya = syf.to_array();
-                        let spza = spz.to_array();
-                        let mut gz = [0.0f32; 4];
-                        for l in 0..4 {
-                            // Off-screen/behind lanes get geom_z == spz, which the
-                            // biased compare below always rejects.
-                            gz[l] = if lane_mask[l] != 0 {
-                                -*linear_z.add((sya[l] as i32 * screen_width + sxa[l] as i32) as usize)
-                            } else {
-                                spza[l]
-                            };
-                        }
-                        let gzv = F32x4::from_array(gz);
+                        // Lanes off screen or behind the eye read pixel (0, 0); `mask`
+                        // rejects them below.
+                        let ix = mask.select(sxf, vzero).to_ints();
+                        let iy = mask.select(syf, vzero).to_ints();
+                        let depth: [f32; 4] = std::array::from_fn(|l| *linear_z.add((iy[l] * screen_width + ix[l]) as usize));
+                        let gzv = vzero - F32x4::from_array(depth);
                         let hit = gzv.ge(spz + F32x4::splat(depth_bias)).and(mask);
                         if !hit.any() {
                             continue;
@@ -2347,13 +2354,8 @@ pub unsafe fn apply_ssao_strip(
                 }
 
                 let c = pixel::unpack_rgb_fast(*row_pixels.add(x as usize), format);
-                let mut ao8 = (ao * 256.0) as i32;
-                if ao8 < 0 {
-                    ao8 = 0;
-                } else if ao8 > 256 {
-                    ao8 = 256;
-                }
-                let ao8u = ao8 as u32;
+                // SAFETY: ao is within ao_floor..0.999 here.
+                let ao8u = (ao * 256.0).to_int_unchecked::<i32>() as u32;
                 *row_pixels.add(x as usize) = pixel::pack_rgb_fast(
                     format,
                     (((c.r as u32) * ao8u) >> 8) as u8,
