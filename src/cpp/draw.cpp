@@ -874,6 +874,26 @@ void draw_spotlight_cone_strip(uint8_t* pixels, int pitch, float* depth_buffer,
     }
 }
 
+// Sine and cosine of an angle in whole turns, to within 1e-6. Both come from one
+// vector, inline: cheaper than two libm calls per pixel.
+static inline void sin_cos_turns(float turns, float& sin, float& cos) {
+    namespace hs = hwy_static;
+    const hs::FixedTag<float, 4> df;
+    alignas(16) static constexpr float phase[4] = {0.0f, 0.25f, 0.0f, 0.25f};
+    const auto half = hs::Set(df, 0.5f);
+    const auto t = hs::Add(hs::Set(df, turns), hs::Load(df, phase));
+    // Wrap to -1/2..1/2, then mirror the outer quarters into -1/4..1/4.
+    auto x = hs::Sub(t, hs::Floor(hs::Add(t, half)));
+    x = hs::Max(hs::Min(x, hs::Sub(half, x)), hs::Sub(hs::Set(df, -0.5f), x));
+    const auto x2 = hs::Mul(x, x);
+    auto p = hs::MulAdd(hs::Set(df, -70.99343f), x2, hs::Set(df, 81.34077f));
+    p = hs::MulAdd(p, x2, hs::Set(df, -41.337143f));
+    p = hs::MulAdd(p, x2, hs::Set(df, 6.283164f));
+    const auto r = hs::Mul(p, x);
+    sin = hs::GetLane(r);
+    cos = hs::ExtractLane(r, 1);
+}
+
 void apply_ssao_strip(uint8_t* pixels, int pitch, const float* linear_z,
                       const float* normal_buffer,
                       int screen_width, int screen_height, PixelFormat* format,
@@ -945,8 +965,8 @@ void apply_ssao_strip(uint8_t* pixels, int pitch, const float* linear_z,
             float fphase = 5.588238f * (float)(frame_index & 63u);
             float na = 0.06711056f * (float)x + 0.00583715f * (float)y + fphase;
             na = 52.9829189f * (na - floorf(na));
-            float ang = (na - floorf(na)) * 6.28318531f;
-            float rcos = cosf(ang), rsin = sinf(ang);
+            float rsin, rcos;
+            sin_cos_turns(na - floorf(na), rsin, rcos);
 
             // TBN from N and the rotated in-plane direction.
             float rvx = rcos, rvy = rsin, rvz = 0.0f;
@@ -1005,20 +1025,16 @@ void apply_ssao_strip(uint8_t* pixels, int pitch, const float* linear_z,
                             hs::And(hs::Ge(syf, vzero), hs::Lt(syf, hs::Set(df, (float)screen_height)))));
                 if (hs::AllFalse(df, mask)) continue;
 
-                // Real surface eye z per sample (scalar gather). Off-screen lanes
-                // get geom_z == spz, which the biased compare always rejects.
-                uint8_t mbits[1];
-                hs::StoreMaskBits(df, mask, mbits);
-                float sxa[4], sya[4], spza[4], gz[4];
-                hs::StoreU(sxf, df, sxa);
-                hs::StoreU(syf, df, sya);
-                hs::StoreU(spz, df, spza);
-                for (int l = 0; l < 4; l++) {
-                    gz[l] = ((mbits[0] >> l) & 1)
-                        ? -linear_z[(size_t)(int)sya[l] * screen_width + (int)sxa[l]]
-                        : spza[l];
-                }
-                const auto gzv = hs::LoadU(df, gz);
+                // Real surface eye z per sample (scalar gather). Lanes off screen or
+                // behind the eye read pixel (0, 0); `mask` rejects them below.
+                const hs::RebindToSigned<decltype(df)> di;
+                const auto ix = hs::ConvertInRangeTo(di, hs::IfThenElseZero(mask, sxf));
+                const auto iy = hs::ConvertInRangeTo(di, hs::IfThenElseZero(mask, syf));
+                alignas(16) int32_t idx[4];
+                hs::Store(hs::Add(hs::Mul(iy, hs::Set(di, screen_width)), ix), di, idx);
+                alignas(16) const float depth[4] = {linear_z[idx[0]], linear_z[idx[1]],
+                                                    linear_z[idx[2]], linear_z[idx[3]]};
+                const auto gzv = hs::Neg(hs::Load(df, depth));
 
                 // Occluded when the real surface is in front of the sample
                 // (closer to eye => larger, less-negative z).
@@ -1036,8 +1052,7 @@ void apply_ssao_strip(uint8_t* pixels, int pitch, const float* linear_z,
 
             uint8_t r, g, b;
             unpack_rgb_fast(row_pixels[x], format, r, g, b);
-            int ao8 = (int)(ao * 256.0f);
-            if (ao8 < 0) ao8 = 0; else if (ao8 > 256) ao8 = 256;
+            int ao8 = (int)(ao * 256.0f); // ao is within 0.08..0.999
             row_pixels[x] = pack_rgb_fast(format,
                                           (uint8_t)((r * ao8) >> 8),
                                           (uint8_t)((g * ao8) >> 8),

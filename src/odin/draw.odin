@@ -965,6 +965,24 @@ ssao_kernel_z4 := [2]simd.f32x4{
 	{0.0370444469, 0.0680896118, 0.388046622, 0.632461667},
 }
 
+// Sine and cosine of an angle in whole turns, to within 1e-6. Both come from one
+// vector, inline: cheaper than two library calls per pixel.
+@(private="file")
+@(fast_math=FAST_MATH)
+sin_cos_turns :: #force_inline proc(turns: f32) -> (sin, cos: f32) {
+	half := simd.f32x4(0.5)
+	t := simd.f32x4(turns) + simd.f32x4{0.0, 0.25, 0.0, 0.25}
+	// Wrap to -1/2..1/2, then mirror the outer quarters into -1/4..1/4.
+	x := t - simd.floor(t + half)
+	x = max4(min4(x, half - x), -half - x)
+	x2 := x * x
+	p := fma4(simd.f32x4(-70.99343), x2, simd.f32x4(81.34077))
+	p = fma4(p, x2, simd.f32x4(-41.337143))
+	p = fma4(p, x2, simd.f32x4(6.283164))
+	r := p * x
+	return simd.extract(r, 0), simd.extract(r, 1)
+}
+
 @(fast_math=FAST_MATH)
 apply_ssao_strip :: proc(
 	pixels: [^]u8, pitch: i32, linear_z, normal_buffer: [^]f32,
@@ -1008,8 +1026,7 @@ apply_ssao_strip :: proc(
 			fphase := 5.588238 * f32(frame_index & 63)
 			na := fma1(0.06711056, f32(x), fma1(0.00583715, f32(y), fphase))
 			na = 52.9829189 * (na - fast_floor(na))
-			ang := (na - fast_floor(na)) * 6.28318531
-			rcos := math.cos(ang); rsin := math.sin(ang)
+			rsin, rcos := sin_cos_turns(na - fast_floor(na))
 			rdotn := rcos * nx + rsin * ny
 			tx := rcos - nx * rdotn; ty := rsin - ny * rdotn; tz := -nz * rdotn
 			tl2 := tx * tx + ty * ty + tz * tz
@@ -1055,17 +1072,12 @@ apply_ssao_strip :: proc(
 						simd.lanes_ge(sxf, vzero) & simd.lanes_lt(sxf, simd.f32x4(f32(screen_width))) &
 						simd.lanes_ge(syf, vzero) & simd.lanes_lt(syf, simd.f32x4(f32(screen_height)))
 					if simd.reduce_or(mask) != 0 {
-						lane_mask := simd.to_array(mask)
-						sxa := simd.to_array(sxf)
-						sya := simd.to_array(syf)
-						spza := simd.to_array(spz)
-						gz: [4]f32
-						#unroll for l in 0 ..< 4 {
-							// Off-screen/behind lanes get geom_z == spz, which the
-							// biased compare below always rejects.
-							gz[l] = lane_mask[l] != 0 ? -linear_z[i32(sya[l]) * screen_width + i32(sxa[l])] : spza[l]
-						}
-						gzv := simd.from_array(gz)
+						// Lanes off screen or behind the eye read pixel (0, 0); `mask`
+						// rejects them below.
+						ix := simd.i32x4(simd.select(mask, sxf, vzero))
+						iy := simd.i32x4(simd.select(mask, syf, vzero))
+						idx := simd.to_array(iy * simd.i32x4(screen_width) + ix)
+						gzv := -simd.f32x4{linear_z[idx[0]], linear_z[idx[1]], linear_z[idx[2]], linear_z[idx[3]]}
 						hit := simd.lanes_ge(gzv, spz + simd.f32x4(depth_bias)) & mask
 						if simd.reduce_or(hit) != 0 {
 							// min(radius / |dz|, 1) without dividing by zero: simd.abs(0) can be
@@ -1084,13 +1096,7 @@ apply_ssao_strip :: proc(
 			if ao >= 0.999 do continue
 
 			c := unpack_rgb_fast(row_pixels[x], format)
-			ao8 := i32(ao * 256.0)
-			if ao8 < 0 {
-				ao8 = 0
-			} else if ao8 > 256 {
-				ao8 = 256
-			}
-			ao8u := u32(ao8)
+			ao8u := u32(ao * 256.0) // ao is within 0.08..0.999
 			row_pixels[x] = pack_rgb_fast(format, u8((u32(c.r) * ao8u) >> 8), u8((u32(c.g) * ao8u) >> 8), u8((u32(c.b) * ao8u) >> 8))
 		}
 	}

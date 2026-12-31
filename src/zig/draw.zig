@@ -1186,6 +1186,24 @@ pub const ssao_kernel: SsaoKernel = blk: {
     break :blk t;
 };
 
+// Sine and cosine of an angle in whole turns, to within 1e-6. Both come from one
+// vector, inline: cheaper than two libm calls per pixel.
+inline fn sinCosTurns(turns: f32) [2]f32 {
+    @setFloatMode(.optimized);
+    const F4 = @Vector(4, f32);
+    const half: F4 = @splat(0.5);
+    const t = @as(F4, @splat(turns)) + F4{ 0.0, 0.25, 0.0, 0.25 };
+    // Wrap to -1/2..1/2, then mirror the outer quarters into -1/4..1/4.
+    const w = t - @floor(t + half);
+    const x = max4(min4(w, half - w), -half - w);
+    const x2 = x * x;
+    var p = @as(F4, @splat(-70.99343)) * x2 + @as(F4, @splat(81.34077));
+    p = p * x2 + @as(F4, @splat(-41.337143));
+    p = p * x2 + @as(F4, @splat(6.283164));
+    const r = p * x;
+    return .{ r[0], r[1] };
+}
+
 pub fn applySsaoStrip(noalias pixels: [*]u8, pitch: i32, noalias linear_z: [*]const f32, noalias normal_buffer: [*]const f32, screen_width: i32, screen_height: i32, format: *const PixelFormat, x_tile_min: i32, x_tile_max: i32, y_strip_min: i32, y_strip_max: i32, frame_index: u32, proj00: f32, proj11: f32) void {
     @setFloatMode(.optimized);
     const world_radius: f32 = 0.7;
@@ -1231,9 +1249,7 @@ pub fn applySsaoStrip(noalias pixels: [*]u8, pitch: i32, noalias linear_z: [*]co
             const fphase = 5.588238 * @as(f32, @floatFromInt(frame_index & 63));
             var na = 0.06711056 * @as(f32, @floatFromInt(x)) + 0.00583715 * @as(f32, @floatFromInt(y)) + fphase;
             na = 52.9829189 * (na - @floor(na));
-            const ang = (na - @floor(na)) * 6.28318531;
-            const rcos = @cos(ang);
-            const rsin = @sin(ang);
+            const rsin, const rcos = sinCosTurns(na - @floor(na));
 
             const rvx = rcos;
             const rvy = rsin;
@@ -1305,19 +1321,15 @@ pub fn applySsaoStrip(noalias pixels: [*]u8, pitch: i32, noalias linear_z: [*]co
                     const in_bounds = @select(bool, x_ok, y_ok, vfalse);
                     const mask = @select(bool, valid, in_bounds, vfalse);
                     if (@reduce(.Or, mask)) {
-                        const ma: [4]bool = mask;
-                        const sxa: [4]f32 = sxf;
-                        const sya: [4]f32 = syf;
-                        const spza: [4]f32 = spz;
-                        var gz: [4]f32 = undefined;
-                        inline for (0..4) |l| {
-                            // Off-screen lanes get geom_z == spz; biased compare rejects them.
-                            gz[l] = if (ma[l])
-                                -linear_z[@intCast(@as(i32, @intFromFloat(sya[l])) * screen_width + @as(i32, @intFromFloat(sxa[l])))]
-                            else
-                                spza[l];
-                        }
-                        const gzv: F4 = gz;
+                        // Lanes off screen or behind the eye read pixel (0, 0); `mask`
+                        // rejects them below.
+                        const I4 = @Vector(4, i32);
+                        const ix: I4 = @intFromFloat(@select(f32, mask, sxf, vzero4));
+                        const iy: I4 = @intFromFloat(@select(f32, mask, syf, vzero4));
+                        const idx: [4]i32 = iy * @as(I4, @splat(screen_width)) + ix;
+                        var depth: [4]f32 = undefined;
+                        inline for (0..4) |l| depth[l] = linear_z[@intCast(idx[l])];
+                        const gzv = -@as(F4, depth);
                         const hit = @select(bool, gzv >= spz + @as(F4, @splat(depth_bias)), mask, vfalse);
                         if (@reduce(.Or, hit)) {
                             var rc = min4(@as(F4, @splat(world_radius)) / @abs(czv - gzv), vone4);
@@ -1334,9 +1346,7 @@ pub fn applySsaoStrip(noalias pixels: [*]u8, pitch: i32, noalias linear_z: [*]co
             if (ao >= 0.999) continue;
 
             const c = pixel.unpackRgbFast(row_pixels[@intCast(x)], format);
-            var ao8: i32 = @intFromFloat(ao * 256.0);
-            if (ao8 < 0) ao8 = 0 else if (ao8 > 256) ao8 = 256;
-            const ao8u: u32 = @intCast(ao8);
+            const ao8u: u32 = @intFromFloat(ao * 256.0); // ao is within 0.08..0.999
             row_pixels[@intCast(x)] = pixel.packRgbFast(format, @truncate((@as(u32, c.r) * ao8u) >> 8), @truncate((@as(u32, c.g) * ao8u) >> 8), @truncate((@as(u32, c.b) * ao8u) >> 8));
         }
     }
