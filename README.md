@@ -58,7 +58,7 @@ The label at the top left always shows the port, the active / T&L worker counts 
 src/cpp  src/zig  src/odin  src/rust   the four ports
 src/web                                shared web shell + JS glue
 scripts                                setup-{windows,linux}.sh, serve_web.py,
-                                       create_icon.{sh,py}, make_ico.py (icons),
+                                       create_icon.{sh,py}, make_ico.py, ico_to_obj.py (icons),
                                        zig-cc-win.{sh,bat}, zig-cc-linux.sh (Rust linker shims)
 assets                                 textures, icon.png, Info.plist, win_icon.rc
 third_party/JoltPhysics  third_party/highway   submodules

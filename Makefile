@@ -679,8 +679,8 @@ WIN_LIBS     = -lgdi32 -luser32
 # App icon: assemble a multi-size .ico from the master PNG (scripts/make_ico.py,
 # Pillow or sips), compile it to a COFF resource object, and link it into every
 # lane. Windows uses the lowest-id ICON resource as the exe/taskbar icon. The
-# macOS host compiles the .rc with llvm-windres; the Windows host uses zig's
-# bundled resource compiler (`zig rc`), so no LLVM install is needed there.
+# macOS host compiles the .rc with llvm-windres; the Windows host wraps the .ico
+# itself (scripts/ico_to_obj.py), so no LLVM install is needed there.
 WINDRES      ?= /opt/homebrew/opt/llvm/bin/llvm-windres
 WIN_ICO      = $(WIN_DIR)/icon.ico
 WIN_ICON_RC  = $(ASSET_DIR)/win_icon.rc
@@ -690,8 +690,8 @@ $(WIN_ICO): $(ICON_PNG) scripts/make_ico.py
 	@echo "Assembling Windows .ico from $(ICON_PNG)..."
 	@$(PYTHON) scripts/make_ico.py $(ICON_PNG) $@
 ifeq ($(HOST),windows)
-$(WIN_ICON_OBJ): $(WIN_ICO) $(WIN_ICON_RC)
-	$(ZIG) rc /:target x86_64-windows-gnu /:output-format coff -I $(WIN_DIR) -FO $@ $(WIN_ICON_RC)
+$(WIN_ICON_OBJ): $(WIN_ICO) scripts/ico_to_obj.py
+	$(PYTHON) scripts/ico_to_obj.py $(WIN_ICO) $@
 else
 $(WIN_ICON_OBJ): $(WIN_ICO) $(WIN_ICON_RC)
 	@command -v $(WINDRES) >/dev/null 2>&1 || { echo "Error: llvm-windres not found at $(WINDRES) (brew install llvm)."; exit 1; }
