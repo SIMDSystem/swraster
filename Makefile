@@ -73,6 +73,11 @@ ZIG_BUILD_DIR = $(APPLE_DIR)/zig
 ODIN_BUILD_DIR = $(APPLE_DIR)/odin
 RUST_BUILD_DIR = $(APPLE_DIR)/rust
 JOLT_DIR  = third_party/JoltPhysics
+# Names the Jolt version, so it changes with every upgrade: whatever compiles against
+# Jolt's headers depends on it.
+JOLT_VERSION_FILE = $(JOLT_DIR)/Build/CMakeLists.txt
+# Jolt's GPU compute (hair) is on by default and adds defines and libraries; unused here.
+JOLT_NO_COMPUTE = -DJPH_USE_DX12=OFF -DJPH_USE_VK=OFF -DJPH_USE_MTL=OFF -DJPH_USE_CPU_COMPUTE=OFF
 # Header-only SIMD (google/highway), no build step.
 HIGHWAY_DIR = third_party/highway
 HIGHWAY_HEADER = $(HIGHWAY_DIR)/hwy/highway.h
@@ -91,7 +96,7 @@ MAC_CPU_STAMP = $(DEPS_DIR)/.mac_cpu
 
 JOLT_BUILD_DIR = $(DEPS_DIR)/jolt
 JOLT_LIB = $(JOLT_BUILD_DIR)/libJolt.a
-JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release \
+JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release $(JOLT_NO_COMPUTE) \
   -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=$(MAC_CPU)"
 # JPH_* defines must match how libJolt.a was built; adding JPH_ENABLE_ASSERTS
 # here without asserts in Jolt leaves JPH::AssertFailed unresolved at link.
@@ -151,7 +156,7 @@ WEB_LDFLAGS = -O3 -pthread -sUSE_PTHREADS=1 -sPROXY_TO_PTHREAD=1 \
   -g2
 # Mount each asset at its bare basename in the virtual FS (loader asks for "baboon.bmp").
 WEB_PRELOADS = $(foreach a,$(ASSET_NAMES),--preload-file $(ASSET_DIR)/$(a)@$(a))
-WEB_JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release -DUSE_ASSERTS=ON \
+WEB_JOLT_CMAKE_FLAGS = -DCMAKE_BUILD_TYPE=Release $(JOLT_NO_COMPUTE) -DUSE_ASSERTS=ON \
   -DINTERPROCEDURAL_OPTIMIZATION=OFF -DCROSS_PLATFORM_DETERMINISTIC=ON -DUSE_WASM_SIMD=ON \
   -DENABLE_ALL_WARNINGS=OFF -DCMAKE_CXX_FLAGS="-pthread -g2 $(WEB_WASM_FEATURES)"
 
@@ -338,7 +343,7 @@ $(ICON_ICNS): $(ICON_PNG)
 	fi
 
 # Jolt built out-of-tree (source CMakeLists in the submodule, build under build/deps).
-$(JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt $(MAC_CPU_STAMP)
+$(JOLT_LIB): $(JOLT_VERSION_FILE) $(MAC_CPU_STAMP)
 	@echo "Building Jolt Physics (native)..."
 	cmake -S $(JOLT_DIR)/Build -B $(JOLT_BUILD_DIR) $(JOLT_CMAKE_FLAGS)
 	cmake --build $(JOLT_BUILD_DIR) --target Jolt --parallel $(WEB_JOBS)
@@ -364,7 +369,7 @@ $(TARGET): $(CPP_OBJS) $(JOLT_LIB)
 
 -include $(CPP_OBJS:.o=.d)
 
-$(JOLT_WEB_LIB): Makefile $(JOLT_DIR)/Build/CMakeLists.txt $(EMSDK_STAMP)
+$(JOLT_WEB_LIB): Makefile $(JOLT_VERSION_FILE) $(EMSDK_STAMP)
 	@command -v $(EMCMAKE) >/dev/null 2>&1 || { echo "Error: Emscripten emcmake not found. Activate/install emsdk first."; exit 1; }
 	@echo "Building Jolt Physics for WebAssembly..."
 	@mkdir -p $(JOLT_WEB_BUILD_DIR)
@@ -407,10 +412,10 @@ $(ZIG_WEB_OBJ): $(ZIG_WEB_BC) Makefile $(EMSDK_STAMP)
 	$(EMCC) -c $(ZIG_WEB_BC) -o $(ZIG_WEB_OBJ) -O3 -pthread $(ZIG_WEB_LLVM23_FEATURES)
 
 # Shared joltc wasm objects (used by the Zig and Odin web links).
-$(JOLTC_WEB_DIR)/joltc.o: $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h Makefile $(EMSDK_STAMP)
+$(JOLTC_WEB_DIR)/joltc.o: $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(JOLT_VERSION_FILE) Makefile $(EMSDK_STAMP)
 	@mkdir -p $(JOLTC_WEB_DIR)
 	$(EMCXX) $(WEB_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/joltc.cpp -o $@
-$(JOLTC_WEB_DIR)/physics_setup.o: $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile $(EMSDK_STAMP)
+$(JOLTC_WEB_DIR)/physics_setup.o: $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(JOLT_VERSION_FILE) Makefile $(EMSDK_STAMP)
 	@mkdir -p $(JOLTC_WEB_DIR)
 	$(EMCXX) $(WEB_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $@
 
@@ -523,7 +528,7 @@ app: $(APP_NAME)
 
 # --- Zig native build -------------------------------------------------------
 # joltc archive, shared by the Zig and Odin native links.
-$(JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(MAC_CPU_STAMP)
+$(JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(JOLT_VERSION_FILE) $(MAC_CPU_STAMP)
 	@echo "Building joltc wrapper..."
 	@mkdir -p $(JOLTC_DIR)
 	$(CXX) $(JOLTC_FLAGS) -c $(SRC_DIR)/joltc.cpp -o $(JOLTC_DIR)/joltc.o
@@ -713,9 +718,9 @@ WIN_CPP_SOURCES  = $(SOURCES) $(SRC_DIR)/platform_win.cpp
 WIN_JOLT_LIB     = $(WIN_JOLT_DIR)/libJolt.a
 WIN_JOLTC_LIB    = $(WIN_JOLTC_DIR)/libjoltc.a
 
-# Jolt: glob-compile its 133 TUs with zig (parallel) and archive. Recipes run
+# Jolt: glob-compile its TUs with zig (parallel) and archive. Recipes run
 # in /bin/sh so the find|xargs split is well-defined.
-$(WIN_JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt Makefile
+$(WIN_JOLT_LIB): $(JOLT_VERSION_FILE) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(WIN_JOLT_DIR)/obj
 	@echo "Cross-compiling Jolt for Windows ($(WIN_MARCH))..."
@@ -723,7 +728,7 @@ $(WIN_JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt Makefile
 	  '$(WIN_CXX) $(WIN_CXXFLAGS) -fno-rtti -fno-exceptions -c "$$1" -o "$(WIN_JOLT_DIR)/obj/$$(echo "$$1" | sed "s#[/.]#_#g").o"' _ {}
 	$(WIN_AR) rcs $@ $(WIN_JOLT_DIR)/obj/*.o
 
-$(WIN_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile
+$(WIN_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(JOLT_VERSION_FILE) Makefile
 	@mkdir -p $(WIN_JOLTC_DIR)
 	$(WIN_CXX) $(WIN_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/joltc.cpp -o $(WIN_JOLTC_DIR)/joltc.o
 	$(WIN_CXX) $(WIN_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $(WIN_JOLTC_DIR)/physics_setup.o
@@ -854,7 +859,7 @@ LINUX_LIBS     = -L$(LINUX_SYS_LIB) -lX11
 LINUX_JOLT_LIB  = $(LINUX_JOLT_DIR)/libJolt.a
 LINUX_JOLTC_LIB = $(LINUX_JOLTC_DIR)/libjoltc.a
 
-$(LINUX_JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt Makefile
+$(LINUX_JOLT_LIB): $(JOLT_VERSION_FILE) Makefile
 	@command -v $(ZIG) >/dev/null 2>&1 || [ -x $(ZIG) ] || { echo "Error: zig not found at $(ZIG)."; exit 1; }
 	@mkdir -p $(LINUX_JOLT_DIR)/obj
 	@echo "Compiling Jolt for Linux ($(LINUX_MARCH))..."
@@ -862,7 +867,7 @@ $(LINUX_JOLT_LIB): $(JOLT_DIR)/Build/CMakeLists.txt Makefile
 	  '$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c "$$1" -o "$(LINUX_JOLT_DIR)/obj/$$(echo "$$1" | sed "s#[/.]#_#g").o"' _ {}
 	$(LINUX_AR) rcs $@ $(LINUX_JOLT_DIR)/obj/*.o
 
-$(LINUX_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h Makefile
+$(LINUX_JOLTC_LIB): $(SRC_DIR)/joltc.cpp $(SRC_DIR)/joltc.h $(SRC_DIR)/physics_setup.cpp $(SRC_DIR)/physics_setup.h $(JOLT_VERSION_FILE) Makefile
 	@mkdir -p $(LINUX_JOLTC_DIR)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/joltc.cpp -o $(LINUX_JOLTC_DIR)/joltc.o
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) -fno-rtti -fno-exceptions -c $(SRC_DIR)/physics_setup.cpp -o $(LINUX_JOLTC_DIR)/physics_setup.o

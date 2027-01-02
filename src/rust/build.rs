@@ -50,6 +50,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cpp_dir.join("joltc.h").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("physics_setup.cpp").display());
     println!("cargo:rerun-if-changed={}", cpp_dir.join("physics_setup.h").display());
+    // Names the Jolt version: recompile joltc when Jolt is upgraded.
+    println!("cargo:rerun-if-changed={}", jolt_dir.join("Build/CMakeLists.txt").display());
 
     // Must match JOLTC_FLAGS in the Makefile (defines, flags, includes).
     let mut build = cc::Build::new();
